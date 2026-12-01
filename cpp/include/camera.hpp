@@ -24,6 +24,9 @@ struct Vec3 {
     }
 
     double dot(const Vec3& o) const { return x * o.x + y * o.y + z * o.z; }
+    Vec3 cross(const Vec3& o) const {
+        return {y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x};
+    }
     double norm() const { return std::sqrt(x * x + y * y + z * z); }
 };
 

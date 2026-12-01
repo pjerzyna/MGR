@@ -19,19 +19,61 @@ def box_blur(img: np.ndarray, r: int) -> np.ndarray:
     return (c[k:, k:] - c[:-k, k:] - c[k:, :-k] + c[:-k, :-k]) / (k * k)
 
 
-def residual_map(xs: np.ndarray, ys: np.ndarray, te: np.ndarray, tc: float, r: int, eps: float = 1e-12) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-    """Generuje mapę niespójności D = |E - L| / (E + L) pomiędzy połówkami okna zdarzeń."""
+def residual_map(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    te: np.ndarray,
+    tc: float,
+    r: int,
+    eps: float = 1e-12,
+    pe: Optional[np.ndarray] = None,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Generuje mapę niespójności D pomiędzy wczesną i późną połówką okna zdarzeń.
+
+    Gdy podano polaryzację `pe` (SOTA Dual-Channel ON/OFF, Gallego TPAMI 2022):
+        D_pol = (|E^+ - L^+| + |E^- - L^-|) / (E^+ + E^- + L^+ + L^- + eps),
+    co eliminuje znoszenie się krawędzi natarcia (ON) i spływu (OFF) na ruchomych obiektach IMO
+    przy zachowaniu identycznego wsparcia S = E + L oraz D_pol ≈ 0 na statycznym tle.
+    Gdy `pe is None`, stosuje klasyczną definicję bez polaryzacji: D = |E - L| / (E + L + eps).
+    """
     early = te < tc
-    E = iwe(xs[early], ys[early])
-    L = iwe(xs[~early], ys[~early])
-    ne, nl = E.sum(), L.sum()
+    if pe is None:
+        E = iwe(xs[early], ys[early])
+        L = iwe(xs[~early], ys[~early])
+        ne, nl = E.sum(), L.sum()
+        if ne < 1 or nl < 1:
+            return None
+        E, L = E / ne, L / nl
+        for _ in range(2):
+            E, L = box_blur(E, r), box_blur(L, r)
+        S = E + L
+        return np.abs(E - L) / (S + eps), S
+
+    on = np.asarray(pe) > 0
+    early_on = early & on
+    early_off = early & ~on
+    late_on = (~early) & on
+    late_off = (~early) & ~on
+
+    Ep = iwe(xs[early_on], ys[early_on])
+    Em = iwe(xs[early_off], ys[early_off])
+    Lp = iwe(xs[late_on], ys[late_on])
+    Lm = iwe(xs[late_off], ys[late_off])
+
+    ne = Ep.sum() + Em.sum()
+    nl = Lp.sum() + Lm.sum()
     if ne < 1 or nl < 1:
         return None
-    E, L = E / ne, L / nl
+
+    Ep, Em = Ep / ne, Em / ne
+    Lp, Lm = Lp / nl, Lm / nl
     for _ in range(2):
-        E, L = box_blur(E, r), box_blur(L, r)
-    S = E + L
-    return np.abs(E - L) / (S + eps), S
+        Ep, Em = box_blur(Ep, r), box_blur(Em, r)
+        Lp, Lm = box_blur(Lp, r), box_blur(Lm, r)
+
+    S = Ep + Em + Lp + Lm
+    D = (np.abs(Ep - Lp) + np.abs(Em - Lm)) / (S + eps)
+    return D, S
 
 
 def label_cc(g: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -92,15 +134,85 @@ def detect_imo(
     min_cells: int = 8,
     fill: bool = False,
     close: int = 0,
+    pe: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, int]:
     """Detekcja IMO: zwraca maskę logiczną zdarzeń (N,) zaklasyfikowanych jako IMO oraz liczbę klastrów."""
     pred = np.zeros(len(xs), bool)
-    rm = residual_map(xs, ys, te, tc, blur)
+    rm = residual_map(xs, ys, te, tc, blur, pe=pe)
     if rm is None:
         return pred, 0
     D, S = rm
     m = (D >= tau) & (S >= support * S.mean())
     H, W = m.shape
+    g = m.reshape(H // CELL, CELL, W // CELL, CELL).mean(axis=(1, 3)) >= 0.3
+    if close:
+        g = ~dilate(~dilate(g, close), close)
+    lab, areas = label_cc(g)
+    keep = np.nonzero(areas >= min_cells)[0]
+    keep = keep[keep > 0]
+    if len(keep) == 0:
+        return pred, 0
+    kept = np.isin(lab, keep)
+    if fill:
+        kept = fill_holes(kept)
+    cx, cy = np.floor(xs / CELL).astype(int), np.floor(ys / CELL).astype(int)
+    ok = (cx >= 0) & (cx < g.shape[1]) & (cy >= 0) & (cy < g.shape[0])
+    pred[ok] = kept[cy[ok], cx[ok]]
+    return pred, len(keep)
+
+
+def iwe_contrast_stats(xs: np.ndarray, ys: np.ndarray, W: int = 640, H: int = 480) -> Dict[str, float]:
+    """Oblicza metryki ostrości/kontrastu obrazu skompensowanego IWE (Gallego TPAMI 2018).
+
+    Zwraca:
+        variance: wariancja populacyjna obrazu IWE (funkcja celu Contrast Maximization),
+        max_peak: maksymalna liczba zdarzeń zakumulowanych w pojedynczym pikselu (siła najostrzejszej krawędzi),
+        mean_nz:  średnia gęstość zdarzeń w aktywnych pikselach (I > 1e-6).
+    """
+    I = iwe(xs, ys, W=W, H=H)
+    mean_all = float(I.mean())
+    var_all = float(np.mean((I - mean_all) ** 2))
+    max_peak = float(I.max()) if I.size else 0.0
+    nz = I[I > 1e-6]
+    mean_nz = float(nz.mean()) if nz.size else 0.0
+    return {"variance": var_all, "max_peak": max_peak, "mean_nz": mean_nz}
+
+
+def detect_imo_iwe_peak(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    blur: int = 3,
+    peak_ratio: float = 1.5,
+    support: float = 1.0,
+    min_cells: int = 8,
+    fill: bool = False,
+    close: int = 0,
+    W: int = 640,
+    H: int = 480,
+) -> Tuple[np.ndarray, int]:
+    """Referencyjny detektor kontrastowy (IWE Peak Thresholding) po kompensacji ruchu.
+
+    Implementacja intuicji kontrastowej: piksele o wysokiej koncentracji zdarzeń po warpingu
+    (I(x, y) >= peak_ratio * mean_nz) reprezentują ostre, zalignowane krawędzie tła (ego-motion).
+    Pozostałe zdarzenia w aktywnych obszarach (S >= support * mean(S), ale poniżej progu piku)
+    traktowane są jako kandydaci IMO i poddawane identycznej klasteryzacji CCL jak w Module I.
+    """
+    pred = np.zeros(len(xs), bool)
+    I = iwe(xs, ys, W=W, H=H)
+    total = float(I.sum())
+    if total < 1.0:
+        return pred, 0
+    nz = I[I > 1e-6]
+    if nz.size == 0:
+        return pred, 0
+    peak_thr = peak_ratio * float(nz.mean())
+
+    S = I / total
+    for _ in range(2):
+        S = box_blur(S, blur)
+    s_thr = support * float(S.mean())
+
+    m = (I < peak_thr) & (S >= s_thr)
     g = m.reshape(H // CELL, CELL, W // CELL, CELL).mean(axis=(1, 3)) >= 0.3
     if close:
         g = ~dilate(~dilate(g, close), close)

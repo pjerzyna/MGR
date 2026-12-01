@@ -170,3 +170,56 @@ def test_adaptive_windowing():
     assert wins_slow[0]["triggered_by_count"] is False
     assert wins_slow[0]["wlen"] <= 0.031
 
+
+def test_iwe_contrast_and_peak_detector():
+    """Weryfikacja statystyk kontrastu IWE oraz detektora iwe_peak (Ref B)."""
+    from evimo2.detector import detect_imo_iwe_peak, iwe_contrast_stats
+
+    sharp_x = np.full(500, 100.0, dtype=np.float32)
+    sharp_y = np.full(500, 100.0, dtype=np.float32)
+    idx = np.arange(500)
+    smear_x = (100.0 + (idx % 50)).astype(np.float32)
+    smear_y = (100.0 + (idx // 50)).astype(np.float32)
+
+    st_sharp = iwe_contrast_stats(sharp_x, sharp_y)
+    st_smear = iwe_contrast_stats(smear_x, smear_y)
+    assert st_sharp["variance"] > st_smear["variance"] * 10.0
+    assert st_sharp["max_peak"] > st_smear["max_peak"] * 10.0
+
+    # Ostra krawędź ego-motion (40 ev/px) vs rozmyty obiekt IMO (2 ev/px na 20x20 px)
+    bg_x = np.repeat(np.full(20, 50.0), 40)
+    bg_y = np.repeat(50.0 + np.arange(20), 40)
+    gx, gy = np.meshgrid(300.0 + np.arange(20), 200.0 + np.arange(20))
+    imo_x = np.repeat(gx.ravel(), 2)
+    imo_y = np.repeat(gy.ravel(), 2)
+    xs = np.concatenate([bg_x, imo_x]).astype(np.float32)
+    ys = np.concatenate([bg_y, imo_y]).astype(np.float32)
+
+    pred, n_cl = detect_imo_iwe_peak(xs, ys, blur=3, peak_ratio=1.5, support=1.0, min_cells=8)
+    assert n_cl >= 1
+    assert pred[len(bg_x):].mean() > 0.5
+
+
+def test_polarity_dual_channel_residual_map():
+    """Weryfikacja separacji polaryzacji ON/OFF: brak znoszenia przeciwnych krawędzi (D_pol == 1.0 vs D_old == 0.0)."""
+    gy, gx = np.meshgrid(np.arange(194, 207), np.arange(194, 207))
+    x0, y0 = gx.ravel().astype(np.float32), gy.ravel().astype(np.float32)
+
+    xs = np.concatenate([x0, x0])
+    ys = np.concatenate([y0, y0])
+    te = np.concatenate([np.full(len(x0), 0.99), np.full(len(x0), 1.01)])
+    pe = np.concatenate([np.ones(len(x0), dtype=np.uint8), np.zeros(len(x0), dtype=np.uint8)])
+
+    D_old, S_old = detector.residual_map(xs, ys, te, 1.0, r=2)
+    D_pol, S_pol = detector.residual_map(xs, ys, te, 1.0, r=2, pe=pe)
+
+    assert D_old[200, 200] < 1e-6
+    assert D_pol[200, 200] > 0.999
+    assert np.allclose(S_old, S_pol, atol=1e-9)
+
+    # Weryfikacja przekazania polaryzacji w prep_window
+    intr = {"fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0, "k1": 0.0, "k2": 0.0, "p1": 0.0, "p2": 0.0}
+    win = rotcomp.prep_window(1.0, 0.04, te, np.column_stack([xs, ys]), intr, p=pe)
+    assert "pe" in win and len(win["pe"]) == len(pe) and int(win["pe"].sum()) == len(x0)
+
+

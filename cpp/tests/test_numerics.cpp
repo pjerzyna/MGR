@@ -257,105 +257,103 @@ void test_python_reference(const std::string& data_dir) {
               << " (" << std::fixed << std::setprecision(4) << (100.0 * mismatches / n_ev) << "%)";
     assert(mismatches == 0);
     std::cout << " -> ZGODNOŚĆ 100% (OK)\n";
+
+    // 4. Walidacja parzystości Modułu II (Normal Flow FOE + Cheirality Filter) na prawdziwych danych EVIMO2
+    std::cout << "[7b/12] Parzystość Python<->C++ Modułu II (FOE + Cheirality na 233k zdarzeń)... ";
+    TimeSurface ts = build_time_surface(xs.data(), ys.data(), te.data(), n_ev, tc, wlen, 2);
+    FoeEstimate foe = estimate_foe_normal_flow(
+        xs.data(), ys.data(), te.data(), n_ev, tc, intr, wlen, FoeEstParams(), DEFAULT_W, DEFAULT_H, &ts
+    );
+
+    NpyArray npy_foe_v(data_dir + "/foe_v_dir_raw.npy");
+    NpyArray npy_foe_st(data_dir + "/foe_stats.npy");
+    NpyArray npy_foe_pred(data_dir + "/foe_pred_imo.npy");
+    const double* exp_v = static_cast<const double*>(npy_foe_v.data());
+    const double* exp_st = static_cast<const double*>(npy_foe_st.data());
+    const uint8_t* exp_fpred = static_cast<const uint8_t*>(npy_foe_pred.data());
+
+    Vec3 v_ref{exp_v[0], exp_v[1], exp_v[2]};
+    double ang_diff = std::acos(std::clamp(foe.v_dir_raw.dot(v_ref), -1.0, 1.0)) * 180.0 / M_PI;
+    assert(ang_diff < 0.05);
+    assert(std::abs(foe.inlier_frac - exp_st[0]) < 1e-3);
+    assert(std::abs(foe.tile_coverage - exp_st[1]) < 1e-6);
+
+    DetectResult det_v2 = det;
+    NormalFlowFilterParams legacy_nf;
+    legacy_nf.min_viol_frac = 0.20;
+    legacy_nf.max_mean_dot = 0.30;
+    filter_clusters_normal_flow(det_v2, ts, foe.v_dir_raw, intr, legacy_nf);
+    size_t v2_mismatches = 0;
+    for (size_t i = 0; i < n_ev; ++i) {
+        if (det_v2.is_imo[i] != (exp_fpred[i] != 0)) ++v2_mismatches;
+    }
+    std::cout << "d_ang=" << std::setprecision(4) << ang_diff << " deg, klastry=" << det_v2.n_clusters
+              << ", niezgodności=" << v2_mismatches << "/" << n_ev;
+    assert(v2_mismatches == 0);
+    std::cout << " -> ZGODNOŚĆ 100% (OK)\n";
+
+    // 5. Walidacja parzystości Dual-Channel ON/OFF (Moduł I D_pol + Moduł II PolarityTimeSurface)
+    std::cout << "[7c/13] Parzystość Python<->C++ Dual-Channel ON/OFF (D_pol + FOE/Cheirality na 233k zdarzeń)... ";
+    DetectResult det_pol = detect_imo(xs.data(), ys.data(), te.data(), n_ev, tc, params,
+                                      nullptr, nullptr, DEFAULT_W, DEFAULT_H, ev_p.data());
+    NpyArray npy_pol_pred(data_dir + "/pol_pred_imo.npy");
+    const uint8_t* exp_pol_pred = static_cast<const uint8_t*>(npy_pol_pred.data());
+    size_t pol_m1_mism = 0;
+    for (size_t i = 0; i < n_ev; ++i) {
+        if (det_pol.is_imo[i] != (exp_pol_pred[i] != 0)) ++pol_m1_mism;
+    }
+    assert(pol_m1_mism == 0);
+
+    PolarityTimeSurface pts = build_polarity_time_surfaces(
+        xs.data(), ys.data(), te.data(), ev_p.data(), n_ev, tc, wlen, 2
+    );
+    FoeEstimate foe_pol = estimate_foe_normal_flow(pts, intr);
+    NpyArray npy_pfoe_v(data_dir + "/pol_foe_v_dir_raw.npy");
+    NpyArray npy_pfoe_st(data_dir + "/pol_foe_stats.npy");
+    NpyArray npy_pfoe_pred(data_dir + "/pol_foe_pred_imo.npy");
+    const double* exp_pv = static_cast<const double*>(npy_pfoe_v.data());
+    const double* exp_pst = static_cast<const double*>(npy_pfoe_st.data());
+    const uint8_t* exp_pfpred = static_cast<const uint8_t*>(npy_pfoe_pred.data());
+
+    Vec3 pv_ref{exp_pv[0], exp_pv[1], exp_pv[2]};
+    double pang_diff = std::acos(std::clamp(foe_pol.v_dir_raw.dot(pv_ref), -1.0, 1.0)) * 180.0 / M_PI;
+    assert(pang_diff < 0.05);
+    assert(std::abs(foe_pol.inlier_frac - exp_pst[0]) < 1e-3);
+    assert(std::abs(foe_pol.tile_coverage - exp_pst[1]) < 1e-6);
+
+    DetectResult det_pol_v2 = det_pol;
+    filter_clusters_normal_flow(det_pol_v2, pts, foe_pol.v_dir_raw, intr);
+    size_t pol_m2_mism = 0;
+    for (size_t i = 0; i < n_ev; ++i) {
+        if (det_pol_v2.is_imo[i] != (exp_pfpred[i] != 0)) ++pol_m2_mism;
+    }
+    std::cout << "M1=" << pol_m1_mism << "/" << n_ev
+              << ", d_ang=" << std::setprecision(4) << pang_diff << " deg"
+              << ", M2=" << pol_m2_mism << "/" << n_ev;
+    assert(pol_m2_mism == 0);
+    std::cout << " -> ZGODNOŚĆ 100% (OK)\n";
 }
 
 void test_epipolar() {
-    std::cout << "[8/8] Testowanie modułu geometrii epipolarnej i FOE (epipolar.hpp)... ";
+    std::cout << "[8/12] Testowanie kierunku epipolarnego i FOE (epipolar.hpp)... ";
 
-    // 1. Test epipolar_direction przy czystej translacji w Y
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0;
     intr.cx = 320.0; intr.cy = 240.0;
 
+    // 1. Czysta translacja w Y (-Y -> u_epi = [0, +1])
     Vec3 v_cam_y{0.0, -0.2, 0.0};
     auto [u_epi_y, norm_y] = epipolar_direction(320.0, 240.0, v_cam_y, intr);
     assert(norm_y > 0.0);
     assert(std::abs(u_epi_y.x - 0.0) < 1e-5 && std::abs(u_epi_y.y - 1.0) < 1e-5);
 
-    // 2. Test FOE przy ekspansji w Z (+Z)
+    // 2. Ekspansja w Z (+Z -> FOE w centrum obrazu)
     Vec3 v_cam_z{0.0, 0.0, 1.0};
     auto [u_epi_c, norm_c] = epipolar_direction(320.0, 240.0, v_cam_z, intr);
-    assert(norm_c < 1e-5); // W centrum obrazu prędkość pozorna tła = 0
+    assert(norm_c < 1e-5);
 
     auto [u_epi_tr, norm_tr] = epipolar_direction(420.0, 140.0, v_cam_z, intr);
-    assert(u_epi_tr.x > 0.0 && u_epi_tr.y < 0.0); // W prawo-górę
-
-    // 3. Test estymacji przesunięcia NCC na syntetycznym wycinku
-    int W = 100, H = 100;
-    std::vector<float> Es(W * H, 0.0f);
-    std::vector<float> Ls(W * H, 0.0f);
-
-    // Obiekt kwadratowy w Es w pozycji (40..50, 40..50)
-    for (int y = 40; y < 50; ++y) {
-        for (int x = 40; x < 50; ++x) {
-            Es[y * W + x] = 1.0f;
-        }
-    }
-    // W Ls przesunięty o dx = +2, dy = -3 -> pozycja (37..47, 42..52)
-    for (int y = 37; y < 47; ++y) {
-        for (int x = 42; x < 52; ++x) {
-            Ls[y * W + x] = 1.0f;
-        }
-    }
-
-    auto [shift, corr] = estimate_cluster_shift(Es.data(), Ls.data(), 35, 55, 35, 55, W, H, 5);
-    assert(shift.first == 2 && shift.second == -3);
-    assert(corr > 0.99f);
-
-    // 4. Test separacji epipolarnej IMO vs paralaksa tła
-    int W_full = DEFAULT_W, H_full = DEFAULT_H;
-    std::vector<float> E_full(W_full * H_full, 0.0f);
-    std::vector<float> L_full(W_full * H_full, 0.0f);
-
-    // Klaster 1: Tło / paralaksa (przesunięcie w dół: dx = 0, dy = +2)
-    for (int y = 100; y < 120; ++y) {
-        for (int x = 200; x < 220; ++x) {
-            E_full[y * W_full + x] = 1.0f;
-            L_full[(y + 2) * W_full + x] = 1.0f;
-        }
-    }
-
-    // Klaster 2: IMO (przesunięcie w lewo: dx = -4, dy = 0)
-    for (int y = 300; y < 320; ++y) {
-        for (int x = 400; x < 420; ++x) {
-            E_full[y * W_full + x] = 1.0f;
-            L_full[y * W_full + (x - 4)] = 1.0f;
-        }
-    }
-
-    DetectResult det_res;
-    det_res.n_clusters = 2;
-    det_res.clusters.resize(2);
-    det_res.clusters[0].id = 1;
-    det_res.clusters[0].x_min = 200; det_res.clusters[0].x_max = 219;
-    det_res.clusters[0].y_min = 100; det_res.clusters[0].y_max = 119;
-
-    det_res.clusters[1].id = 2;
-    det_res.clusters[1].x_min = 400; det_res.clusters[1].x_max = 419;
-    det_res.clusters[1].y_min = 300; det_res.clusters[1].y_max = 319;
-
-    det_res.is_imo.assign(200, true);
-    det_res.event_cluster.assign(200, 1);
-    for (int i = 100; i < 200; ++i) det_res.event_cluster[i] = 2;
-
-    EpipolarParams epi_params;
-    epi_params.min_speed = 0.05;
-    epi_params.angle_thresh_deg = 30.0;
-
-    auto filtered = filter_clusters_epipolar(det_res, E_full.data(), L_full.data(), v_cam_y, intr, epi_params, W_full, H_full);
-
-    // Klaster 1 powinien zostać odrzucony jako paralaksa (angle ~ 0 deg)
-    assert(!filtered[0].is_imo);
-    assert(filtered[0].angle_deg < 5.0);
-
-    // Klaster 2 powinien zostać zachowany jako IMO (angle ~ 90 deg)
-    assert(filtered[1].is_imo);
-    assert(filtered[1].angle_deg > 80.0);
-    assert(det_res.n_clusters == 1);
-
-    // Sprawdzenie etykiet zdarzeń: zdarzenia z klastra 1 powinny mieć is_imo = false, a z klastra 2 is_imo = true
-    for (int i = 0; i < 100; ++i) assert(!det_res.is_imo[i]);
-    for (int i = 100; i < 200; ++i) assert(det_res.is_imo[i]);
+    assert(u_epi_tr.x > 0.0 && u_epi_tr.y < 0.0);
 
     std::cout << "OK\n";
 }
@@ -391,6 +389,198 @@ void test_adaptive_slicer() {
     std::cout << "OK\n";
 }
 
+void test_iwe_contrast_and_peak_detector() {
+    std::cout << "[10/10] Testowanie statystyk kontrastu IWE i detektora iwe_peak... ";
+
+    // 1. Ostra krawędź (wysoki kontrast) vs rozmyta chmura (niski kontrast)
+    std::vector<float> sharp_x(500, 100.0f), sharp_y(500, 100.0f);
+    std::vector<float> smear_x(500), smear_y(500);
+    for (int i = 0; i < 500; ++i) {
+        smear_x[i] = 100.0f + static_cast<float>(i % 50);
+        smear_y[i] = 100.0f + static_cast<float>(i / 50);
+    }
+
+    IweContrastStats st_sharp = iwe_contrast_stats(sharp_x.data(), sharp_y.data(), sharp_x.size());
+    IweContrastStats st_smear = iwe_contrast_stats(smear_x.data(), smear_y.data(), smear_x.size());
+    assert(st_sharp.variance > st_smear.variance * 10.0);
+    assert(st_sharp.max_peak > st_smear.max_peak * 10.0);
+
+    // 2. Scena mieszana: ostra krawędź tła (ego-motion, 40 ev/px) + rozmyta plama IMO (2 ev/px na 20x20 px)
+    std::vector<float> xs, ys;
+    for (int k = 0; k < 20; ++k) {
+        for (int rep = 0; rep < 40; ++rep) {
+            xs.push_back(50.0f);
+            ys.push_back(50.0f + static_cast<float>(k));
+        }
+    }
+    size_t n_bg = xs.size();
+    for (int dy = 0; dy < 20; ++dy) {
+        for (int dx = 0; dx < 20; ++dx) {
+            for (int rep = 0; rep < 2; ++rep) {
+                xs.push_back(300.0f + static_cast<float>(dx));
+                ys.push_back(200.0f + static_cast<float>(dy));
+            }
+        }
+    }
+
+    DetectParams p;
+    p.blur = 3;
+    p.support = 1.0f;
+    p.min_cells = 8;
+    DetectResult res = detect_imo_iwe_peak(xs.data(), ys.data(), xs.size(), p, 1.5f);
+    assert(res.n_clusters >= 1);
+
+    size_t imo_on_smear = 0;
+    for (size_t i = n_bg; i < xs.size(); ++i) imo_on_smear += res.is_imo[i];
+    assert(imo_on_smear > (xs.size() - n_bg) / 2);
+
+    std::cout << "OK\n";
+}
+
+void test_self_contained_foe_normal_flow() {
+    std::cout << "[11/11] Testowanie autonomicznej estymacji FOE z Normal Flow (bez GT)... ";
+
+    CameraIntrinsics intr;
+    intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
+
+    auto synth_events = [&](const Vec3& v_cam, std::vector<float>& xs, std::vector<float>& ys, std::vector<double>& te) {
+        xs.clear(); ys.clear(); te.clear();
+        double tc = 1.0, wlen = 0.040, Z = 1.5;
+        for (int iu = 0; iu < 12; ++iu) {
+            double u0 = 40.0 + iu * (560.0 / 11.0);
+            for (int iv = 0; iv < 9; ++iv) {
+                double v0 = 40.0 + iv * (400.0 / 8.0);
+                double xn = (u0 - intr.cx) / intr.fx;
+                double yn = (v0 - intr.cy) / intr.fy;
+                double ud = intr.fx * (-v_cam.x + xn * v_cam.z) / Z;
+                double vd = intr.fy * (-v_cam.y + yn * v_cam.z) / Z;
+                for (int it = 0; it < 16; ++it) {
+                    double dt = -wlen * 0.5 + wlen * (it / 15.0);
+                    double uc = u0 + ud * dt;
+                    double vc = v0 + vd * dt;
+                    for (double off : {-4.0, -2.0, 0.0, 2.0, 4.0}) {
+                        xs.push_back(static_cast<float>(uc + off)); ys.push_back(static_cast<float>(vc)); te.push_back(tc + dt);
+                        xs.push_back(static_cast<float>(uc)); ys.push_back(static_cast<float>(vc + off)); te.push_back(tc + dt);
+                    }
+                }
+            }
+        }
+    };
+
+    std::vector<float> xs, ys;
+    std::vector<double> te;
+
+    // 1. Czysta ekspansja (+Z)
+    synth_events(Vec3{0.0, 0.0, 0.4}, xs, ys, te);
+    FoeEstimate est_z = estimate_foe_normal_flow(xs.data(), ys.data(), te.data(), xs.size(), 1.0, intr);
+    assert(est_z.valid);
+    double ang_z = std::acos(std::clamp(est_z.v_dir.dot(Vec3{0.0, 0.0, 1.0}), -1.0, 1.0)) * 180.0 / M_PI;
+    assert(ang_z < 8.0);
+
+    // 2. Translacja boczna (-Y)
+    synth_events(Vec3{0.0, -0.3, 0.0}, xs, ys, te);
+    FoeEstimate est_y = estimate_foe_normal_flow(xs.data(), ys.data(), te.data(), xs.size(), 1.0, intr);
+    assert(est_y.valid);
+    double ang_y = std::acos(std::clamp(est_y.v_dir.dot(Vec3{0.0, -1.0, 0.0}), -1.0, 1.0)) * 180.0 / M_PI;
+    assert(ang_y < 8.0);
+
+    // 3. Bramka stacjonarności (lokalny IMO w jednym kafelku -> valid == false)
+    xs.clear(); ys.clear(); te.clear();
+    for (int it = 0; it < 20; ++it) {
+        double dt = -0.02 + 0.04 * (it / 19.0);
+        double uc = 100.0 + 200.0 * dt;
+        for (int dy = -15; dy <= 15; dy += 2) {
+            for (int dx = -15; dx <= 15; dx += 2) {
+                xs.push_back(static_cast<float>(uc + dx));
+                ys.push_back(static_cast<float>(100.0 + dy));
+                te.push_back(1.0 + dt);
+            }
+        }
+    }
+    FoeEstimate est_stat = estimate_foe_normal_flow(xs.data(), ys.data(), te.data(), xs.size(), 1.0, intr);
+    assert(!est_stat.valid);
+
+    std::cout << "ang_Z=" << std::fixed << std::setprecision(1) << ang_z
+              << " deg, ang_Y=" << ang_y << " deg, guard=OK (OK)\n";
+}
+
+void test_normal_flow_cheirality_filter() {
+    std::cout << "[12/12] Testowanie filtru Normal Flow Cheirality (Problem Apertury vs IMO)... ";
+
+    CameraIntrinsics intr;
+    intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
+    Vec3 v_cam{0.0, -1.0, 0.0}; // u_epi = [0, +1]
+
+    TimeSurface ts;
+    ts.W = 640; ts.H = 480; ts.Ws = 320; ts.Hs = 240;
+    ts.T.assign(320 * 240, 0.0f);
+    ts.valid.assign(320 * 240, 0);
+
+    // Klaster 1: ukośna krawędź tła (55 deg od FOE -> problem apertury, ale cheiralność dodatnia!)
+    for (int y = 26; y < 74; ++y) {
+        for (int x = 36; x < 84; ++x) {
+            ts.T[y * 320 + x] = 0.125f * (0.819f * x + 0.574f * y);
+            ts.valid[y * 320 + x] = 1;
+        }
+    }
+    // Klaster 2: prawdziwe IMO (ruch przeciwny do u_epi -> cheiralność ujemna!)
+    for (int y = 126; y < 174; ++y) {
+        for (int x = 156; x < 204; ++x) {
+            ts.T[y * 320 + x] = -0.125f * y;
+            ts.valid[y * 320 + x] = 1;
+        }
+    }
+
+    DetectResult det;
+    det.n_clusters = 2;
+    det.is_imo.assign(200, true);
+    det.event_cluster.assign(200, 0);
+    for (int i = 0; i < 100; ++i) det.event_cluster[i] = 1;
+    for (int i = 100; i < 200; ++i) det.event_cluster[i] = 2;
+
+    ClusterInfo c1{1, 80, 60, 159, 139, 100, 16};
+    ClusterInfo c2{2, 320, 260, 399, 339, 100, 16};
+    det.clusters = {c1, c2};
+
+    auto info = filter_clusters_normal_flow(det, ts, v_cam, intr);
+    assert(!info[0].is_imo && info[0].mean_dot > 0.5);
+    assert(info[1].is_imo && info[1].viol_frac > 0.9);
+    assert(det.n_clusters == 1);
+    for (int i = 0; i < 100; ++i) assert(!det.is_imo[i]);
+    for (int i = 100; i < 200; ++i) assert(det.is_imo[i]);
+
+    std::cout << "OK\n";
+}
+
+void test_polarity_dual_channel_cancellation() {
+    std::cout << "[13/13] Testowanie separacji polaryzacji ON/OFF (brak znoszenia krawędzi)... ";
+
+    // Syntetyczny cienki obiekt IMO: w pierwszej połówce (Early) generuje krawędź ON w (200, 200),
+    // w drugiej połówce (Late) w tym samym miejscu pojawia się krawędź spływu OFF.
+    // Bez polaryzacji E == L -> D_old == 0.0 (ślepy na obiekt!), z polaryzacją D_pol == 1.0!
+    std::vector<float> xs, ys;
+    std::vector<double> te;
+    std::vector<uint8_t> pol;
+    for (int dy = -6; dy <= 6; ++dy) {
+        for (int dx = -6; dx <= 6; ++dx) {
+            xs.push_back(200.0f + dx); ys.push_back(200.0f + dy); te.push_back(0.99); pol.push_back(1);
+            xs.push_back(200.0f + dx); ys.push_back(200.0f + dy); te.push_back(1.01); pol.push_back(0);
+        }
+    }
+
+    std::vector<float> D_old, S_old, D_pol, S_pol;
+    assert(residual_map(xs.data(), ys.data(), te.data(), xs.size(), 1.0, 2, D_old, S_old, nullptr, nullptr, 640, 480, 1e-12f, nullptr));
+    assert(residual_map(xs.data(), ys.data(), te.data(), xs.size(), 1.0, 2, D_pol, S_pol, nullptr, nullptr, 640, 480, 1e-12f, pol.data()));
+
+    size_t c_idx = 200 * 640 + 200;
+    assert(D_old[c_idx] < 1e-5f);
+    assert(D_pol[c_idx] > 0.999f);
+    assert(std::abs(S_old[c_idx] - S_pol[c_idx]) < 1e-5f);
+
+    std::cout << "D_old=" << std::fixed << std::setprecision(4) << D_old[c_idx]
+              << " -> D_pol=" << D_pol[c_idx] << " (OK)\n";
+}
+
 int main(int argc, char** argv) {
     std::cout << "============================================================\n";
     std::cout << "      TESTY JEDNOSTKOWE I WALIDACJA NUMERYCZNA C++ (EVIMO2) \n";
@@ -407,6 +597,10 @@ int main(int argc, char** argv) {
     test_python_reference(data_dir);
     test_epipolar();
     test_adaptive_slicer();
+    test_iwe_contrast_and_peak_detector();
+    test_self_contained_foe_normal_flow();
+    test_normal_flow_cheirality_filter();
+    test_polarity_dual_channel_cancellation();
 
     std::cout << "============================================================\n";
     std::cout << "           WSZYSTKIE TESTY ZAKOŃCZONE SUKCESEM!             \n";

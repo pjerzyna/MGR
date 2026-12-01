@@ -33,6 +33,10 @@ struct AppArgs {
     std::string json_path = "";
     int warmup = 0;
     bool use_lut = true;                 // Prekomputowana tablica LUT dla O(1) undistort (Raspberry Pi 5)
+    bool use_polarity = true;            // Dwukanałowe przetwarzanie polaryzacji ON/OFF (Gallego 2022, Hua 2025)
+    bool no_comp = false;                // Tryb referencyjny bez kompensacji rotacji (R(t) = I)
+    std::string detector_mode = "residual"; // "residual" (Moduł I: D_pol) lub "iwe_peak" (Ref B: pik IWE)
+    float peak_ratio = 1.5f;             // Mnożnik progu piku IWE dla trybu "iwe_peak"
 
     // Okienkowanie adaptacyjne hybrydowe (Bounded Adaptive Windowing - Gallego 2022, Gehrig 2020)
     std::string slice_mode = "fixed";    // "fixed" (domyślny czasowy), "adaptive" (Dual-Trigger)
@@ -41,11 +45,12 @@ struct AppArgs {
     size_t n_target = 60000;             // docelowa liczba zdarzeń w oknie
     size_t n_min = 5000;                 // minimalna liczba zdarzeń w oknie
 
-    // Filtr epipolarny FOE (v2)
+    // Filtr epipolarny FOE (Moduł II: Normal Flow Cheirality — Hua CVPR 2025 / Ren ECCV 2024)
     bool epipolar = false;
-    double epipolar_thresh = 35.0;       // [deg]
-    double epipolar_min_speed = 0.05;    // [m/s]
-    int epipolar_max_shift = 8;          // [px]
+    std::string foe_source = "events";   // "events" (autonomiczny SOTA bez Vicona!) lub "oracle" (GT upper bound)
+    double epipolar_min_speed = 0.05;    // [m/s] (dla trybu oracle)
+    double nf_min_viol_frac = 0.15;      // Min. odsetek naruszeń cheiralności (n . u_epi < -0.05) -> IMO
+    double nf_max_mean_dot = 0.35;       // Max średni iloczyn n . u_epi dla IMO (tło ma E=2/pi ≈ 0.637)
     bool has_vcam_override = false;
     Vec3 vcam_override{0.0, 0.0, 0.0};
 
@@ -80,9 +85,10 @@ static bool parse_args(int argc, char** argv, AppArgs& a) {
         else if (s == "--warmup" && need(1)) a.warmup = std::atoi(argv[++i]);
         else if (s == "--out" && need(1)) a.out_dir = argv[++i];
         else if (s == "--epipolar") a.epipolar = true;
-        else if (s == "--epipolar-thresh" && need(1)) a.epipolar_thresh = std::atof(argv[++i]);
+        else if (s == "--foe-source" && need(1)) a.foe_source = argv[++i];
+        else if (s == "--nf-viol-frac" && need(1)) a.nf_min_viol_frac = std::atof(argv[++i]);
+        else if (s == "--nf-max-dot" && need(1)) a.nf_max_mean_dot = std::atof(argv[++i]);
         else if (s == "--epipolar-min-speed" && need(1)) a.epipolar_min_speed = std::atof(argv[++i]);
-        else if (s == "--epipolar-max-shift" && need(1)) a.epipolar_max_shift = std::atoi(argv[++i]);
         else if (s == "--vcam" && need(3)) {
             a.has_vcam_override = true;
             a.epipolar = true;
@@ -104,6 +110,11 @@ static bool parse_args(int argc, char** argv, AppArgs& a) {
         else if (s == "--no-png") a.png = false;
         else if (s == "--no-lut") a.use_lut = false;
         else if (s == "--lut") a.use_lut = true;
+        else if (s == "--no-polarity") a.use_polarity = false;
+        else if (s == "--polarity") a.use_polarity = true;
+        else if (s == "--no-comp") a.no_comp = true;
+        else if (s == "--detector" && need(1)) a.detector_mode = argv[++i];
+        else if (s == "--peak-ratio" && need(1)) a.peak_ratio = static_cast<float>(std::atof(argv[++i]));
         else if (s == "--slice-mode" && need(1)) a.slice_mode = argv[++i];
         else if (s == "--dt-min-ms" && need(1)) a.dt_min_ms = std::atof(argv[++i]);
         else if (s == "--dt-max-ms" && need(1)) a.dt_max_ms = std::atof(argv[++i]);
@@ -152,10 +163,15 @@ int main(int argc, char** argv) {
                   << "  --support F     Mnożnik progu wsparcia S (domyślnie 1.0)\n"
                   << "  --min-cells N   Min. liczba komórek 4x4 w klastrze (domyślnie 8)\n"
                   << "  --lag-ms F      Opóźnienie IMU w ms (domyślnie -15.7)\n"
-                  << "  --epipolar      Włącz filtr geometryczny FOE / linii epipolarnych (v2)\n"
-                  << "  --epipolar-thresh DEG Kąt progowy w stopniach (domyślnie 35.0)\n"
-                  << "  --epipolar-min-speed V Min. prędkość kamery do aktywacji filtru (domyślnie 0.05)\n"
-                  << "  --epipolar-max-shift S Max dopuszczalne przesunięcie NCC w px (domyślnie 8)\n"
+                  << "  --no-comp       Tryb referencyjny bez kompensacji rotacji (R(t) = I)\n"
+                  << "  --detector M    Tryb detektora: residual (domyślny, Moduł I) lub iwe_peak (kontrast IWE)\n"
+                  << "  --peak-ratio F  Próg piku dla --detector iwe_peak (domyślnie 1.5)\n"
+                  << "  --no-polarity   Wyłącz separację kanałów ON/OFF (tryb agnostyczny do ablacji)\n"
+                  << "  --epipolar      Włącz filtr epipolarny Normal Flow Cheirality (Moduł II)\n"
+                  << "  --foe-source S  Źródło FOE: events (domyślne, bez GT!) lub oracle (GT velocity)\n"
+                  << "  --nf-viol-frac F Min. odsetek naruszeń cheiralności dla IMO (domyślnie 0.15)\n"
+                  << "  --nf-max-dot F  Max średni rzut n.u_epi dla IMO (domyślnie 0.35)\n"
+                  << "  --epipolar-min-speed V Min. prędkość kamery w trybie oracle (domyślnie 0.05)\n"
                   << "  --vcam VX VY VZ Wymuszenie wektora prędkości kamery w m/s\n"
                   << "  --out DIR       Katalog wyjściowy wyników numerycznych\n"
                   << "  --json FILE     Zapisz podsumowanie metryk do pliku JSON\n"
@@ -255,6 +271,7 @@ int main(int argc, char** argv) {
 
     std::vector<double> imu_ts(n_imu);
     std::vector<Vec3> cal_w(n_imu);
+    std::vector<Vec3> raw_acc(n_imu);
     Mat3 R = default_R_imu2cam();
     Vec3 bias = default_gyro_bias();
 
@@ -262,6 +279,7 @@ int main(int argc, char** argv) {
         imu_ts[i] = imu_raw[i * 7 + 0];
         Vec3 raw_gyro{imu_raw[i * 7 + 1], imu_raw[i * 7 + 2], imu_raw[i * 7 + 3]};
         cal_w[i] = calibrated_gyro(raw_gyro, R, bias);
+        raw_acc[i] = Vec3{imu_raw[i * 7 + 4], imu_raw[i * 7 + 5], imu_raw[i * 7 + 6]};
     }
 
     // 3b. Wczytanie prędkości liniowej kamery (do filtru epipolarnego FOE v2)
@@ -323,7 +341,9 @@ int main(int argc, char** argv) {
     std::cout << "  EVIMO2 IMO DETECTOR v0 (C++ Engine) | Sekwencja: " << seq_p.filename().string() << "\n";
     std::cout << "  Zdarzeń w pliku : " << total_events << " (" << std::fixed << std::setprecision(2)
               << (t_last_ev - t_first_ev) << " s)\n";
-    std::cout << "  Próbek IMU      : " << n_imu << " | Opóźnienie d = " << a.lag_ms << " ms\n";
+    std::cout << "  Próbek IMU      : " << n_imu
+              << (a.no_comp ? " | KOMPENSACJA: WYŁĄCZONA (referencja R=I)" : (" | Opóźnienie d = " + std::to_string(a.lag_ms) + " ms"))
+              << " | Detektor: " << a.detector_mode << "\n";
     std::cout << "  Okienkowanie    : tryb " << a.slice_mode;
     if (a.slice_mode == "adaptive") {
         std::cout << " (N_target=" << a.n_target << ", dt=[" << a.dt_min_ms << ".." << a.dt_max_ms << "] ms)";
@@ -334,10 +354,13 @@ int main(int argc, char** argv) {
     std::cout << "  Parametry       : blur " << a.blur << " (2x), tau " << a.tau
               << ", support " << a.support << ", min_cells " << a.min_cells;
     if (a.epipolar) {
-        std::cout << " | FOE epipolar: theta < " << a.epipolar_thresh << " deg";
-        if (has_cam_vel || a.has_vcam_override) std::cout << " (v_cam active)";
-        else std::cout << " (v_cam: no data)";
+        std::cout << " | FOE (Normal Flow Cheirality): viol>=" << a.nf_min_viol_frac
+                  << ", mdot<" << a.nf_max_mean_dot;
+        if (a.has_vcam_override) std::cout << " [v_cam override]";
+        else if (a.foe_source == "oracle") std::cout << (has_cam_vel ? " [ORACLE GT v_cam]" : " [oracle: no data]");
+        else std::cout << " [SELF-CONTAINED bez GT!]";
     }
+    std::cout << " | Polaryzacja: " << (a.use_polarity ? "ON/OFF Dual-Channel" : "Wyłączona (agnostyczna)");
     std::cout << " | LUT: " << (a.use_lut ? "Włączona (O(1))" : "Wyłączona (8 iters)");
     std::cout << "\n";
     std::cout << "================================================================================\n";
@@ -368,6 +391,10 @@ int main(int argc, char** argv) {
     double total_warp_ms = 0.0;
     double total_det_ms = 0.0;
     double total_epi_ms = 0.0;
+    double total_iwe_var = 0.0;
+    double total_iwe_peak = 0.0;
+    size_t total_imo_events = 0;
+    size_t total_clusters = 0;
     size_t processed_events = 0;
     int processed_windows = 0;
 
@@ -380,6 +407,7 @@ int main(int argc, char** argv) {
     // Bufory wielokrotnego użytku per okno
     std::vector<float> xs, ys;
     std::vector<double> te;
+    std::vector<uint8_t> pol;
 
     for (size_t win_idx = 0; win_idx < slices.size(); ++win_idx) {
         const auto& slice = slices[win_idx];
@@ -435,48 +463,109 @@ int main(int argc, char** argv) {
         xs.resize(n);
         ys.resize(n);
         te.resize(n);
-        for (size_t i = 0; i < n; ++i) te[i] = win.events[i].t;
+        pol.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            te[i] = win.events[i].t;
+            pol[i] = win.events[i].p;
+        }
 
-        warp(win, imu_ts.data(), cal_w.data(), n_imu, lag_s, xs.data(), ys.data());
+        double effective_lag = a.no_comp ? std::numeric_limits<double>::quiet_NaN() : lag_s;
+        warp(win, imu_ts.data(), cal_w.data(), n_imu, effective_lag, xs.data(), ys.data());
 
         auto t2 = std::chrono::high_resolution_clock::now();
 
-        // 3. Detect IMO v1
-        std::vector<float> Es, Ls;
-        DetectResult res = detect_imo(xs.data(), ys.data(), te.data(), n, tc, det_params, &Es, &Ls);
+        // 3. Detect IMO (Moduł I residual [Dual-Channel ON/OFF] lub Ref B iwe_peak)
+        DetectResult res;
+        if (a.detector_mode == "iwe_peak") {
+            res = detect_imo_iwe_peak(xs.data(), ys.data(), n, det_params, a.peak_ratio);
+        } else {
+            res = detect_imo(xs.data(), ys.data(), te.data(), n, tc, det_params,
+                             nullptr, nullptr, DEFAULT_W, DEFAULT_H,
+                             a.use_polarity ? pol.data() : nullptr);
+        }
         auto t2_det_end = std::chrono::high_resolution_clock::now();
+
+        IweContrastStats iwe_st = iwe_contrast_stats(xs.data(), ys.data(), n);
 
         // 3b. Epipolar filter FOE (v2)
         int v1_clusters = res.n_clusters;
         size_t v1_imo_count = 0;
         for (bool b : res.is_imo) v1_imo_count += b;
 
-        Vec3 v_cam{0.0, 0.0, 0.0};
-        if (a.has_vcam_override) {
-            v_cam = a.vcam_override;
-        } else if (has_cam_vel && !cam_vel_ts.empty()) {
-            auto it = std::lower_bound(cam_vel_ts.begin(), cam_vel_ts.end(), tc);
-            size_t idx = std::distance(cam_vel_ts.begin(), it);
-            if (idx == 0) v_cam = cam_vel_v[0];
-            else if (idx >= cam_vel_ts.size()) v_cam = cam_vel_v.back();
-            else {
-                double dt = cam_vel_ts[idx] - cam_vel_ts[idx - 1];
-                double alpha = (dt > 1e-6) ? (tc - cam_vel_ts[idx - 1]) / dt : 0.0;
-                v_cam = cam_vel_v[idx - 1] * (1.0 - alpha) + cam_vel_v[idx] * alpha;
-            }
-        }
-
-        std::vector<ClusterEpipolarInfo> epi_info;
         double d_epi = 0.0;
-        if (a.epipolar && (v_cam.norm() >= a.epipolar_min_speed || a.has_vcam_override)) {
+        if (a.epipolar) {
             auto t_epi_0 = std::chrono::high_resolution_clock::now();
-            EpipolarParams epi_params;
-            epi_params.min_speed = a.epipolar_min_speed;
-            epi_params.angle_thresh_deg = a.epipolar_thresh;
-            epi_params.max_shift = a.epipolar_max_shift;
-            epi_params.enabled = true;
+            Vec3 v_cam{0.0, 0.0, 0.0};
+            bool foe_ready = false;
+            TimeSurface shared_ts;
+            PolarityTimeSurface shared_pts;
 
-            epi_info = filter_clusters_epipolar(res, Es.data(), Ls.data(), v_cam, intr, epi_params);
+            if (a.has_vcam_override) {
+                v_cam = a.vcam_override;
+                foe_ready = true;
+            } else if (a.foe_source == "oracle") {
+                if (has_cam_vel && !cam_vel_ts.empty()) {
+                    auto it = std::lower_bound(cam_vel_ts.begin(), cam_vel_ts.end(), tc);
+                    size_t idx = std::distance(cam_vel_ts.begin(), it);
+                    if (idx == 0) v_cam = cam_vel_v[0];
+                    else if (idx >= cam_vel_ts.size()) v_cam = cam_vel_v.back();
+                    else {
+                        double dt = cam_vel_ts[idx] - cam_vel_ts[idx - 1];
+                        double alpha = (dt > 1e-6) ? (tc - cam_vel_ts[idx - 1]) / dt : 0.0;
+                        v_cam = cam_vel_v[idx - 1] * (1.0 - alpha) + cam_vel_v[idx] * alpha;
+                    }
+                    foe_ready = (v_cam.norm() >= a.epipolar_min_speed);
+                }
+            } else {
+                // DOMYŚLNY TRYB AUTONOMICZNY (SOTA: Dual-Channel ON/OFF Normal Flow Cheirality + IMU ZUPT, ZERO GT!)
+                if (!imu_is_stationary(imu_ts.data(), cal_w.data(), raw_acc.data(), n_imu, tc)) {
+                    if (a.use_polarity) {
+                        shared_pts = build_polarity_time_surfaces(
+                            xs.data(), ys.data(), te.data(), pol.data(), n, tc, win_wlen, 2
+                        );
+                        if (!shared_pts.empty()) {
+                            FoeEstimate foe_est = estimate_foe_normal_flow(shared_pts, intr);
+                            if (foe_est.valid) {
+                                v_cam = foe_est.v_dir;
+                                foe_ready = true;
+                            }
+                        }
+                    } else {
+                        shared_ts = build_time_surface(xs.data(), ys.data(), te.data(), n, tc, win_wlen, 2);
+                        if (!shared_ts.empty()) {
+                            FoeEstimate foe_est = estimate_foe_normal_flow(
+                                xs.data(), ys.data(), te.data(), n, tc, intr, win_wlen,
+                                FoeEstParams(), DEFAULT_W, DEFAULT_H, &shared_ts
+                            );
+                            if (foe_est.valid) {
+                                v_cam = foe_est.v_dir;
+                                foe_ready = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (foe_ready) {
+                NormalFlowFilterParams nf_params;
+                nf_params.min_speed = a.epipolar_min_speed;
+                nf_params.min_viol_frac = a.nf_min_viol_frac;
+                nf_params.max_mean_dot = a.nf_max_mean_dot;
+                nf_params.enabled = true;
+                if (a.use_polarity) {
+                    if (shared_pts.empty()) {
+                        shared_pts = build_polarity_time_surfaces(
+                            xs.data(), ys.data(), te.data(), pol.data(), n, tc, win_wlen, 2
+                        );
+                    }
+                    filter_clusters_normal_flow(res, shared_pts, v_cam, intr, nf_params);
+                } else {
+                    if (shared_ts.empty()) {
+                        shared_ts = build_time_surface(xs.data(), ys.data(), te.data(), n, tc, win_wlen, 2);
+                    }
+                    filter_clusters_normal_flow(res, shared_ts, v_cam, intr, nf_params);
+                }
+            }
             auto t_epi_1 = std::chrono::high_resolution_clock::now();
             d_epi = std::chrono::duration<double, std::milli>(t_epi_1 - t_epi_0).count();
         }
@@ -486,6 +575,9 @@ int main(int argc, char** argv) {
         double d_det    = std::chrono::duration<double, std::milli>(t2_det_end - t2).count();
         double d_sum    = d_undist + d_warp + d_det + d_epi;
 
+        size_t imo_count = 0;
+        for (bool b : res.is_imo) imo_count += b;
+
         bool is_warmup = (static_cast<int>(win_idx) < a.warmup);
         if (!is_warmup) {
             total_undist_ms += d_undist;
@@ -493,12 +585,13 @@ int main(int argc, char** argv) {
             total_det_ms    += d_det;
             total_epi_ms    += d_epi;
             total_time_ms   += d_sum;
+            total_iwe_var   += iwe_st.variance;
+            total_iwe_peak  += iwe_st.max_peak;
+            total_imo_events += imo_count;
+            total_clusters  += static_cast<size_t>(res.n_clusters);
             processed_events += n;
             ++processed_windows;
         }
-
-        size_t imo_count = 0;
-        for (bool b : res.is_imo) imo_count += b;
 
         std::cout << std::setw(6)  << (is_warmup ? "warm" : std::to_string(processed_windows))
                   << std::setw(12) << std::fixed << std::setprecision(4) << tc
@@ -637,6 +730,10 @@ int main(int argc, char** argv) {
     }
 
     double throughput_mev = (processed_events / (total_time_ms * 1e-3)) * 1e-6;
+    double avg_iwe_var = processed_windows ? (total_iwe_var / processed_windows) : 0.0;
+    double avg_iwe_peak = processed_windows ? (total_iwe_peak / processed_windows) : 0.0;
+    std::cout << "  Kontrast IWE (śr.)       : Var = " << std::setprecision(4) << avg_iwe_var
+              << ", Max Peak = " << std::setprecision(1) << avg_iwe_peak << " ev/px\n";
     std::cout << "  Średnia przepustowość     : " << std::setprecision(2) << throughput_mev << " Mev/s\n";
     double rt_factor = (total_simulated_s * 1000.0) / std::max(total_time_ms, 1e-6);
     std::cout << "  Współczynnik czasu rzecz.: " << std::setprecision(2) << rt_factor
@@ -665,12 +762,22 @@ int main(int argc, char** argv) {
                << "  \"support\": " << a.support << ",\n"
                << "  \"min_cells\": " << a.min_cells << ",\n"
                << "  \"lag_ms\": " << a.lag_ms << ",\n"
+               << "  \"no_comp\": " << (a.no_comp ? "true" : "false") << ",\n"
+               << "  \"use_polarity\": " << (a.use_polarity ? "true" : "false") << ",\n"
+               << "  \"detector_mode\": \"" << a.detector_mode << "\",\n"
+               << "  \"peak_ratio\": " << a.peak_ratio << ",\n"
                << "  \"warmup_windows\": " << a.warmup << ",\n"
                << "  \"epipolar_enabled\": " << (a.epipolar ? "true" : "false") << ",\n"
-               << "  \"epipolar_thresh_deg\": " << a.epipolar_thresh << ",\n"
+               << "  \"foe_source\": \"" << a.foe_source << "\",\n"
+               << "  \"nf_min_viol_frac\": " << a.nf_min_viol_frac << ",\n"
+               << "  \"nf_max_mean_dot\": " << a.nf_max_mean_dot << ",\n"
                << "  \"epipolar_min_speed\": " << a.epipolar_min_speed << ",\n"
                << "  \"processed_windows\": " << processed_windows << ",\n"
                << "  \"processed_events\": " << processed_events << ",\n"
+               << "  \"total_imo_events\": " << total_imo_events << ",\n"
+               << "  \"total_clusters\": " << total_clusters << ",\n"
+               << "  \"avg_iwe_var\": " << avg_iwe_var << ",\n"
+               << "  \"avg_iwe_max_peak\": " << avg_iwe_peak << ",\n"
                << "  \"total_time_ms\": " << total_time_ms << ",\n"
                << "  \"avg_window_ms\": " << (processed_windows ? (total_time_ms / processed_windows) : 0.0) << ",\n"
                << "  \"avg_undist_ms\": " << (processed_windows ? (total_undist_ms / processed_windows) : 0.0) << ",\n"

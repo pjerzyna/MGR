@@ -2,8 +2,24 @@
 
 from .calibration import GYRO_BIAS, LAG_CONST_S, R_IMU2CAM, calibrated_gyro
 from .common import event_index_at_time, load_events, load_info
-from .detector import depth_for_events, detect_imo, residual_map, regions_for_frame
-from .epipolar import epipolar_direction, estimate_cluster_shift, filter_clusters_epipolar
+from .detector import (
+    depth_for_events,
+    detect_imo,
+    detect_imo_iwe_peak,
+    iwe_contrast_stats,
+    regions_for_frame,
+    residual_map,
+)
+from .epipolar import (
+    build_polarity_time_surfaces,
+    build_time_surface,
+    cluster_normal_flow_cheirality,
+    detect_imo_v2,
+    epipolar_direction,
+    estimate_foe_normal_flow,
+    filter_clusters_normal_flow,
+    imu_is_stationary,
+)
 from .geometry import UndistortLUT, nlerp, rodrigues_batch, undistort
 from .kinematics import CLASSES, kinematics, world_pose, load_tracks, pose_series
 from .rotcomp import (
@@ -48,10 +64,17 @@ __all__ = [
     "pose_series",
     "kinematics",
     "detect_imo",
+    "detect_imo_iwe_peak",
+    "iwe_contrast_stats",
     "residual_map",
     "regions_for_frame",
     "depth_for_events",
+    "build_time_surface",
+    "build_polarity_time_surfaces",
+    "cluster_normal_flow_cheirality",
+    "detect_imo_v2",
     "epipolar_direction",
-    "estimate_cluster_shift",
-    "filter_clusters_epipolar",
+    "estimate_foe_normal_flow",
+    "imu_is_stationary",
+    "filter_clusters_normal_flow",
 ]

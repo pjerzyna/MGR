@@ -142,18 +142,20 @@ def prep_window(
     t: np.ndarray,
     xy: np.ndarray,
     intr: Dict[str, Any],
-    lut: Optional[UndistortLUT] = None
+    lut: Optional[UndistortLUT] = None,
+    p: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Przygotowuje okno zdarzeń wokół chwili tc: odwraca dystorsję (opcjonalnie przez LUT O(1)), tworzy promienie i siatkę całkowania."""
     i0, i1 = np.searchsorted(t, [tc - wlen / 2.0, tc + wlen / 2.0])
     te = np.asarray(t[i0:i1], dtype=np.float64)
     pix = np.asarray(xy[i0:i1], dtype=np.float64)
+    pe = np.asarray(p[i0:i1], dtype=np.uint8) if p is not None else None
     if lut is not None:
         bx, by = lut.lookup(pix[:, 0], pix[:, 1])
     else:
         bx, by = undistort(pix[:, 0], pix[:, 1], intr)
     nst = max(2, int(round(wlen / 0.001)))
-    return dict(
+    out = dict(
         tc=tc,
         te=te,
         pix=pix,
@@ -164,6 +166,9 @@ def prep_window(
         intr=intr,
         lut=lut,
     )
+    if pe is not None:
+        out["pe"] = pe
+    return out
 
 
 def rot_matrices(win: Dict[str, Any], cal_ts: np.ndarray, cal_w: np.ndarray, d: float) -> np.ndarray:
