@@ -1,0 +1,538 @@
+// tracker.hpp: Module III — Lightweight DVS-SORT (6-state Event-Centroid Kalman + Hungarian + IMU-CMC)
+// Zero external dependencies (pure C++17 STL), 100% numerical parity with `python/evimo2/tracker.py`.
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <vector>
+#include <algorithm>
+#include <limits>
+
+#include "camera.hpp"
+#include "rotcomp.hpp"
+#include "detector.hpp"
+
+namespace evimo2 {
+
+struct ClusterDetection {
+    int cid = 0;
+    double cx = 0.0;        // Centroid ważony zdarzeniami klastra [px]
+    double cy = 0.0;
+    double x0 = 0.0;        // Ciasny bbox zdarzeń [x0, y0, w, h]
+    double y0 = 0.0;
+    double w = 4.0;
+    double h = 4.0;
+    int n_events = 0;
+};
+
+struct TrackerParams {
+    int min_hits = 2;                   // Histereza narodzin (wycina 1-klatkowe migotania FP)
+    int max_age = 3;                    // Maks. liczba kolejnych okien bez pomiaru przed usunięciem
+    double iou_threshold = 0.15;        // Próg IoU dla bramki dopasowania
+    double max_dist_px = 48.0;          // Próg odległości centroidów [px] (ratuje szybkie cienkie krawędzie DVS)
+    int instant_confirm_events = 3500;  // Natychmiastowe potwierdzenie ogromnych klastrów IMO (<= 0 wyłącza)
+    double max_dt_s = 0.25;             // Maks. przerwa między oknami przed resetem ścieżek
+};
+
+struct TrackedObject {
+    int id = 0;
+    int matched_cid = -1;
+    double cx = 0.0;
+    double cy = 0.0;
+    double vx = 0.0;                    // Prędkość obrazu [px/s]
+    double vy = 0.0;
+    double w = 4.0;
+    double h = 4.0;
+    int hits = 0;
+    int age = 0;
+    int time_since_update = 0;
+    bool confirmed = false;
+};
+
+struct TrackStepResult {
+    std::vector<int> confirmed_cids;
+    std::vector<TrackedObject> tracks;
+    int n_input_clusters = 0;
+    int n_confirmed_clusters = 0;
+    int n_suppressed_clusters = 0;
+};
+
+inline double compute_iou_xywh(double x1, double y1, double w1, double h1,
+                               double x2, double y2, double w2, double h2) {
+    double xA = std::max(x1, x2);
+    double yA = std::max(y1, y2);
+    double xB = std::min(x1 + w1, x2 + w2);
+    double yB = std::min(y1 + h1, y2 + h2);
+    double iw = std::max(0.0, xB - xA);
+    double ih = std::max(0.0, yB - yA);
+    double inter = iw * ih;
+    if (inter <= 0.0) return 0.0;
+    double uni = w1 * h1 + w2 * h2 - inter;
+    return inter / std::max(uni, 1e-9);
+}
+
+// Dokładny algorytm węgierski (Kuhn–Munkres O(min(R,C)^2 * max(R,C))) bez zależności zewnętrznych.
+// Zwraca posortowane pary (row_idx, col_idx). 100% zgodności z `hungarian_assignment` w Pythonie.
+inline std::vector<std::pair<int, int>> hungarian_assignment(
+    const std::vector<double>& cost_flat, int n_rows, int n_cols)
+{
+    std::vector<std::pair<int, int>> pairs;
+    if (n_rows <= 0 || n_cols <= 0) return pairs;
+
+    bool transposed = false;
+    int R = n_rows, C = n_cols;
+    std::vector<double> mat;
+    if (R > C) {
+        transposed = true;
+        mat.resize(static_cast<size_t>(C) * R);
+        for (int r = 0; r < R; ++r)
+            for (int c = 0; c < C; ++c)
+                mat[static_cast<size_t>(c) * R + r] = cost_flat[static_cast<size_t>(r) * C + c];
+        std::swap(R, C);
+    } else {
+        mat = cost_flat;
+    }
+
+    std::vector<double> u(R + 1, 0.0), v(C + 1, 0.0);
+    std::vector<int> p(C + 1, 0), way(C + 1, 0);
+    constexpr double INF = std::numeric_limits<double>::infinity();
+
+    for (int i = 1; i <= R; ++i) {
+        p[0] = i;
+        int j0 = 0;
+        std::vector<double> minv(C + 1, INF);
+        std::vector<uint8_t> used(C + 1, 0);
+        do {
+            used[j0] = 1;
+            int i0 = p[j0];
+            double delta = INF;
+            int j1 = 0;
+            const double* row_c = &mat[static_cast<size_t>(i0 - 1) * C];
+            for (int j = 1; j <= C; ++j) {
+                if (!used[j]) {
+                    double cur = row_c[j - 1] - u[i0] - v[j];
+                    if (cur < minv[j]) {
+                        minv[j] = cur;
+                        way[j] = j0;
+                    }
+                    if (minv[j] < delta) {
+                        delta = minv[j];
+                        j1 = j;
+                    }
+                }
+            }
+            for (int j = 0; j <= C; ++j) {
+                if (used[j]) {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+        } while (p[j0] != 0);
+
+        do {
+            int j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+        } while (j0 != 0);
+    }
+
+    for (int j = 1; j <= C; ++j) {
+        if (p[j] > 0) {
+            int r_idx = p[j] - 1;
+            int c_idx = j - 1;
+            if (transposed) pairs.emplace_back(c_idx, r_idx);
+            else pairs.emplace_back(r_idx, c_idx);
+        }
+    }
+    std::sort(pairs.begin(), pairs.end());
+    return pairs;
+}
+
+// Macierz obrotu dR = R_wc(t_curr)^T * R_wc(t_prev) do kompensacji rotacji kamery (IMU-CMC).
+inline Mat3 integrate_delta_rotation(double t_prev, double t_curr,
+                                     const double* cal_ts, const Vec3* cal_w, size_t n_imu,
+                                     double lag_s = 0.0) {
+    double dt = t_curr - t_prev;
+    if (dt <= 1e-5 || dt > 0.5 || n_imu == 0 || !cal_ts || !cal_w) {
+        return Mat3::identity();
+    }
+    int n_steps = std::max(2, static_cast<int>(std::round(dt / 0.002)));
+    double step_dt = dt / static_cast<double>(n_steps);
+    Mat3 R_prev_to_curr = Mat3::identity();
+    for (int k = 0; k < n_steps; ++k) {
+        double t_mid = t_prev + (static_cast<double>(k) + 0.5) * step_dt + lag_s;
+        Vec3 om = interp_vec3(t_mid, cal_ts, cal_w, n_imu);
+        R_prev_to_curr = R_prev_to_curr * rodrigues(om * step_dt);
+    }
+    return R_prev_to_curr.transpose();
+}
+
+// Ekstrakcja detekcji klastrów (centroid ważony zdarzeniami + ciasny bbox) w 1 przebiegu O(N) bez hashowania.
+inline std::vector<ClusterDetection> extract_cluster_detections(
+    const float* xs, const float* ys, size_t n,
+    const DetectResult& res, int min_events = 10)
+{
+    int max_cid = 0;
+    for (const auto& cl : res.clusters) {
+        if (cl.id > max_cid) max_cid = cl.id;
+    }
+    if (max_cid <= 0) {
+        // Fallback gdy `res.clusters` nie było wypełnione przez test jednostkowy
+        for (size_t i = 0; i < n; ++i) {
+            if (res.is_imo[i] && res.event_cluster[i] > max_cid) {
+                max_cid = res.event_cluster[i];
+            }
+        }
+    }
+    if (max_cid <= 0) return {};
+
+    struct Accum {
+        double sx = 0.0, sy = 0.0;
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        int cnt = 0;
+    };
+    std::vector<Accum> acc(static_cast<size_t>(max_cid) + 1);
+    const int* ec = res.event_cluster.data();
+    for (size_t i = 0; i < n; ++i) {
+        int cid = ec[i];
+        if (cid <= 0 || cid > max_cid || !res.is_imo[i]) continue;
+        float x = xs[i];
+        float y = ys[i];
+        Accum& a = acc[static_cast<size_t>(cid)];
+        a.sx += static_cast<double>(x);
+        a.sy += static_cast<double>(y);
+        if (x < a.x0) a.x0 = x;
+        if (x > a.x1) a.x1 = x;
+        if (y < a.y0) a.y0 = y;
+        if (y > a.y1) a.y1 = y;
+        a.cnt++;
+    }
+
+    std::vector<ClusterDetection> dets;
+    dets.reserve(res.clusters.size());
+    for (int cid = 1; cid <= max_cid; ++cid) {
+        const Accum& a = acc[static_cast<size_t>(cid)];
+        if (a.cnt < min_events) continue;
+        ClusterDetection d;
+        d.cid = cid;
+        d.cx = a.sx / static_cast<double>(a.cnt);
+        d.cy = a.sy / static_cast<double>(a.cnt);
+        d.x0 = static_cast<double>(a.x0);
+        d.y0 = static_cast<double>(a.y0);
+        d.w = std::max(static_cast<double>(a.x1 - a.x0), 4.0);
+        d.h = std::max(static_cast<double>(a.y1 - a.y0), 4.0);
+        d.n_events = a.cnt;
+        dets.push_back(d);
+    }
+    return dets;
+}
+
+class DvsSortTracker {
+public:
+    explicit DvsSortTracker(const TrackerParams& params = TrackerParams{}) : params_(params) {}
+
+    void reset() {
+        tracks_.clear();
+        next_id_ = 1;
+        has_last_t_ = false;
+        last_t_ = 0.0;
+    }
+
+    TrackStepResult step(const std::vector<ClusterDetection>& raw_dets,
+                         double t_curr,
+                         const CameraIntrinsics* intr = nullptr,
+                         const double* cal_ts = nullptr,
+                         const Vec3* cal_w = nullptr,
+                         size_t n_imu = 0,
+                         double lag_s = 0.0,
+                         const Mat3* dR_override = nullptr) {
+        std::vector<ClusterDetection> dets = raw_dets;
+        std::sort(dets.begin(), dets.end(), [](const ClusterDetection& a, const ClusterDetection& b) {
+            return a.cid < b.cid;
+        });
+
+        double dt = 0.040;
+        bool has_dR = (dR_override != nullptr);
+        Mat3 dR = has_dR ? (*dR_override) : Mat3::identity();
+
+        if (has_last_t_) {
+            double raw_dt = t_curr - last_t_;
+            if (raw_dt <= 0.0 || raw_dt > params_.max_dt_s) {
+                tracks_.clear();
+                has_dR = false;
+                dt = 0.040;
+            } else {
+                dt = raw_dt;
+                if (!has_dR && cal_ts && cal_w && n_imu > 0) {
+                    dR = integrate_delta_rotation(last_t_, t_curr, cal_ts, cal_w, n_imu, lag_s);
+                    has_dR = true;
+                }
+            }
+        }
+        has_last_t_ = true;
+        last_t_ = t_curr;
+
+        // 1. Predykcja wszystkich istniejących ścieżek
+        for (auto& tr : tracks_) {
+            tr.predict(dt, has_dR ? &dR : nullptr, intr);
+        }
+
+        // 2. Macierz kosztu (hybrydowy IoU + odległość centroidów) i asocjacja węgierska
+        int n_t = static_cast<int>(tracks_.size());
+        int n_d = static_cast<int>(dets.size());
+        std::vector<uint8_t> matched_d(n_d, 0);
+        std::vector<std::pair<int, int>> matches;
+
+        if (n_t > 0 && n_d > 0) {
+            std::vector<double> cost(static_cast<size_t>(n_t) * n_d, 1e3);
+            std::vector<uint8_t> valid_pair(static_cast<size_t>(n_t) * n_d, 0);
+            double max_d = std::max(params_.max_dist_px, 1e-6);
+
+            for (int ti = 0; ti < n_t; ++ti) {
+                const auto& tr = tracks_[ti];
+                double tx0 = tr.cx - 0.5 * tr.w;
+                double ty0 = tr.cy - 0.5 * tr.h;
+                for (int di = 0; di < n_d; ++di) {
+                    const auto& det = dets[di];
+                    double iou = compute_iou_xywh(tx0, ty0, tr.w, tr.h, det.x0, det.y0, det.w, det.h);
+                    double dist = std::hypot(tr.cx - det.cx, tr.cy - det.cy);
+                    if (iou >= params_.iou_threshold || dist <= params_.max_dist_px) {
+                        size_t idx = static_cast<size_t>(ti) * n_d + di;
+                        cost[idx] = 0.7 * (1.0 - iou) + 0.3 * std::min(dist / max_d, 1.0);
+                        valid_pair[idx] = 1;
+                    }
+                }
+            }
+
+            auto assigned = hungarian_assignment(cost, n_t, n_d);
+            for (const auto& pr : assigned) {
+                size_t idx = static_cast<size_t>(pr.first) * n_d + pr.second;
+                if (valid_pair[idx]) {
+                    matches.push_back(pr);
+                    matched_d[pr.second] = 1;
+                }
+            }
+        }
+
+        // 3. Aktualizacja dopasowanych ścieżek
+        std::vector<int> confirmed_cids;
+        for (const auto& pr : matches) {
+            auto& tr = tracks_[pr.first];
+            tr.update(dets[pr.second]);
+            if (is_confirmed(tr)) {
+                confirmed_cids.push_back(dets[pr.second].cid);
+            }
+        }
+
+        // 4. Nowe ścieżki dla niedopasowanych detekcji
+        for (int di = 0; di < n_d; ++di) {
+            if (matched_d[di]) continue;
+            KalmanTrack tr(next_id_++, dets[di]);
+            if (is_confirmed(tr)) {
+                confirmed_cids.push_back(dets[di].cid);
+            }
+            tracks_.push_back(tr);
+        }
+
+        // 5. Usunięcie wygasłych ścieżek
+        tracks_.erase(
+            std::remove_if(tracks_.begin(), tracks_.end(),
+                           [&](const KalmanTrack& tr) { return tr.time_since_update > params_.max_age; }),
+            tracks_.end()
+        );
+
+        std::sort(confirmed_cids.begin(), confirmed_cids.end());
+
+        TrackStepResult out;
+        out.confirmed_cids = confirmed_cids;
+        out.n_input_clusters = n_d;
+        out.n_confirmed_clusters = static_cast<int>(confirmed_cids.size());
+        out.n_suppressed_clusters = n_d - out.n_confirmed_clusters;
+        for (const auto& tr : tracks_) {
+            if (!is_confirmed(tr)) continue;
+            TrackedObject obj;
+            obj.id = tr.id;
+            obj.matched_cid = tr.matched_cid;
+            obj.cx = tr.cx; obj.cy = tr.cy;
+            obj.vx = tr.vx; obj.vy = tr.vy;
+            obj.w = tr.w; obj.h = tr.h;
+            obj.hits = tr.hits;
+            obj.age = tr.age;
+            obj.time_since_update = tr.time_since_update;
+            obj.confirmed = true;
+            out.tracks.push_back(obj);
+        }
+        return out;
+    }
+
+    // Filtruje wynik `DetectResult` in-place, usuwając niepotwierdzone 1-klatkowe migotania FP.
+    TrackStepResult filter_detect_result(DetectResult& res,
+                                         const float* xs, const float* ys, size_t n,
+                                         double t_curr,
+                                         const CameraIntrinsics* intr = nullptr,
+                                         const double* cal_ts = nullptr,
+                                         const Vec3* cal_w = nullptr,
+                                         size_t n_imu = 0,
+                                         double lag_s = 0.0) {
+        auto dets = extract_cluster_detections(xs, ys, n, res, 10);
+        TrackStepResult tr_res = step(dets, t_curr, intr, cal_ts, cal_w, n_imu, lag_s);
+
+        if (tr_res.n_suppressed_clusters == 0 &&
+            static_cast<int>(res.clusters.size()) == tr_res.n_confirmed_clusters) {
+            return tr_res;
+        }
+
+        int max_cid = 0;
+        for (const auto& cl : res.clusters) {
+            if (cl.id > max_cid) max_cid = cl.id;
+        }
+        for (int cid : tr_res.confirmed_cids) {
+            if (cid > max_cid) max_cid = cid;
+        }
+        std::vector<uint8_t> keep(static_cast<size_t>(max_cid) + 1, 0);
+        for (int cid : tr_res.confirmed_cids) {
+            if (cid > 0 && cid <= max_cid) keep[static_cast<size_t>(cid)] = 1;
+        }
+
+        int* ec = res.event_cluster.data();
+        for (size_t i = 0; i < n; ++i) {
+            int cid = ec[i];
+            if (cid > 0 && res.is_imo[i]) {
+                if (cid > max_cid || !keep[static_cast<size_t>(cid)]) {
+                    res.is_imo[i] = false;
+                    ec[i] = 0;
+                }
+            }
+        }
+        std::vector<ClusterInfo> kept_clusters;
+        kept_clusters.reserve(tr_res.confirmed_cids.size());
+        for (const auto& cl : res.clusters) {
+            if (cl.id > 0 && cl.id <= max_cid && keep[static_cast<size_t>(cl.id)]) {
+                kept_clusters.push_back(cl);
+            }
+        }
+        res.clusters = std::move(kept_clusters);
+        res.n_clusters = static_cast<int>(res.clusters.size());
+        return tr_res;
+    }
+
+private:
+    struct KalmanTrack {
+        int id = 0;
+        int matched_cid = -1;
+        double cx = 0.0, vx = 0.0, px00 = 16.0, px01 = 0.0, px11 = 40000.0;
+        double cy = 0.0, vy = 0.0, py00 = 16.0, py01 = 0.0, py11 = 40000.0;
+        double w = 4.0, pw = 25.0;
+        double h = 4.0, ph = 25.0;
+        int age = 1;
+        int hits = 1;
+        int time_since_update = 0;
+        int last_events = 0;
+
+        KalmanTrack(int track_id, const ClusterDetection& det)
+            : id(track_id), matched_cid(det.cid),
+              cx(det.cx), cy(det.cy),
+              w(std::max(det.w, 4.0)), h(std::max(det.h, 4.0)),
+              last_events(det.n_events) {}
+
+        void predict(double dt, const Mat3* dR, const CameraIntrinsics* intr) {
+            if (dR && intr) {
+                double rx = (cx - intr->cx) / intr->fx;
+                double ry = (cy - intr->cy) / intr->fy;
+                Vec3 r2 = (*dR) * Vec3{rx, ry, 1.0};
+                if (r2.z > 1e-3) {
+                    cx = intr->fx * (r2.x / r2.z) + intr->cx;
+                    cy = intr->fy * (r2.y / r2.z) + intr->cy;
+                }
+            }
+
+            double dt_n = std::max(dt / 0.033, 0.25);
+            double q_pos = 4.0 * dt_n;
+            double q_vel = 4000.0 * dt_n;
+            double q_sz = 6.0 * dt_n;
+
+            cx += vx * dt;
+            px00 = px00 + 2.0 * dt * px01 + dt * dt * px11 + q_pos;
+            px01 = px01 + dt * px11;
+            px11 = px11 + q_vel;
+
+            cy += vy * dt;
+            py00 = py00 + 2.0 * dt * py01 + dt * dt * py11 + q_pos;
+            py01 = py01 + dt * py11;
+            py11 = py11 + q_vel;
+
+            pw += q_sz;
+            ph += q_sz;
+
+            age += 1;
+            time_since_update += 1;
+            matched_cid = -1;
+        }
+
+        void update(const ClusterDetection& det) {
+            constexpr double r_pos = 9.0;
+            constexpr double r_sz = 16.0;
+
+            double sx = px00 + r_pos;
+            double kx0 = px00 / sx;
+            double kx1 = px01 / sx;
+            double yx = det.cx - cx;
+            cx += kx0 * yx;
+            vx += kx1 * yx;
+            double a00 = 1.0 - kx0, a10 = -kx1;
+            double ap00 = a00 * px00;
+            double ap01 = a00 * px01;
+            double ap10 = a10 * px00 + px01;
+            double ap11 = a10 * px01 + px11;
+            px00 = ap00 * a00 + kx0 * kx0 * r_pos;
+            px01 = ap00 * a10 + ap01 + kx0 * kx1 * r_pos;
+            px11 = ap10 * a10 + ap11 + kx1 * kx1 * r_pos;
+
+            double sy = py00 + r_pos;
+            double ky0 = py00 / sy;
+            double ky1 = py01 / sy;
+            double yy = det.cy - cy;
+            cy += ky0 * yy;
+            vy += ky1 * yy;
+            double b00 = 1.0 - ky0, b10 = -ky1;
+            double bp00 = b00 * py00;
+            double bp01 = b00 * py01;
+            double bp10 = b10 * py00 + py01;
+            double bp11 = b10 * py01 + py11;
+            py00 = bp00 * b00 + ky0 * ky0 * r_pos;
+            py01 = bp00 * b10 + bp01 + ky0 * ky1 * r_pos;
+            py11 = bp10 * b10 + bp11 + ky1 * ky1 * r_pos;
+
+            double sw = pw + r_sz;
+            double kw = pw / sw;
+            w = std::max(w + kw * (det.w - w), 4.0);
+            pw = (1.0 - kw) * (1.0 - kw) * pw + kw * kw * r_sz;
+
+            double sh = ph + r_sz;
+            double kh = ph / sh;
+            h = std::max(h + kh * (det.h - h), 4.0);
+            ph = (1.0 - kh) * (1.0 - kh) * ph + kh * kh * r_sz;
+
+            hits += 1;
+            time_since_update = 0;
+            last_events = det.n_events;
+            matched_cid = det.cid;
+        }
+    };
+
+    bool is_confirmed(const KalmanTrack& tr) const {
+        return (tr.hits >= params_.min_hits) ||
+               (params_.instant_confirm_events > 0 && tr.last_events >= params_.instant_confirm_events);
+    }
+
+    TrackerParams params_;
+    std::vector<KalmanTrack> tracks_;
+    int next_id_ = 1;
+    bool has_last_t_ = false;
+    double last_t_ = 0.0;
+};
+
+} // namespace evimo2

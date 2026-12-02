@@ -35,6 +35,16 @@ from .rotcomp import (
     warp,
     warp_translation,
 )
+from .tracker import (
+    ClusterDetection,
+    DvsSortTracker,
+    TrackedObject,
+    TrackerParams,
+    compute_iou,
+    extract_cluster_detections,
+    hungarian_assignment,
+    integrate_delta_rotation,
+)
 
 __version__ = "0.1.0"
 __all__ = [
@@ -79,4 +89,12 @@ __all__ = [
     "estimate_foe_normal_flow",
     "imu_is_stationary",
     "filter_clusters_normal_flow",
+    "ClusterDetection",
+    "TrackerParams",
+    "TrackedObject",
+    "DvsSortTracker",
+    "compute_iou",
+    "hungarian_assignment",
+    "integrate_delta_rotation",
+    "extract_cluster_detections",
 ]

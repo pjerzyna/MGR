@@ -809,9 +809,16 @@ def detect_imo_v2(
         pred_v2 = pred_v1.copy()
         n_cl_v2 = len(clusters)
 
+    event_cluster = np.zeros(len(xs), dtype=np.int32)
+    if pred_v2.any():
+        m_ok = ok & pred_v2
+        event_cluster[m_ok] = lab[cy[m_ok], cx[m_ok]]
+
     return {
         "pred_v1": pred_v1,
         "pred_v2": pred_v2,
+        "event_cluster": event_cluster,
+        "cell_labels": lab,
         "n_clusters_v1": len(clusters),
         "n_clusters_v2": n_cl_v2,
         "clusters": clusters,

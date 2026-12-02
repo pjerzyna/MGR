@@ -14,6 +14,7 @@
 #include "rotcomp.hpp"
 #include "detector.hpp"
 #include "epipolar.hpp"
+#include "tracker.hpp"
 #include "viz.hpp"
 #include "npy.hpp"
 
@@ -57,6 +58,12 @@ struct AppArgs {
     bool has_vcam_override = false;
     Vec3 vcam_override{0.0, 0.0, 0.0};
 
+    // Moduł III: Lekki tracker międzyklatkowy DVS-SORT (6-stanowy Kalman + Węgierski + IMU-CMC)
+    bool use_track = false;
+    int track_min_hits = 2;
+    int track_max_age = 3;
+    int track_instant_events = 3500;
+
     // Wizualizacja
     std::string viz_dir = "";
     std::string viz_mode = "both";       // "both", "sensor", "warped"
@@ -96,6 +103,11 @@ static bool parse_args(int argc, char** argv, AppArgs& a) {
         else if (s == "--irls-iters" && need(1)) a.irls_iters = std::atoi(argv[++i]);
         else if (s == "--no-joint-seg") a.use_joint_seg = false;
         else if (s == "--joint-seg") a.use_joint_seg = true;
+        else if (s == "--track") a.use_track = true;
+        else if (s == "--no-track") a.use_track = false;
+        else if (s == "--track-min-hits" && need(1)) a.track_min_hits = std::atoi(argv[++i]);
+        else if (s == "--track-max-age" && need(1)) a.track_max_age = std::atoi(argv[++i]);
+        else if (s == "--track-instant-events" && need(1)) a.track_instant_events = std::atoi(argv[++i]);
         else if (s == "--epipolar-min-speed" && need(1)) a.epipolar_min_speed = std::atof(argv[++i]);
         else if (s == "--vcam" && need(3)) {
             a.has_vcam_override = true;
@@ -433,13 +445,22 @@ int main(int argc, char** argv) {
     double total_warp_ms = 0.0;
     double total_det_ms = 0.0;
     double total_epi_ms = 0.0;
+    double total_track_ms = 0.0;
     double total_iwe_var = 0.0;
     double total_iwe_peak = 0.0;
     size_t total_imo_events = 0;
     size_t total_clusters = 0;
+    size_t total_suppressed_flicker = 0;
+    size_t total_tracked_objects = 0;
     size_t processed_events = 0;
     int processed_windows = 0;
     int joint_refined_windows = 0;
+
+    TrackerParams tr_params;
+    tr_params.min_hits = a.track_min_hits;
+    tr_params.max_age = a.track_max_age;
+    tr_params.instant_confirm_events = a.track_instant_events;
+    DvsSortTracker tracker(tr_params);
 
     // Tablica LUT została zainicjalizowana przed opcjonalną synchronizacją Auto-Lag powyżej.
 
@@ -596,10 +617,25 @@ int main(int argc, char** argv) {
             d_epi = std::chrono::duration<double, std::milli>(t_epi_1 - t_epi_0).count();
         }
 
+        // 4b. Moduł III: Lekki tracker międzyklatkowy DVS-SORT (6-stanowy Kalman + Węgierski + IMU-CMC)
+        double d_track = 0.0;
+        TrackStepResult tr_res;
+        if (a.use_track) {
+            auto t_tr_0 = std::chrono::high_resolution_clock::now();
+            tr_res = tracker.filter_detect_result(
+                res, xs.data(), ys.data(), n, tc, &intr,
+                a.no_comp ? nullptr : imu_ts.data(),
+                a.no_comp ? nullptr : cal_w.data(),
+                a.no_comp ? 0 : n_imu, lag_s
+            );
+            auto t_tr_1 = std::chrono::high_resolution_clock::now();
+            d_track = std::chrono::duration<double, std::milli>(t_tr_1 - t_tr_0).count();
+        }
+
         double d_undist = std::chrono::duration<double, std::milli>(t1 - t0).count();
         double d_warp   = std::chrono::duration<double, std::milli>(t2 - t1).count();
         double d_det    = std::chrono::duration<double, std::milli>(t2_det_end - t2).count();
-        double d_sum    = d_undist + d_warp + d_det + d_epi;
+        double d_sum    = d_undist + d_warp + d_det + d_epi + d_track;
 
         size_t imo_count = 0;
         for (bool b : res.is_imo) imo_count += b;
@@ -610,11 +646,14 @@ int main(int argc, char** argv) {
             total_warp_ms   += d_warp;
             total_det_ms    += d_det;
             total_epi_ms    += d_epi;
+            total_track_ms  += d_track;
             total_time_ms   += d_sum;
             total_iwe_var   += iwe_st.variance;
             total_iwe_peak  += iwe_st.max_peak;
             total_imo_events += imo_count;
             total_clusters  += static_cast<size_t>(res.n_clusters);
+            total_suppressed_flicker += static_cast<size_t>(tr_res.n_suppressed_clusters);
+            total_tracked_objects += tr_res.tracks.size();
             processed_events += n;
             ++processed_windows;
             if (win_joint_refined) ++joint_refined_windows;
@@ -745,7 +784,15 @@ int main(int argc, char** argv) {
     if (a.epipolar) {
         std::cout << ", epipolar: " << (total_epi_ms / processed_windows) << " ms";
     }
+    if (a.use_track) {
+        std::cout << ", track: " << std::setprecision(3) << (total_track_ms / processed_windows) << " ms"
+                  << std::setprecision(2);
+    }
     std::cout << ")\n";
+    if (a.use_track) {
+        std::cout << "  Tracker DVS-SORT (M3)    : wycięto " << total_suppressed_flicker
+                  << " migotań 1-klatkowych, aktywnych ścieżek (suma): " << total_tracked_objects << "\n";
+    }
 
     double total_simulated_s = 0.0;
     int count_trig = 0;
@@ -818,6 +865,10 @@ int main(int argc, char** argv) {
                << "  \"avg_warp_ms\": " << (processed_windows ? (total_warp_ms / processed_windows) : 0.0) << ",\n"
                << "  \"avg_detect_ms\": " << (processed_windows ? (total_det_ms / processed_windows) : 0.0) << ",\n"
                << "  \"avg_epipolar_ms\": " << (processed_windows ? (total_epi_ms / processed_windows) : 0.0) << ",\n"
+               << "  \"tracking_enabled\": " << (a.use_track ? "true" : "false") << ",\n"
+               << "  \"avg_track_ms\": " << (processed_windows ? (total_track_ms / processed_windows) : 0.0) << ",\n"
+               << "  \"suppressed_flicker_clusters\": " << total_suppressed_flicker << ",\n"
+               << "  \"tracked_objects_total\": " << total_tracked_objects << ",\n"
                << "  \"throughput_mev\": " << throughput_mev << ",\n"
                << "  \"rt_factor\": " << rt_factor << "\n"
                << "}\n";

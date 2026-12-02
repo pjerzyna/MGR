@@ -14,6 +14,7 @@
 #include "rotcomp.hpp"
 #include "detector.hpp"
 #include "epipolar.hpp"
+#include "tracker.hpp"
 #include "npy.hpp"
 
 using namespace evimo2;
@@ -798,6 +799,88 @@ void test_auto_imu_lag_sync() {
               << "ms, d_pos=" << r_pos.lag_ms << "ms, zupt=OK (OK)\n";
 }
 
+void test_dvs_sort_tracker() {
+    std::cout << "[17/17] Testowanie Modułu III DVS-SORT (Kalman 6D + Węgierski + IMU-CMC)... ";
+
+    // 1. Test algorytmu węgierskiego (3x3 oraz 3x2)
+    std::vector<double> C3 = {9.0, 1.0, 5.0, 2.0, 8.0, 6.0, 7.0, 4.0, 1.0};
+    auto p3 = hungarian_assignment(C3, 3, 3);
+    assert(p3.size() == 3 && p3[0].second == 1 && p3[1].second == 0 && p3[2].second == 2);
+
+    std::vector<double> C_tall = {10.0, 1.0, 2.0, 9.0, 8.0, 7.0};
+    auto pt = hungarian_assignment(C_tall, 3, 2);
+    assert(pt.size() == 2 && pt[0].first == 0 && pt[0].second == 1 && pt[1].first == 1 && pt[1].second == 0);
+
+    // 2. Test histerezy migotań + zbieżności prędkości (vx=125, vy=-50 px/s)
+    TrackerParams tp;
+    tp.min_hits = 2;
+    tp.max_age = 3;
+    tp.instant_confirm_events = 3500;
+    DvsSortTracker tracker(tp);
+
+    std::vector<ClusterDetection> d0 = {
+        ClusterDetection{1, 100.0, 200.0, 85.0, 185.0, 30.0, 30.0, 500},
+        ClusterDetection{2, 400.0, 300.0, 390.0, 290.0, 20.0, 20.0, 200},
+        ClusterDetection{3, 250.0, 100.0, 200.0, 60.0, 100.0, 80.0, 5000},
+    };
+    auto r0 = tracker.step(d0, 0.00);
+    assert(r0.confirmed_cids.size() == 1 && r0.confirmed_cids[0] == 3 && r0.n_suppressed_clusters == 2);
+
+    TrackedObject last_tr;
+    for (int k = 1; k <= 6; ++k) {
+        double t = k * 0.04;
+        double cx = 100.0 + 125.0 * t;
+        double cy = 200.0 - 50.0 * t;
+        std::vector<ClusterDetection> dk = {
+            ClusterDetection{10 + k, cx, cy, cx - 15.0, cy - 15.0, 30.0, 30.0, 500}
+        };
+        auto rk = tracker.step(dk, t);
+        assert(rk.confirmed_cids.size() == 1 && rk.confirmed_cids[0] == 10 + k);
+        bool found = false;
+        for (const auto& tr : rk.tracks) {
+            if (tr.matched_cid == 10 + k) { last_tr = tr; found = true; }
+        }
+        assert(found && last_tr.id == 1);
+    }
+    assert(std::abs(last_tr.vx - 125.0) < 20.0 && std::abs(last_tr.vy - (-50.0)) < 15.0);
+
+    // 3. Test IMU-CMC przy szybkim obrocie 2.5 rad/s
+    CameraIntrinsics intr;
+    intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
+    std::vector<double> imu_ts(501);
+    std::vector<Vec3> imu_w(501);
+    for (int i = 0; i <= 500; ++i) {
+        imu_ts[i] = 0.5 * (i / 500.0);
+        imu_w[i] = Vec3{0.0, 2.5, 0.0};
+    }
+
+    TrackerParams tp_cmc;
+    tp_cmc.min_hits = 1; tp_cmc.max_age = 2; tp_cmc.iou_threshold = 0.2; tp_cmc.max_dist_px = 25.0;
+    DvsSortTracker tr_cmc(tp_cmc), tr_no(tp_cmc);
+
+    std::vector<ClusterDetection> c0 = {ClusterDetection{1, 320.0, 240.0, 305.0, 225.0, 30.0, 30.0, 400}};
+    auto rc0 = tr_cmc.step(c0, 0.10, &intr, imu_ts.data(), imu_w.data(), imu_ts.size(), 0.0);
+    auto rn0 = tr_no.step(c0, 0.10);
+    int id0_c = rc0.tracks[0].id;
+    int id0_n = rn0.tracks[0].id;
+
+    Mat3 dR = integrate_delta_rotation(0.10, 0.14, imu_ts.data(), imu_w.data(), imu_ts.size(), 0.0);
+    Vec3 p1 = dR * Vec3{0.0, 0.0, 1.0};
+    double cx1 = 500.0 * (p1.x / p1.z) + 320.0;
+    double cy1 = 500.0 * (p1.y / p1.z) + 240.0;
+    std::vector<ClusterDetection> c1 = {ClusterDetection{2, cx1, cy1, cx1 - 15.0, cy1 - 15.0, 30.0, 30.0, 400}};
+    auto rc1 = tr_cmc.step(c1, 0.14, &intr, imu_ts.data(), imu_w.data(), imu_ts.size(), 0.0);
+    auto rn1 = tr_no.step(c1, 0.14);
+
+    int id1_c = -1, id1_n = -1;
+    for (const auto& t : rc1.tracks) if (t.matched_cid == 2) id1_c = t.id;
+    for (const auto& t : rn1.tracks) if (t.matched_cid == 2) id1_n = t.id;
+    assert(id1_c == id0_c && id1_n != id0_n);
+
+    std::cout << "vx=" << std::fixed << std::setprecision(1) << last_tr.vx
+              << ", vy=" << last_tr.vy << " px/s, cmc=OK (OK)\n";
+}
+
 int main(int argc, char** argv) {
     std::cout << "============================================================\n";
     std::cout << "      TESTY JEDNOSTKOWE I WALIDACJA NUMERYCZNA C++ (EVIMO2) \n";
@@ -821,6 +904,7 @@ int main(int argc, char** argv) {
     test_joint_segmentation_giant_imo();
     test_sobel_hessian_planarity_filter();
     test_auto_imu_lag_sync();
+    test_dvs_sort_tracker();
 
     std::cout << "============================================================\n";
     std::cout << "           WSZYSTKIE TESTY ZAKOŃCZONE SUKCESEM!             \n";
