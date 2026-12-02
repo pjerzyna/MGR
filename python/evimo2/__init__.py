@@ -24,6 +24,7 @@ from .geometry import UndistortLUT, nlerp, rodrigues_batch, undistort
 from .kinematics import CLASSES, kinematics, world_pose, load_tracks, pose_series
 from .rotcomp import (
     AdaptiveWindowConfig,
+    estimate_imu_lag,
     generate_adaptive_windows,
     generate_fixed_windows,
     gt_rot_matrices,
@@ -50,6 +51,7 @@ __all__ = [
     "nlerp",
     "prep_window",
     "AdaptiveWindowConfig",
+    "estimate_imu_lag",
     "generate_adaptive_windows",
     "generate_fixed_windows",
     "rot_matrices",

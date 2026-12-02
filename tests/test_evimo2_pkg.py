@@ -223,3 +223,64 @@ def test_polarity_dual_channel_residual_map():
     assert "pe" in win and len(win["pe"]) == len(pe) and int(win["pe"].sum()) == len(x0)
 
 
+def test_estimate_imu_lag_synthetic_and_stationary():
+    """Syntetyczny test automatycznej synchronizacji IMU-DVS (CMax): odzysk d < 0, d > 0 oraz fallback ZUPT."""
+    intr = {"fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0, "k1": 0.0, "k2": 0.0, "p1": 0.0, "p2": 0.0}
+    # Syntetyczna scena: 25 ostrych pionowych/poziomych krawędzi ON/OFF pod czystą rotacją sinusoidalną
+    # omega_y(t) = A * sin(2*pi*f*t) -> theta_y(t) = (A/(2*pi*f)) * (1 - cos(2*pi*f*t))
+    A = 1.6
+    freq = 1.0
+    w_freq = 2.0 * np.pi * freq
+
+    # Punkty świata w kątach bazowych (160 punktów na ostrych liniach)
+    u0_grid = np.linspace(-0.42, 0.42, 8)
+    v0_grid = np.linspace(-0.32, 0.32, 20)
+    uu, vv = np.meshgrid(u0_grid, v0_grid)
+    bx0, by0 = uu.ravel(), vv.ravel()
+    pol0 = ((np.arange(len(bx0)) % 2) == 0).astype(np.uint8)
+
+    # Zdarzenia przez 1.6 s co 1 ms (1600 kroków * 160 punktów)
+    ts_steps = np.linspace(0.0, 1.6, 1601)
+    t_list, x_list, y_list, p_list = [], [], [], []
+    for t_s in ts_steps:
+        th = (A / w_freq) * (1.0 - np.cos(w_freq * t_s))
+        # R_wc(t) = exp([0, th, 0]) => P_c(t) = R_wc(t)^T P_w = R_y(-th) P_w
+        c, s = np.cos(-th), np.sin(-th)
+        xc = c * bx0 + s * 1.0
+        zc = -s * bx0 + c * 1.0
+        px = 500.0 * (xc / zc) + 320.0
+        py = 500.0 * (by0 / zc) + 240.0
+        ok = (px >= 2.0) & (px <= 637.0) & (py >= 2.0) & (py <= 477.0)
+        t_list.append(np.full(int(ok.sum()), t_s, dtype=np.float64))
+        x_list.append(px[ok])
+        y_list.append(py[ok])
+        p_list.append(pol0[ok])
+
+    t_ev = np.concatenate(t_list)
+    xy_ev = np.column_stack([np.concatenate(x_list), np.concatenate(y_list)])
+    p_ev = np.concatenate(p_list)
+    cal_ts = np.linspace(-0.1, 1.7, 1801)
+
+    # 1. Test ujemnego opóźnienia d_true = -26.0 ms (czysty CMax, prior_weight = 0.0!)
+    for d_true_ms in (-26.0, +18.0):
+        d_true = d_true_ms * 1e-3
+        cal_w = np.zeros((len(cal_ts), 3), dtype=np.float64)
+        cal_w[:, 1] = A * np.sin(w_freq * (cal_ts - d_true))
+        res = rotcomp.estimate_imu_lag(
+            t_ev, xy_ev, p_ev, cal_ts, cal_w, intr,
+            prior_lag_s=0.0, prior_weight=0.0, max_windows=6,
+        )
+        assert res["valid"] is True
+        assert abs(res["lag_ms"] - d_true_ms) < 1.5, f"Expected {d_true_ms} ms, got {res['lag_ms']:.2f} ms"
+
+    # 2. Test kamery statycznej (ZUPT fallback do prior_lag_s)
+    cal_w_zero = np.zeros((len(cal_ts), 3), dtype=np.float64)
+    res_stat = rotcomp.estimate_imu_lag(
+        t_ev, xy_ev, p_ev, cal_ts, cal_w_zero, intr, prior_lag_s=-0.0157,
+    )
+    assert res_stat["valid"] is False
+    assert res_stat["reason"] == "low_excitation"
+    assert np.isclose(res_stat["lag_s"], -0.0157)
+
+
+

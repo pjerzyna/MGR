@@ -30,3 +30,10 @@ python/scripts/quick.py
 /cpp/apps/viewer/evimo2_viewer
 /cpp/viewer/evimo2_viewer
 /evimo2_viewer
+
+# Large generated animations & intermediate per-run dumps (kept locally, excluded from git)
+/results/v2_epipolar_foe/sota_eval/gifs/
+/results/v2_epipolar_foe/sota_eval/anim_*/
+/results/v2_epipolar_foe/sota_eval/*.gif
+/results/v2_epipolar_foe/sota_eval/*.webp
+/results/**/cpp_scene*.json

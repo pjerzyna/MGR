@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Kompleksowa ewaluacja SOTA i diagnostyka wizualna FOE dla Modułu II (Normal Flow Cheirality, ZERO GT).
+"""Kompleksowa ewaluacja finalnego potoku SOTA i diagnostyka wizualna FOE (ZERO GT).
+
+Finalny stos SOTA (100% parytetu Python <-> C++17, zero Vicona / Ground Truth w detekcji):
+  - Auto-Sync IMU-DVS: automatyczna synchronizacja czasowa MAP-CMax (Gallego 2018/2022)
+  - Polaryzacja ON/OFF: dwukanałowa mapa residuów D_pol i rozdzielne Time Surfaces
+  - Sobel 3x3 + Hesjan: filtr płaskości/krzywizny płaszczyzny czasowej (Ren ECCV 2024)
+  - Cauchy-IRLS + JointSeg: odporna estymacja FOE i segmentacja łączna (Hua CVPR 2025)
+  - Maska klastra: dokładny kontur klastra (dylatacja 1 kom.) zamiast prostokąta bbox
 
 Porównuje w spójnych warunkach (punkty pracy tau=0.30 oraz tau=0.50, blur=3):
   1. Ref A   — Brak kompensacji (R = I)
-  2. Moduł I — Kompensacja rotacji SO(3) (żyroskop IMU)
-  3. Moduł II (Autonomiczny SOTA) — IMU ZUPT + Znormalizowane SAE (T/wlen) + Normal Flow FOE + Cheirality (ZERO GT!)
+  2. Moduł I — Kompensacja rotacji SO(3) (żyroskop IMU + Auto-Sync)
+  3. Moduł II (Autonomiczny SOTA) — Pełny stos SOTA (ZERO GT!)
   4. Moduł II (Oracle) — Górna granica referencyjna z prędkością kamery z Vicona
 
 Generuje w `results/v2_epipolar_foe/sota_eval/`:
-  - Tabele CSV/JSON dla 7 sekwencji EVIMO2 (tau=0.30 oraz tau=0.50),
-  - Benchmarki wydajności C++17 (Moduł I vs Moduł II fixed 40ms vs Moduł II adaptive Dual-Trigger),
+  - Tabele CSV/JSON dla 7 sekwencji EVIMO2 (tau=0.30 oraz tau=0.50 + wyniki Auto-Sync),
+  - Benchmarki wydajności C++17 (Moduł I vs Moduł II fixed 40ms vs Moduł II adaptive Dual-Trigger z --auto-lag),
   - 4-panelowe plansze diagnostyczne FOE & Normal Flow Cheirality (bez kolizji napisów),
   - Zbiorczy wykres 3-panelowy (FPR, F1, Wydajność C++),
   - Animację diagnostyczną GIF/WebP dla `scene13_01`.
@@ -73,17 +80,28 @@ def compute_metrics(tp: int, fp: int, p_tot: int, n_tot: int):
     return {"recall": rec, "fpr": fpr, "precision": prec, "iou": iou, "f1": f1}
 
 
-def eval_sequence_both_taus(seq_name, seq_path, desc, cat, lag_ms, max_frames=30, blur=3):
-    """Ocenia wszystkie 4 warianty jednocześnie dla tau=0.30 oraz tau=0.50."""
+def eval_sequence_both_taus(seq_name, seq_path, desc, cat, vicon_lag_ms, max_frames=30, blur=3, lag_ms_override=None):
+    """Ocenia wszystkie 4 warianty jednocześnie dla tau=0.30 oraz tau=0.50 z automatyczną synchronizacją IMU-DVS."""
     H, W = 480, 640
     sp = Path(seq_path)
     with open(sp / "dataset_intrinsics.json") as f:
         intr = json.load(f)
     info = ev.load_info(sp)
     t_ev, xy_ev, p_ev = ev.load_events(sp)
+    lut = ev.UndistortLUT(intr)
     raw_imu = np.load(sp / "dataset_imu.npy")
     cal_ts, cal_w, raw_acc = raw_imu[:, 0], ev.calibrated_gyro(raw_imu[:, 1:4]), raw_imu[:, 4:7]
     vel_gt = np.load(sp / "dataset_cam_velocity.npy")
+
+    # Automatyczna synchronizacja czasowa IMU-DVS (MAP-CMax, ZERO GT!)
+    if lag_ms_override is not None:
+        sync_res = {
+            "valid": False, "lag_s": lag_ms_override * 1e-3, "lag_ms": float(lag_ms_override),
+            "n_windows": 0, "contrast_swing": 0.0, "reason": "manual",
+        }
+    else:
+        sync_res = ev.estimate_imu_lag(t_ev, xy_ev, p_ev, cal_ts, cal_w, intr, lut=lut)
+    lag_s = float(sync_res["lag_s"])
 
     fts = {
         int(d.get("fid", d.get("frame_id", i))): float(d["ts"])
@@ -107,12 +125,11 @@ def eval_sequence_both_taus(seq_name, seq_path, desc, cat, lag_ms, max_frames=30
     err_2d_list = []
     foe_active = 0
     total_frames = 0
-    lag_s = lag_ms * 1e-3
 
     for fid in valid_fids:
         tsf = fts[fid]
         wlen = 0.040
-        win = ev.prep_window(tsf, wlen, t_ev, xy_ev, intr, p=p_ev)
+        win = ev.prep_window(tsf, wlen, t_ev, xy_ev, intr, lut=lut, p=p_ev)
         if len(win["te"]) < 5000:
             continue
         te = win["te"]
@@ -174,6 +191,11 @@ def eval_sequence_both_taus(seq_name, seq_path, desc, cat, lag_ms, max_frames=30
         "category": cat,
         "description": desc,
         "frames": total_frames,
+        "vicon_lag_ms": float(vicon_lag_ms),
+        "auto_lag_ms": float(sync_res["lag_ms"]),
+        "auto_lag_valid": bool(sync_res["valid"]),
+        "auto_lag_reason": str(sync_res["reason"]),
+        "auto_lag_swing": float(sync_res["contrast_swing"]),
         "foe_active_pct": 100.0 * foe_active / max(total_frames, 1),
         "med_2d_epi_err_deg": float(np.median(err_2d_list)) if err_2d_list else None,
         "by_tau": {},
@@ -198,14 +220,14 @@ def benchmark_cpp_suite():
         ("mod2_fixed", ["--epipolar", "--foe-source", "events", "--slice-mode", "fixed"]),
         ("mod2_adaptive", ["--epipolar", "--foe-source", "events", "--slice-mode", "adaptive"]),
     ]
-    for seq_name, seq_path, desc, cat, lag_ms in SEQUENCES:
+    for seq_name, seq_path, desc, cat, _vicon_lag_ms in SEQUENCES:
         entry = {"sequence": seq_name, "category": cat, "description": desc}
         for cname, flags in configs:
             jf = OUT_DIR / f"cpp_{seq_name}_{cname}.json"
             cmd = [
                 str(CPP_BIN), seq_path,
                 "--window-ms", "40", "--step-ms", "40", "--max-windows", "25",
-                "--warmup", "2", "--blur", "3", "--tau", "0.3", "--lag-ms", str(lag_ms),
+                "--warmup", "2", "--blur", "3", "--tau", "0.3", "--auto-lag",
                 "--json", str(jf),
             ] + flags
             ret = subprocess.run(cmd, capture_output=True, text=True)
@@ -341,15 +363,15 @@ def render_foe_diagnostic_quad(seq_path, seq_label, fid, lag_ms, save_path, tau=
 
     err_str = f"Błąd 2D pola FOE: {err_2d:.1f}°" if err_2d is not None else "Kamera statyczna / brak translacji"
     fig.suptitle(
-        f"Diagnostyka Modułu II (Autonomiczny Normal Flow FOE + Cheirality) — {seq_label}",
-        color="#f8fafc", fontsize=16, fontweight="bold", y=0.968
+        f"Diagnostyka Finalnego Potoku SOTA (Auto-Sync + ON/OFF + Sobel/Hesjan + IRLS/JointSeg) — {seq_label}",
+        color="#f8fafc", fontsize=14.5, fontweight="bold", y=0.968
     )
     fig.text(
         0.5, 0.933,
-        f"Klatka: {fid:03d}  |  t = {tsf:.3f} s  |  τ = {tau:.2f}, blur = {blur}  |  "
-        f"FOE aktywne: {'TAK' if foe['valid'] else 'NIE (ZUPT/guard)'}  |  "
-        f"Cheiralność inliers: {foe['inlier_frac']:.1%}  |  Pokrycie: {foe['tile_coverage']:.0%}  |  {err_str}",
-        color="#93c5fd", fontsize=10.5, ha="center", fontweight="bold"
+        f"Klatka: {fid:03d}  |  t = {tsf:.3f} s  |  Auto-Sync d = {lag_ms:+.1f} ms  |  τ = {tau:.2f}  |  "
+        f"FOE: {'TAK' if foe['valid'] else 'ZUPT'}  |  "
+        f"Inliers: {foe['inlier_frac']:.1%}  |  Pokrycie: {foe['tile_coverage']:.0%}  |  {err_str}",
+        color="#93c5fd", fontsize=10.2, ha="center", fontweight="bold"
     )
 
     # ==========================================================
@@ -499,8 +521,8 @@ def render_summary_chart(qual_rows, cpp_rows, save_path, tau_key="0.3"):
     fig, axes = plt.subplots(1, 3, figsize=(20, 6.4), facecolor="#0b0f19")
     fig.subplots_adjust(wspace=0.22, left=0.045, right=0.985, top=0.82, bottom=0.20)
     fig.suptitle(
-        f"Moduł II (Autonomiczny Normal Flow FOE + Cheirality, ZERO GT) — Ewaluacja na 7 Sekwencjach EVIMO2 (τ={tau_key})",
-        color="#f8fafc", fontsize=14.5, fontweight="bold", y=0.95
+        f"Finalny Potok SOTA (Auto-Sync + ON/OFF + Sobel/Hesjan + IRLS/JointSeg + Maska, ZERO GT) — 7 Sekwencji EVIMO2 (τ={tau_key})",
+        color="#f8fafc", fontsize=13.5, fontweight="bold", y=0.95
     )
 
     # Panel 1: FPR
@@ -551,16 +573,19 @@ def render_summary_chart(qual_rows, cpp_rows, save_path, tau_key="0.3"):
 
 
 def main():
-    print("=== EWALUACJA SOTA MODUŁU II (NORMAL FLOW FOE + CHEIRALITY, ZERO GT) ===")
+    print("=== EWALUACJA FINALNEGO POTOKU SOTA (AUTO-SYNC + ON/OFF + SOBEL/HESJAN + IRLS/JOINTSEG + MASKA, ZERO GT) ===")
     qual_rows = []
-    for seq_name, seq_path, desc, cat, lag_ms in SEQUENCES:
-        r = eval_sequence_both_taus(seq_name, seq_path, desc, cat, lag_ms)
+    auto_lags_by_seq = {}
+    for seq_name, seq_path, desc, cat, vicon_lag_ms in SEQUENCES:
+        r = eval_sequence_both_taus(seq_name, seq_path, desc, cat, vicon_lag_ms)
         qual_rows.append(r)
+        auto_lags_by_seq[seq_name] = r["auto_lag_ms"]
         d3 = r["by_tau"]["0.3"]
         d5 = r["by_tau"]["0.5"]
         e2 = f"{r['med_2d_epi_err_deg']:4.1f}°" if r["med_2d_epi_err_deg"] is not None else "  n/a"
+        lag_tag = f"{r['auto_lag_ms']:+5.1f}ms({'OK' if r['auto_lag_valid'] else 'FB'})"
         print(
-            f"{seq_name[:26]:26s} | err2D={e2} | "
+            f"{seq_name[:26]:26s} | lag={lag_tag:12s} | err2D={e2} | "
             f"[τ=0.3] FPR: {d3['ref_a']['fpr']:4.1%}->{d3['mod1']['fpr']:4.1%}->{d3['mod2_self']['fpr']:4.1%} "
             f"F1: {d3['mod1']['f1']:4.1%}->{d3['mod2_self']['f1']:4.1%} | "
             f"[τ=0.5] FPR: {d5['ref_a']['fpr']:4.1%}->{d5['mod1']['fpr']:4.1%}->{d5['mod2_self']['fpr']:4.1%} "
@@ -570,11 +595,12 @@ def main():
     with open(OUT_DIR / "sota_quality_7seqs.json", "w") as f:
         json.dump(qual_rows, f, indent=2)
 
-    # Zapis CSV zbiorczego (oba punkty pracy tau=0.3 i tau=0.5)
+    # Zapis CSV zbiorczego (oba punkty pracy tau=0.3 i tau=0.5 + Auto-Sync)
     with open(OUT_DIR / "sota_quality_7seqs.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow([
-            "sequence", "category", "tau", "med_2d_epi_err_deg",
+            "sequence", "category", "tau", "vicon_lag_ms", "auto_lag_ms", "auto_lag_valid",
+            "med_2d_epi_err_deg",
             "ref_a_fpr", "mod1_fpr", "mod2_self_fpr", "mod2_oracle_fpr",
             "ref_a_prec", "mod1_prec", "mod2_self_prec", "mod2_oracle_prec",
             "ref_a_rec", "mod1_rec", "mod2_self_rec",
@@ -585,6 +611,7 @@ def main():
                 d = r["by_tau"][tk]
                 w.writerow([
                     r["sequence"], r["category"], tk,
+                    round(r["vicon_lag_ms"], 2), round(r["auto_lag_ms"], 2), int(r["auto_lag_valid"]),
                     round(r["med_2d_epi_err_deg"], 2) if r["med_2d_epi_err_deg"] is not None else "",
                     round(d["ref_a"]["fpr"], 4), round(d["mod1"]["fpr"], 4), round(d["mod2_self"]["fpr"], 4), round(d["mod2_oracle"]["fpr"], 4),
                     round(d["ref_a"]["precision"], 4), round(d["mod1"]["precision"], 4), round(d["mod2_self"]["precision"], 4), round(d["mod2_oracle"]["precision"], 4),
@@ -593,7 +620,7 @@ def main():
                     round(d["fpr_red_vs_m1"], 2),
                 ])
 
-    print("\n=== BENCHMARK C++17: Moduł I vs Moduł II fixed (40ms) vs Moduł II adaptive (10-40ms) ===")
+    print("\n=== BENCHMARK C++17 (--auto-lag): Moduł I vs Moduł II fixed (40ms) vs Moduł II adaptive (10-40ms) ===")
     cpp_rows = benchmark_cpp_suite()
     with open(OUT_DIR / "sota_cpp_7seqs.json", "w") as f:
         json.dump(cpp_rows, f, indent=2)
@@ -603,6 +630,7 @@ def main():
         m2a = c.get("mod2_adaptive", {})
         print(
             f"{c['sequence'][:26]:26s} | "
+            f"sync={m2f.get('lag_ms',0):+5.1f}ms ({m2f.get('lag_sync_time_ms',0):5.1f}ms) | "
             f"M1={m1.get('avg_window_ms',0):5.2f}ms ({m1.get('rt_factor',0):4.2f}x) | "
             f"M2_fix={m2f.get('avg_window_ms',0):5.2f}ms ({m2f.get('rt_factor',0):4.2f}x, epi={m2f.get('avg_epipolar_ms',0):4.2f}ms) | "
             f"M2_adp={m2a.get('avg_window_ms',0):5.2f}ms ({m2a.get('rt_factor',0):4.2f}x, epi={m2a.get('avg_epipolar_ms',0):4.2f}ms)"
@@ -613,12 +641,15 @@ def main():
     render_summary_chart(qual_rows, cpp_rows, OUT_DIR / "summary_sota_v1_vs_v2_tau05.png", tau_key="0.5")
     print(f"Zapisano wykresy zbiorcze w {OUT_DIR}/")
 
-    # 4-panelowe plansze diagnostyczne FOE
+    # 4-panelowe plansze diagnostyczne FOE (z automatycznie wyznaczonym lag_ms — ZERO GT!)
+    lag_13_01 = auto_lags_by_seq["scene13_dyn_test_01_000000"]
+    lag_14_05 = auto_lags_by_seq["scene14_dyn_test_05_000000"]
+    lag_14_04 = auto_lags_by_seq["scene14_dyn_test_04_000000"]
     diag_specs = [
-        ("data/npz_left_camera_imo/left_camera/imo/train/scene13_dyn_test_01_000000", "scene13_01 (silna paralaksa translacyjna)", 55, -30.9, "foe_diag_scene13_01_f55.png", 0.3),
-        ("data/npz_left_camera_imo/left_camera/imo/train/scene13_dyn_test_01_000000", "scene13_01 (silna paralaksa translacyjna)", 60, -30.9, "foe_diag_scene13_01_f60.png", 0.3),
-        ("data/npz_left_camera_imo/left_camera/imo/eval/scene14_dyn_test_05_000000", "scene14_05 (dominująca rotacja)", 85, -15.6, "foe_diag_scene14_05_f85.png", 0.3),
-        ("data/npz_left_camera_imo/left_camera/imo/eval/scene14_dyn_test_04_000000", "scene14_04 (rotacja + mały ruch)", 60, -15.7, "foe_diag_scene14_04_f60.png", 0.5),
+        ("data/npz_left_camera_imo/left_camera/imo/train/scene13_dyn_test_01_000000", "scene13_01 (silna paralaksa translacyjna)", 55, lag_13_01, "foe_diag_scene13_01_f55.png", 0.3),
+        ("data/npz_left_camera_imo/left_camera/imo/train/scene13_dyn_test_01_000000", "scene13_01 (silna paralaksa translacyjna)", 60, lag_13_01, "foe_diag_scene13_01_f60.png", 0.3),
+        ("data/npz_left_camera_imo/left_camera/imo/eval/scene14_dyn_test_05_000000", "scene14_05 (dominująca rotacja)", 85, lag_14_05, "foe_diag_scene14_05_f85.png", 0.3),
+        ("data/npz_left_camera_imo/left_camera/imo/eval/scene14_dyn_test_04_000000", "scene14_04 (rotacja + mały ruch)", 60, lag_14_04, "foe_diag_scene14_04_f60.png", 0.5),
     ]
     for sp, lbl, fid, lag_ms, fname, tau in diag_specs:
         out_p = OUT_DIR / fname
@@ -634,7 +665,7 @@ def main():
         p = anim_dir / f"frame_{fid:04d}.png"
         render_foe_diagnostic_quad(
             "data/npz_left_camera_imo/left_camera/imo/train/scene13_dyn_test_01_000000",
-            "scene13_01 (silna paralaksa translacyjna)", fid, -30.9, p, tau=0.3
+            "scene13_01 (silna paralaksa translacyjna)", fid, lag_13_01, p, tau=0.3
         )
         anim_pngs.append(p)
     frames = [Image.open(p).convert("RGB") for p in anim_pngs]

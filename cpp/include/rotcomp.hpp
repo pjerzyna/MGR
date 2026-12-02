@@ -5,6 +5,9 @@
 #include <vector>
 #include <algorithm>
 #include <limits>
+#include <string>
+#include <numeric>
+#include <chrono>
 
 #include "camera.hpp"
 #include "calibration.hpp"
@@ -409,6 +412,390 @@ inline void iwe(const float* xs, const float* ys, size_t n,
         img[idx + W]     += w10;
         img[idx + W + 1] += w11;
     }
+}
+
+// Parametry automatycznej synchronizacji czasowej IMU-DVS metodą maksymalizacji kontrastu (CMax, ZERO GT)
+// Wzorowane na SOTA: Gallego CVPR 2018 / TPAMI 2022; Furgale IROS 2013 (Kalibr); Mueggler TRO 2018.
+struct LagSyncParams {
+    double lag_min_s = -0.050;
+    double lag_max_s = 0.030;
+    double coarse_step_s = 0.004;
+    double fine_half_s = 0.004;
+    double fine_step_s = 0.001;
+    double wlen_s = 0.060;
+    int max_windows = 12;
+    int min_windows = 3;
+    double min_sep_s = 0.10;
+    size_t min_events_per_win = 4000;
+    size_t max_events_per_win = 12000;
+    double min_alpha_rad_s2 = 2.5;
+    double min_omega_rad_s = 0.30;
+    double min_contrast_swing = 0.03;
+    double prior_lag_s = LAG_CONST_S;
+    double prior_sigma_s = 0.025;
+    double prior_weight = 0.04;
+    bool use_polarity = true;
+    int W = DEFAULT_W;
+    int H = DEFAULT_H;
+};
+
+struct LagSyncResult {
+    bool valid = false;
+    double lag_s = LAG_CONST_S;
+    double lag_ms = LAG_CONST_S * 1e3;
+    int n_windows = 0;
+    double max_omega = 0.0;
+    double max_alpha = 0.0;
+    double contrast_swing = 0.0;
+    double elapsed_ms = 0.0;
+    std::string reason = "insufficient_data";
+};
+
+inline double exact_median(std::vector<double> vals) {
+    if (vals.empty()) return 0.0;
+    std::sort(vals.begin(), vals.end());
+    size_t n = vals.size();
+    if (n % 2 == 1) return vals[n / 2];
+    return 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
+}
+
+inline double image_variance_double(const float* img, size_t n_pix) {
+    if (n_pix == 0) return 0.0;
+    double sum = 0.0;
+    double sum2 = 0.0;
+    for (size_t i = 0; i < n_pix; ++i) {
+        double v = static_cast<double>(img[i]);
+        sum += v;
+        sum2 += v * v;
+    }
+    double mean = sum / static_cast<double>(n_pix);
+    double var = sum2 / static_cast<double>(n_pix) - mean * mean;
+    return var > 0.0 ? var : 0.0;
+}
+
+// Automatyczna estymacja opóźnienia czasowego IMU-DVS (Coarse-to-Fine MAP-CMax z polaryzacją ON/OFF).
+// Zgodna bitowo z `evimo2.rotcomp.estimate_imu_lag` w Pythonie.
+template <typename GetTime, typename GetX, typename GetY, typename GetP>
+inline LagSyncResult estimate_imu_lag(
+    size_t total_events,
+    GetTime get_time, GetX get_x, GetY get_y, GetP get_p,
+    const double* cal_ts, const Vec3* cal_w, size_t n_imu,
+    const CameraIntrinsics& intr,
+    const UndistortLUT* lut = nullptr,
+    const LagSyncParams& p = LagSyncParams{})
+{
+    auto t_start_clock = std::chrono::high_resolution_clock::now();
+    auto finish = [&](LagSyncResult r) {
+        auto t_end_clock = std::chrono::high_resolution_clock::now();
+        r.elapsed_ms = std::chrono::duration<double, std::milli>(t_end_clock - t_start_clock).count();
+        return r;
+    };
+
+    LagSyncResult fallback;
+    fallback.lag_s = p.prior_lag_s;
+    fallback.lag_ms = p.prior_lag_s * 1e3;
+    fallback.reason = "insufficient_data";
+
+    if (total_events < p.min_events_per_win || n_imu < 10) {
+        return finish(fallback);
+    }
+
+    double t_ev_lo = get_time(0);
+    double t_ev_hi = get_time(total_events - 1);
+    double max_abs_lag = std::max(std::abs(p.lag_min_s), std::abs(p.lag_max_s));
+    double margin = std::max(0.10, 0.5 * p.wlen_s + max_abs_lag + 0.02);
+    double t0 = std::max(t_ev_lo, cal_ts[0]) + margin;
+    double t1 = std::min(t_ev_hi, cal_ts[n_imu - 1]) - margin;
+    if (t1 <= t0 + 0.04) {
+        fallback.reason = "short_sequence";
+        return finish(fallback);
+    }
+
+    // 1. Deterministyczne próbkowanie IMU na jednorodnej siatce dt = 10 ms
+    constexpr double dt_grid = 0.010;
+    int n_pts = static_cast<int>((t1 - t0) / dt_grid) + 1;
+    int n_pad = n_pts + 8;
+    std::vector<Vec3> w_pad(n_pad);
+    for (int j = 0; j < n_pad; ++j) {
+        double tj = t0 + static_cast<double>(j - 4) * dt_grid;
+        w_pad[j] = interp_vec3(tj, cal_ts, cal_w, n_imu);
+    }
+
+    std::vector<Vec3> w_sm(n_pad, Vec3{0.0, 0.0, 0.0});
+    for (int j = 1; j < n_pad - 1; ++j) {
+        w_sm[j] = (w_pad[j - 1] + w_pad[j] + w_pad[j + 1]) * (1.0 / 3.0);
+    }
+
+    std::vector<double> dw_norm(n_pad, 0.0);
+    std::vector<double> w_norm(n_pad, 0.0);
+    for (int j = 0; j < n_pad; ++j) {
+        w_norm[j] = w_sm[j].norm();
+    }
+    for (int j = 2; j < n_pad - 2; ++j) {
+        Vec3 dw = (w_sm[j + 1] - w_sm[j - 1]) * (1.0 / (2.0 * dt_grid));
+        dw_norm[j] = dw.norm();
+    }
+
+    std::vector<double> cand_t(n_pts), dw_win(n_pts), w_win(n_pts);
+    double max_alpha_all = 0.0, max_omega_all = 0.0;
+    for (int k = 0; k < n_pts; ++k) {
+        cand_t[k] = t0 + static_cast<double>(k) * dt_grid;
+        int j = k + 4;
+        double sum_dw = 0.0, sum_w = 0.0;
+        for (int off = -2; off <= 2; ++off) {
+            sum_dw += dw_norm[j + off];
+            sum_w  += w_norm[j + off];
+        }
+        dw_win[k] = 0.2 * sum_dw;
+        w_win[k]  = 0.2 * sum_w;
+        if (dw_win[k] > max_alpha_all) max_alpha_all = dw_win[k];
+        if (w_win[k]  > max_omega_all) max_omega_all = w_win[k];
+    }
+    fallback.max_alpha = max_alpha_all;
+    fallback.max_omega = max_omega_all;
+
+    // Helper: binary search na get_time (równoważne np.searchsorted(..., side='left'))
+    auto lower_bound_ev = [&](double target) -> size_t {
+        size_t lo = 0, hi = total_events;
+        while (lo < hi) {
+            size_t mid = lo + ((hi - lo) >> 1);
+            if (get_time(mid) < target) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    };
+
+    // 2. Dobór okien o maksymalnym |d(omega)/dt| z separacją min_sep_s
+    std::vector<int> order(n_pts);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if (dw_win[a] != dw_win[b]) return dw_win[a] > dw_win[b];
+        return a < b;
+    });
+
+    struct ChosenWin { double tc; double alpha; double omega; size_t i0; size_t i1; };
+    std::vector<ChosenWin> chosen;
+    chosen.reserve(p.max_windows);
+    for (int k : order) {
+        if (dw_win[k] < p.min_alpha_rad_s2) break;
+        double tc = cand_t[k];
+        bool too_close = false;
+        for (const auto& c : chosen) {
+            if (std::abs(tc - c.tc) < p.min_sep_s) { too_close = true; break; }
+        }
+        if (too_close) continue;
+
+        size_t i0 = lower_bound_ev(tc - 0.5 * p.wlen_s);
+        size_t i1 = lower_bound_ev(tc + 0.5 * p.wlen_s);
+        if (i1 <= i0 || (i1 - i0) < p.min_events_per_win) continue;
+
+        chosen.push_back(ChosenWin{tc, dw_win[k], w_win[k], i0, i1});
+        if (static_cast<int>(chosen.size()) >= p.max_windows) break;
+    }
+
+    std::sort(chosen.begin(), chosen.end(), [](const ChosenWin& a, const ChosenWin& b) {
+        return a.tc < b.tc;
+    });
+
+    double chosen_max_omega = 0.0, chosen_max_alpha = 0.0;
+    for (const auto& c : chosen) {
+        if (c.omega > chosen_max_omega) chosen_max_omega = c.omega;
+        if (c.alpha > chosen_max_alpha) chosen_max_alpha = c.alpha;
+    }
+    if (static_cast<int>(chosen.size()) < p.min_windows || chosen_max_omega < p.min_omega_rad_s) {
+        fallback.n_windows = static_cast<int>(chosen.size());
+        fallback.reason = "low_excitation";
+        return finish(fallback);
+    }
+
+    // Przygotowanie okien z deterministycznym równomiernym podpróbkowaniem do max_events_per_win
+    std::vector<EventWindow> wins;
+    wins.reserve(chosen.size());
+    int nst = std::max(2, static_cast<int>(std::round(p.wlen_s / 0.001)));
+    double dt_step = p.wlen_s / static_cast<double>(nst);
+
+    for (const auto& c : chosen) {
+        size_t count = c.i1 - c.i0;
+        if (count < p.min_events_per_win) continue;
+        size_t stride = (p.max_events_per_win > 0 && count > p.max_events_per_win)
+                        ? (count / p.max_events_per_win)
+                        : 1;
+        EventWindow w;
+        w.tc = c.tc;
+        w.wlen = p.wlen_s;
+        w.intr = intr;
+        w.kref = nst / 2;
+        w.grid.resize(nst + 1);
+        double t_lo = c.tc - 0.5 * p.wlen_s;
+        for (int g = 0; g <= nst; ++g) w.grid[g] = t_lo + g * dt_step;
+
+        w.events.reserve((count + stride - 1) / stride);
+        for (size_t off = 0; off < count; off += stride) {
+            size_t src = c.i0 + off;
+            float x = get_x(src);
+            float y = get_y(src);
+            WarpedEvent we;
+            we.t = get_time(src);
+            we.px = x;
+            we.py = y;
+            we.p = get_p(src);
+            if (lut && !lut->empty()) {
+                we.bearing = lut->lookup(static_cast<int>(x), static_cast<int>(y));
+            } else {
+                double bx = 0.0, by = 0.0;
+                undistort_point(x, y, intr, bx, by, 8);
+                we.bearing = Vec3{bx, by, 1.0};
+            }
+            w.events.push_back(we);
+        }
+        wins.push_back(std::move(w));
+    }
+
+    int n_win = static_cast<int>(wins.size());
+    if (n_win < p.min_windows) {
+        fallback.n_windows = n_win;
+        fallback.reason = "low_excitation";
+        return finish(fallback);
+    }
+
+    // Bufory robocze wielokrotnego użytku (zero alokacji w pętli optymalizacji)
+    size_t n_pix = static_cast<size_t>(p.W) * static_cast<size_t>(p.H);
+    std::vector<float> img_pos(n_pix, 0.0f);
+    std::vector<float> img_neg(n_pix, 0.0f);
+    std::vector<float> xs, ys;
+
+    auto eval_window_contrast = [&](const EventWindow& w, double d) -> double {
+        size_t n = w.events.size();
+        xs.resize(n);
+        ys.resize(n);
+        warp(w, cal_ts, cal_w, n_imu, d, xs.data(), ys.data());
+
+        if (p.use_polarity) {
+            std::fill(img_pos.begin(), img_pos.end(), 0.0f);
+            std::fill(img_neg.begin(), img_neg.end(), 0.0f);
+            for (size_t i = 0; i < n; ++i) {
+                float x = xs[i], y = ys[i];
+                int x0 = static_cast<int>(std::floor(x));
+                int y0 = static_cast<int>(std::floor(y));
+                if (x0 < 0 || x0 >= p.W - 1 || y0 < 0 || y0 >= p.H - 1) continue;
+                float ax = x - static_cast<float>(x0);
+                float ay = y - static_cast<float>(y0);
+                float* dst = (w.events[i].p > 0) ? img_pos.data() : img_neg.data();
+                size_t idx = static_cast<size_t>(y0) * p.W + x0;
+                dst[idx]           += (1.0f - ax) * (1.0f - ay);
+                dst[idx + 1]       += ax * (1.0f - ay);
+                dst[idx + p.W]     += (1.0f - ax) * ay;
+                dst[idx + p.W + 1] += ax * ay;
+            }
+            return image_variance_double(img_pos.data(), n_pix) +
+                   image_variance_double(img_neg.data(), n_pix);
+        } else {
+            iwe(xs.data(), ys.data(), n, img_pos.data(), p.W, p.H);
+            return image_variance_double(img_pos.data(), n_pix);
+        }
+    };
+
+    auto map_penalty = [&](double d) -> double {
+        if (p.prior_weight <= 0.0 || p.prior_sigma_s <= 0.0) return 0.0;
+        double z = (d - p.prior_lag_s) / p.prior_sigma_s;
+        return p.prior_weight * z * z;
+    };
+
+    // 3. Etap 1: Coarse Grid Search
+    int n_coarse = static_cast<int>(std::round((p.lag_max_s - p.lag_min_s) / p.coarse_step_s)) + 1;
+    std::vector<double> coarse_lags(n_coarse);
+    for (int i = 0; i < n_coarse; ++i) coarse_lags[i] = p.lag_min_s + i * p.coarse_step_s;
+
+    std::vector<std::vector<double>> raw_coarse(n_win, std::vector<double>(n_coarse, 0.0));
+    for (int m = 0; m < n_win; ++m) {
+        for (int i = 0; i < n_coarse; ++i) {
+            raw_coarse[m][i] = eval_window_contrast(wins[m], coarse_lags[i]);
+        }
+    }
+
+    std::vector<double> win_meds(n_win, 1.0);
+    for (int m = 0; m < n_win; ++m) {
+        win_meds[m] = std::max(exact_median(raw_coarse[m]), 1e-12);
+    }
+
+    std::vector<double> med_coarse(n_coarse, 0.0);
+    std::vector<double> col(n_win);
+    double c_min = std::numeric_limits<double>::infinity();
+    double c_max = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < n_coarse; ++i) {
+        for (int m = 0; m < n_win; ++m) col[m] = raw_coarse[m][i] / win_meds[m];
+        med_coarse[i] = exact_median(col);
+        if (med_coarse[i] < c_min) c_min = med_coarse[i];
+        if (med_coarse[i] > c_max) c_max = med_coarse[i];
+    }
+
+    double swing = c_max - c_min;
+    if (swing < p.min_contrast_swing) {
+        LagSyncResult r;
+        r.valid = false;
+        r.lag_s = p.prior_lag_s;
+        r.lag_ms = p.prior_lag_s * 1e3;
+        r.n_windows = n_win;
+        r.max_omega = chosen_max_omega;
+        r.max_alpha = chosen_max_alpha;
+        r.contrast_swing = swing;
+        r.reason = "low_contrast";
+        return finish(r);
+    }
+
+    int i_best = 0;
+    double best_sc = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < n_coarse; ++i) {
+        double sc = med_coarse[i] - map_penalty(coarse_lags[i]);
+        if (sc > best_sc) { best_sc = sc; i_best = i; }
+    }
+    double d_coarse = coarse_lags[i_best];
+
+    // 4. Etap 2: Fine Grid + interpolacja paraboliczna sub-ms
+    double f_lo = std::max(p.lag_min_s, d_coarse - p.fine_half_s);
+    double f_hi = std::min(p.lag_max_s, d_coarse + p.fine_half_s);
+    int n_fine = std::max(1, static_cast<int>(std::round((f_hi - f_lo) / p.fine_step_s)) + 1);
+    std::vector<double> fine_lags(n_fine);
+    for (int i = 0; i < n_fine; ++i) fine_lags[i] = f_lo + i * p.fine_step_s;
+
+    std::vector<std::vector<double>> norm_fine(n_win, std::vector<double>(n_fine, 0.0));
+    for (int m = 0; m < n_win; ++m) {
+        for (int i = 0; i < n_fine; ++i) {
+            norm_fine[m][i] = eval_window_contrast(wins[m], fine_lags[i]) / win_meds[m];
+        }
+    }
+
+    std::vector<double> score_fine(n_fine, 0.0);
+    int j_best = 0;
+    double best_fsc = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < n_fine; ++i) {
+        for (int m = 0; m < n_win; ++m) col[m] = norm_fine[m][i];
+        score_fine[i] = exact_median(col) - map_penalty(fine_lags[i]);
+        if (score_fine[i] > best_fsc) { best_fsc = score_fine[i]; j_best = i; }
+    }
+
+    double d_opt = fine_lags[j_best];
+    if (j_best > 0 && j_best < n_fine - 1) {
+        double y0 = score_fine[j_best - 1];
+        double y1 = score_fine[j_best];
+        double y2 = score_fine[j_best + 1];
+        double den = y0 - 2.0 * y1 + y2;
+        if (den < -1e-12) {
+            double delta = std::clamp(0.5 * (y0 - y2) / den, -0.5, 0.5);
+            d_opt += delta * p.fine_step_s;
+        }
+    }
+
+    LagSyncResult res;
+    res.valid = true;
+    res.lag_s = d_opt;
+    res.lag_ms = d_opt * 1e3;
+    res.n_windows = n_win;
+    res.max_omega = chosen_max_omega;
+    res.max_alpha = chosen_max_alpha;
+    res.contrast_swing = swing;
+    res.reason = "ok";
+    return finish(res);
 }
 
 } // namespace evimo2

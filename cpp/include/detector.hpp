@@ -37,6 +37,9 @@ struct DetectResult {
     std::vector<int> event_cluster;     // ID klastra (0 = tło, 1..K = klastry) per zdarzenie (N)
     int n_clusters = 0;                 // Liczba zachowanych klastrów
     std::vector<ClusterInfo> clusters;  // Metadane klastrów wraz z Bounding Boxami
+    std::vector<int> cell_cluster;      // Siatka komórek 4x4 z ID klastra (Wg * Hg; do Joint Segmentation)
+    int grid_w = 0;
+    int grid_h = 0;
 };
 
 // Szybki filtr pudełkowy 2D przez tablicę sum skumulowanych (SAT / Integral Image)
@@ -528,6 +531,9 @@ inline DetectResult detect_imo(const float* xs, const float* ys,
         }
     }
 
+    result.grid_w = Wg;
+    result.grid_h = Hg;
+    result.cell_cluster = std::move(cell_cluster);
     return result;
 }
 

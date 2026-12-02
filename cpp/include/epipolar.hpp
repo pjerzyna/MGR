@@ -39,6 +39,11 @@ struct FoeEstParams {
     float min_grad_t = 0.0125f;      // Bezwymiarowy min. gradient T_norm = (t - tc) / wlen [1/px_half]
     double min_tile_coverage = 0.50; // Min. pokrycie 48 makrokafelków (ochrona przed IMO hijacking)
     double min_inlier_frac = 0.72;   // Min. udział zgodności cheiralnej (n . u_epi > 0)
+    int irls_iters = 2;              // Iteracje tłumienia outlierów Cauchy-IRLS (Hua CVPR 2025; 0 = 1-pass)
+    double irls_deadzone = 0.25;     // Strefa martwa chroniąca brzeg stożka cheiralności (c_i in [-0.25, 0])
+    double irls_scale = 0.35;        // Skala wagi Cauchy'ego dla silnych naruszeń cheiralności (outliery IMO)
+    bool use_sobel_planarity = true; // SOTA (Ren ECCV 2024): gradient Sobela 3x3 + filtr krzywizny Hesjanu
+    float max_curv_ratio = 0.5f;     // Max ||H_T||_F / ||grad T|| dla płaskich krawędzi tła (<= 0 wyłącza)
 };
 
 // Wynik autonomicznej estymacji kierunku translacji kamery v_hat in S^2 (FOE)
@@ -49,17 +54,23 @@ struct FoeEstimate {
     double inlier_frac = 0.0;        // Odsetek wektorów tła spełniających cheiralność
     double tile_coverage = 0.0;      // Odsetek aktywnych makrokafelków (8x6)
     int n_vectors = 0;               // Liczba użytych wektorów przepływu normalnego
+    int irls_steps_done = 0;         // Wykonane kroki Cauchy-IRLS (early-stop przy < 0.1 deg)
+    bool joint_refined = false;      // True = zastosowano 2. przebieg Joint Segmentation po wykluczeniu IMO
 };
 
 // Parametry SOTA filtru epipolarnego opartego o Normal Flow Cheirality (Hua CVPR 2025 / Ren ECCV 2024)
 struct NormalFlowFilterParams {
     double min_speed = 0.05;         // Min. długość wektora v_cam do aktywacji filtru
-    double min_viol_frac = 0.15;     // Min. odsetek wektorów łamiących cheiralność (n . u_epi < -0.05) -> IMO
-    double max_mean_dot = 0.35;      // Poniżej tego średniego rzutu (tło ma E=2/pi ≈ 0.637) -> IMO
+    double min_viol_frac = 0.12;     // Min. odsetek wektorów łamiących cheiralność (n . u_epi < -0.05) -> IMO
+    double max_mean_dot = 0.37;      // Poniżej tego średniego rzutu (tło ma E=2/pi ≈ 0.637) -> IMO
     float min_grad_t = 0.0125f;      // Bezwymiarowy min. gradient T_norm [1/px_half] (niezmienniczy na wlen)
     double neg_margin = -0.05;       // Margines błędu dla wykrywania ujemnego iloczynu skalarnego
     int min_vectors = 4;             // Min. liczba aktywnych wektorów Normal Flow w klastrze
     int margin = 4;                  // Margines rozszerzenia bounding boxa klastra [px]
+    bool use_cluster_mask = true;    // Dokładna maska komórek klastra zamiast prostokątnego bboxa (eliminuje tło z narożników)
+    int mask_dilate_cells = 1;       // Dylatacja maski klastra w komórkach 4x4 (1 = margines 4 px, 8-sąsiedztwo)
+    bool use_sobel_planarity = true; // SOTA (Ren ECCV 2024): gradient Sobela 3x3 + filtr krzywizny Hesjanu
+    float max_curv_ratio = 1.0f;     // Max ||H_T||_F / ||grad T|| dla klastrów (odrzuca skrzyżowania/okluzje, zachowuje kontury IMO)
     bool enabled = true;
 };
 
@@ -277,11 +288,14 @@ inline FoeEstimate estimate_foe_from_surfaces(
     const CameraIntrinsics& intr,
     const FoeEstParams& params,
     int W,
-    int H
+    int H,
+    const uint8_t* exclude_grid = nullptr,
+    int grid_w = 0,
+    int grid_h = 0
 ) {
     FoeEstimate est;
     struct NfSample {
-        double xn, yn, nx, ny, w;
+        double xn, yn, nx, ny, w_base, w;
         int tid;
     };
     std::vector<NfSample> samples;
@@ -290,6 +304,7 @@ inline FoeEstimate estimate_foe_from_surfaces(
     int tile_counts[48] = {0};
     int tile_w = std::max(W / 8, 1);
     int tile_h = std::max(H / 6, 1);
+    const bool use_excl = (exclude_grid != nullptr && grid_w > 0 && grid_h > 0);
 
     for (int s_idx = 0; s_idx < n_surfaces; ++s_idx) {
         const TimeSurface* ts_ptr = surfaces[s_idx];
@@ -303,17 +318,52 @@ inline FoeEstimate estimate_foe_from_surfaces(
         for (int y = 4; y < Hs - 4; y += params.stride) {
             for (int x = 4; x < Ws - 4; x += params.stride) {
                 size_t c_idx = static_cast<size_t>(y) * Ws + x;
-                if (!valid[c_idx] || !valid[c_idx - 1] || !valid[c_idx + 1] ||
-                    !valid[c_idx - Ws] || !valid[c_idx + Ws]) {
-                    continue;
+                float dTx = 0.0f, dTy = 0.0f, gn = 0.0f;
+                if (!params.use_sobel_planarity) {
+                    if (!valid[c_idx] || !valid[c_idx - 1] || !valid[c_idx + 1] ||
+                        !valid[c_idx - Ws] || !valid[c_idx + Ws]) {
+                        continue;
+                    }
+                    dTx = (T[c_idx + 1] - T[c_idx - 1]) * 0.5f;
+                    dTy = (T[c_idx + Ws] - T[c_idx - Ws]) * 0.5f;
+                    gn = std::hypot(dTx, dTy);
+                    if (gn <= params.min_grad_t) continue;
+                } else {
+                    if (!valid[c_idx] ||
+                        !valid[c_idx - Ws - 1] || !valid[c_idx - Ws] || !valid[c_idx - Ws + 1] ||
+                        !valid[c_idx - 1]      ||                       !valid[c_idx + 1] ||
+                        !valid[c_idx + Ws - 1] || !valid[c_idx + Ws] || !valid[c_idx + Ws + 1]) {
+                        continue;
+                    }
+                    float t_tl = T[c_idx - Ws - 1], t_tc = T[c_idx - Ws], t_tr = T[c_idx - Ws + 1];
+                    float t_ml = T[c_idx - 1],      t_mc = T[c_idx],      t_mr = T[c_idx + 1];
+                    float t_bl = T[c_idx + Ws - 1], t_bc = T[c_idx + Ws], t_br = T[c_idx + Ws + 1];
+
+                    dTx = 0.125f * ((t_tr + 2.0f * t_mr + t_br) - (t_tl + 2.0f * t_ml + t_bl));
+                    dTy = 0.125f * ((t_bl + 2.0f * t_bc + t_br) - (t_tl + 2.0f * t_tc + t_tr));
+                    gn = std::hypot(dTx, dTy);
+                    if (gn <= params.min_grad_t) continue;
+
+                    if (params.max_curv_ratio > 0.0f) {
+                        float txx = t_ml - 2.0f * t_mc + t_mr;
+                        float tyy = t_tc - 2.0f * t_mc + t_bc;
+                        float txy = 0.25f * (t_br - t_bl - t_tr + t_tl);
+                        float h_norm = std::sqrt(txx * txx + 2.0f * txy * txy + tyy * tyy);
+                        if (h_norm > params.max_curv_ratio * gn) continue;
+                    }
                 }
-                float dTx = (T[c_idx + 1] - T[c_idx - 1]) * 0.5f;
-                float dTy = (T[c_idx + Ws] - T[c_idx - Ws]) * 0.5f;
-                float gn = std::hypot(dTx, dTy);
-                if (gn <= params.min_grad_t) continue;
 
                 double xf = (static_cast<double>(x) + 0.5) * 2.0;
                 double yf = (static_cast<double>(y) + 0.5) * 2.0;
+
+                if (use_excl) {
+                    int cx_i = std::clamp(static_cast<int>(xf) / CELL_SIZE, 0, grid_w - 1);
+                    int cy_i = std::clamp(static_cast<int>(yf) / CELL_SIZE, 0, grid_h - 1);
+                    if (exclude_grid[static_cast<size_t>(cy_i) * grid_w + cx_i] != 0) {
+                        continue;
+                    }
+                }
+
                 int tx = std::clamp(static_cast<int>(xf) / tile_w, 0, 7);
                 int ty = std::clamp(static_cast<int>(yf) / tile_h, 0, 5);
                 int tid = ty * 8 + tx;
@@ -325,6 +375,7 @@ inline FoeEstimate estimate_foe_from_surfaces(
                 s.nx = static_cast<double>(dTx) / static_cast<double>(gn);
                 s.ny = static_cast<double>(dTy) / static_cast<double>(gn);
                 s.tid = tid;
+                s.w_base = 1.0;
                 s.w = 1.0;
                 samples.push_back(s);
             }
@@ -342,8 +393,9 @@ inline FoeEstimate estimate_foe_from_surfaces(
 
     double total_w = 0.0;
     for (auto& s : samples) {
-        s.w = 1.0 / static_cast<double>(std::max(tile_counts[s.tid], 1));
-        total_w += s.w;
+        s.w_base = 1.0 / static_cast<double>(std::max(tile_counts[s.tid], 1));
+        s.w = s.w_base;
+        total_w += s.w_base;
     }
 
     auto score_dir = [&](const Vec3& vc) -> double {
@@ -359,6 +411,35 @@ inline FoeEstimate estimate_foe_from_surfaces(
         return sc;
     };
 
+    auto refine_tangent = [&](Vec3 vb, double step0, int n_steps) -> Vec3 {
+        double step = step0;
+        for (int iter = 0; iter < n_steps; ++iter) {
+            Vec3 ref = (std::abs(vb.x) < 0.8) ? Vec3{1.0, 0.0, 0.0} : Vec3{0.0, 1.0, 0.0};
+            Vec3 t1 = vb.cross(ref);
+            t1 = t1 / t1.norm();
+            Vec3 t2 = vb.cross(t1);
+
+            Vec3 iter_best = vb;
+            double iter_sc = -1e18;
+            const double offs[3] = {-step, 0.0, step};
+            for (double a : offs) {
+                for (double b : offs) {
+                    Vec3 vc = vb + t1 * a + t2 * b;
+                    vc = vc / vc.norm();
+                    double sc = score_dir(vc);
+                    if (sc > iter_sc) {
+                        iter_sc = sc;
+                        iter_best = vc;
+                    }
+                }
+            }
+            vb = iter_best;
+            step *= 0.45;
+        }
+        return vb;
+    };
+
+    // Przebieg 0: globalna siatka Fibonacciego 320 pkt + 3-etapowe dostrojenie styczne
     const auto& cands = fibonacci_sphere_320();
     Vec3 v_best = cands[0];
     double best_sc = -1e18;
@@ -369,40 +450,37 @@ inline FoeEstimate estimate_foe_from_surfaces(
             v_best = c;
         }
     }
+    v_best = refine_tangent(v_best, 0.12, 3);
 
-    double step = 0.12;
-    for (int iter = 0; iter < 3; ++iter) {
-        Vec3 ref = (std::abs(v_best.x) < 0.8) ? Vec3{1.0, 0.0, 0.0} : Vec3{0.0, 1.0, 0.0};
-        Vec3 t1 = v_best.cross(ref);
-        t1 = t1 / t1.norm();
-        Vec3 t2 = v_best.cross(t1);
-
-        Vec3 iter_best = v_best;
-        double iter_sc = best_sc;
-        const double offs[3] = {-step, 0.0, step};
-        for (double a : offs) {
-            for (double b : offs) {
-                Vec3 vc = v_best + t1 * a + t2 * b;
-                vc = vc / vc.norm();
-                double sc = score_dir(vc);
-                if (sc > iter_sc) {
-                    iter_sc = sc;
-                    iter_best = vc;
-                }
-            }
+    // Przebieg IRLS (Hua CVPR 2025): tłumienie silnych outlierów cheiralności wagą Cauchy'ego ze strefą martwą
+    const double inv_scale = 1.0 / std::max(params.irls_scale, 1e-6);
+    int irls_done = 0;
+    for (int it = 0; it < params.irls_iters; ++it) {
+        for (auto& s : samples) {
+            double ud = intr.fx * (-v_best.x + s.xn * v_best.z);
+            double vd = intr.fy * (-v_best.y + s.yn * v_best.z);
+            double en = std::hypot(ud, vd) + 1e-9;
+            double dot = (ud * s.nx + vd * s.ny) / en;
+            double excess = std::max(0.0, -dot - params.irls_deadzone);
+            double u = excess * inv_scale;
+            double r_w = 1.0 / (1.0 + u * u);
+            s.w = s.w_base * r_w;
         }
-        v_best = iter_best;
-        best_sc = iter_sc;
-        step *= 0.45;
+        Vec3 v_new = refine_tangent(v_best, 0.10, 3);
+        ++irls_done;
+        double cos_chg = v_best.dot(v_new);
+        v_best = v_new;
+        if (cos_chg > 0.9999985) break; // zbieżność < 0.1 deg
     }
 
+    // Ocena wiarygodności ZAWSZE na pierwotnych wagach kafelkowych w_base
     double pos_w = 0.0;
     for (const auto& s : samples) {
         double ud = intr.fx * (-v_best.x + s.xn * v_best.z);
         double vd = intr.fy * (-v_best.y + s.yn * v_best.z);
         double en = std::hypot(ud, vd) + 1e-9;
         double dot = (ud * s.nx + vd * s.ny) / en;
-        if (dot > 0.0) pos_w += s.w;
+        if (dot > 0.0) pos_w += s.w_base;
     }
 
     est.v_dir_raw = v_best;
@@ -410,6 +488,8 @@ inline FoeEstimate estimate_foe_from_surfaces(
     est.valid = (est.tile_coverage >= params.min_tile_coverage) &&
                 (est.inlier_frac >= params.min_inlier_frac);
     est.v_dir = est.valid ? v_best : Vec3{0.0, 0.0, 0.0};
+    est.irls_steps_done = irls_done;
+    est.joint_refined = use_excl && est.valid;
     return est;
 }
 
@@ -444,6 +524,30 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
         return info;
     }
 
+    const bool use_mask = params.use_cluster_mask &&
+                          !result.cell_cluster.empty() &&
+                          result.grid_w > 0 && result.grid_h > 0;
+    const int Wg = result.grid_w;
+    const int Hg = result.grid_h;
+    const int dil_r = std::max(0, params.mask_dilate_cells);
+
+    auto cell_in_cluster = [&](int cx, int cy, int target_cid) -> bool {
+        if (cx < 0 || cx >= Wg || cy < 0 || cy >= Hg) return false;
+        if (result.cell_cluster[static_cast<size_t>(cy) * Wg + cx] == target_cid) return true;
+        if (dil_r == 0) return false;
+        int cy0 = std::max(0, cy - dil_r);
+        int cy1 = std::min(Hg - 1, cy + dil_r);
+        int cx0 = std::max(0, cx - dil_r);
+        int cx1 = std::min(Wg - 1, cx + dil_r);
+        for (int yy = cy0; yy <= cy1; ++yy) {
+            const int* row = result.cell_cluster.data() + static_cast<size_t>(yy) * Wg;
+            for (int xx = cx0; xx <= cx1; ++xx) {
+                if (row[xx] == target_cid) return true;
+            }
+        }
+        return false;
+    };
+
     for (size_t k = 0; k < result.clusters.size(); ++k) {
         const auto& cl = result.clusters[k];
         auto& ci = info[k];
@@ -471,16 +575,46 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
             if (hx1 <= hx0 + 1 || hy1 <= hy0 + 1) continue;
 
             for (int y = hy0; y < hy1; ++y) {
+                const int cell_y = y / 2;
                 for (int x = hx0; x < hx1; ++x) {
-                    size_t idx = static_cast<size_t>(y) * Ws + x;
-                    if (!ts->valid[idx] || !ts->valid[idx - 1] || !ts->valid[idx + 1] ||
-                        !ts->valid[idx - Ws] || !ts->valid[idx + Ws]) {
+                    if (use_mask && !cell_in_cluster(x / 2, cell_y, cl.id)) {
                         continue;
                     }
-                    float dTx = 0.5f * (ts->T[idx + 1] - ts->T[idx - 1]);
-                    float dTy = 0.5f * (ts->T[idx + Ws] - ts->T[idx - Ws]);
-                    float gn = std::hypot(dTx, dTy);
-                    if (gn <= params.min_grad_t) continue;
+                    size_t idx = static_cast<size_t>(y) * Ws + x;
+                    float dTx = 0.0f, dTy = 0.0f, gn = 0.0f;
+                    if (!params.use_sobel_planarity) {
+                        if (!ts->valid[idx] || !ts->valid[idx - 1] || !ts->valid[idx + 1] ||
+                            !ts->valid[idx - Ws] || !ts->valid[idx + Ws]) {
+                            continue;
+                        }
+                        dTx = 0.5f * (ts->T[idx + 1] - ts->T[idx - 1]);
+                        dTy = 0.5f * (ts->T[idx + Ws] - ts->T[idx - Ws]);
+                        gn = std::hypot(dTx, dTy);
+                        if (gn <= params.min_grad_t) continue;
+                    } else {
+                        if (!ts->valid[idx] ||
+                            !ts->valid[idx - Ws - 1] || !ts->valid[idx - Ws] || !ts->valid[idx - Ws + 1] ||
+                            !ts->valid[idx - 1]      ||                         !ts->valid[idx + 1] ||
+                            !ts->valid[idx + Ws - 1] || !ts->valid[idx + Ws] || !ts->valid[idx + Ws + 1]) {
+                            continue;
+                        }
+                        float t_tl = ts->T[idx - Ws - 1], t_tc = ts->T[idx - Ws], t_tr = ts->T[idx - Ws + 1];
+                        float t_ml = ts->T[idx - 1],      t_mc = ts->T[idx],      t_mr = ts->T[idx + 1];
+                        float t_bl = ts->T[idx + Ws - 1], t_bc = ts->T[idx + Ws], t_br = ts->T[idx + Ws + 1];
+
+                        dTx = 0.125f * ((t_tr + 2.0f * t_mr + t_br) - (t_tl + 2.0f * t_ml + t_bl));
+                        dTy = 0.125f * ((t_bl + 2.0f * t_bc + t_br) - (t_tl + 2.0f * t_tc + t_tr));
+                        gn = std::hypot(dTx, dTy);
+                        if (gn <= params.min_grad_t) continue;
+
+                        if (params.max_curv_ratio > 0.0f) {
+                            float txx = t_ml - 2.0f * t_mc + t_mr;
+                            float tyy = t_tc - 2.0f * t_mc + t_bc;
+                            float txy = 0.25f * (t_br - t_bl - t_tr + t_tl);
+                            float h_norm = std::sqrt(txx * txx + 2.0f * txy * txy + tyy * tyy);
+                            if (h_norm > params.max_curv_ratio * gn) continue;
+                        }
+                    }
 
                     double uf = (static_cast<double>(x) + 0.5) * 2.0;
                     double vf = (static_cast<double>(y) + 0.5) * 2.0;
@@ -541,6 +675,15 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
         }
     }
 
+    for (size_t i = 0; i < result.cell_cluster.size(); ++i) {
+        int cid = result.cell_cluster[i];
+        if (cid > 0 && cid < static_cast<int>(remap.size())) {
+            result.cell_cluster[i] = remap[cid];
+        } else {
+            result.cell_cluster[i] = 0;
+        }
+    }
+
     return info;
 }
 
@@ -575,13 +718,16 @@ inline FoeEstimate estimate_foe_normal_flow(
 inline FoeEstimate estimate_foe_normal_flow(
     const PolarityTimeSurface& pts,
     const CameraIntrinsics& intr,
-    const FoeEstParams& params = FoeEstParams()
+    const FoeEstParams& params = FoeEstParams(),
+    const uint8_t* exclude_grid = nullptr,
+    int grid_w = 0,
+    int grid_h = 0
 ) {
     if (pts.empty()) return FoeEstimate{};
     int W = !pts.on.empty() ? pts.on.W : pts.off.W;
     int H = !pts.on.empty() ? pts.on.H : pts.off.H;
     const TimeSurface* arr[2] = {&pts.on, &pts.off};
-    return detail::estimate_foe_from_surfaces(arr, 2, intr, params, W, H);
+    return detail::estimate_foe_from_surfaces(arr, 2, intr, params, W, H, exclude_grid, grid_w, grid_h);
 }
 
 // SOTA filtr epipolarny Normal Flow Cheirality (Hua CVPR 2025 / Ren ECCV 2024):
@@ -607,6 +753,105 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_normal_flow(
 ) {
     const TimeSurface* arr[2] = {&pts.on, &pts.off};
     return detail::filter_clusters_from_surfaces(result, arr, 2, v_cam, intr, params);
+}
+
+// Wspólna naprzemienna estymacja FOE i segmentacja IMO (Joint Segmentation + Cauchy-IRLS, Hua CVPR 2025):
+// Przebieg 1 -> identyfikacja pewnych klastrów IMO -> maskowanie IMO na siatce 4x4 ->
+// Przebieg 2 (estymacja FOE na czystym tle) -> finalna filtracja klastrów.
+inline FoeEstimate joint_foe_and_filter(
+    DetectResult& result,
+    const TimeSurface* const* surfaces,
+    int n_surfaces,
+    const CameraIntrinsics& intr,
+    const FoeEstParams& foe_params = FoeEstParams(),
+    const NormalFlowFilterParams& nf_params = NormalFlowFilterParams(),
+    bool enable_joint_seg = true,
+    int joint_min_imo_cells = 120
+) {
+    int W = 0, H = 0;
+    for (int s = 0; s < n_surfaces; ++s) {
+        if (surfaces[s] && !surfaces[s]->empty()) {
+            W = surfaces[s]->W;
+            H = surfaces[s]->H;
+            break;
+        }
+    }
+    if (W <= 0 || H <= 0) return FoeEstimate{};
+
+    // Przebieg 1: estymacja FOE z Cauchy-IRLS
+    FoeEstimate foe = detail::estimate_foe_from_surfaces(surfaces, n_surfaces, intr, foe_params, W, H);
+    if (!foe.valid || result.n_clusters == 0) {
+        return foe;
+    }
+
+    // Wstępna klasyfikacja klastrów (na kopii, aby móc powtórzyć filtrację na oryginalnych kandydatach M1)
+    DetectResult pass1_res = result;
+    auto info1 = detail::filter_clusters_from_surfaces(pass1_res, surfaces, n_surfaces, foe.v_dir, intr, nf_params);
+
+    // Przebieg 2 (Joint Segmentation): wykluczenie pewnych klastrów IMO i ponowna estymacja FOE na tle
+    if (enable_joint_seg && !result.cell_cluster.empty() && result.grid_w > 0 && result.grid_h > 0) {
+        std::vector<uint8_t> conf_cid(result.clusters.size() + 1, 0);
+        bool any_conf = false;
+        for (const auto& ci : info1) {
+            if (ci.is_imo && ci.n_vectors >= 8 && (ci.viol_frac >= 0.25 || ci.mean_dot < 0.20)) {
+                if (ci.cluster_id > 0 && ci.cluster_id < static_cast<int>(conf_cid.size())) {
+                    conf_cid[ci.cluster_id] = 1;
+                    any_conf = true;
+                }
+            }
+        }
+        if (any_conf) {
+            std::vector<uint8_t> excl_grid(result.cell_cluster.size(), 0);
+            int excl_cells = 0;
+            for (size_t i = 0; i < result.cell_cluster.size(); ++i) {
+                int cid = result.cell_cluster[i];
+                if (cid > 0 && cid < static_cast<int>(conf_cid.size()) && conf_cid[cid]) {
+                    excl_grid[i] = 1;
+                    ++excl_cells;
+                }
+            }
+            if (excl_cells >= joint_min_imo_cells) {
+                FoeEstimate foe2 = detail::estimate_foe_from_surfaces(
+                    surfaces, n_surfaces, intr, foe_params, W, H,
+                    excl_grid.data(), result.grid_w, result.grid_h
+                );
+                if (foe2.valid) {
+                    foe = foe2;
+                    detail::filter_clusters_from_surfaces(result, surfaces, n_surfaces, foe.v_dir, intr, nf_params);
+                    return foe;
+                }
+            }
+        }
+    }
+
+    result = std::move(pass1_res);
+    return foe;
+}
+
+inline FoeEstimate joint_foe_and_filter(
+    DetectResult& result,
+    const PolarityTimeSurface& pts,
+    const CameraIntrinsics& intr,
+    const FoeEstParams& foe_params = FoeEstParams(),
+    const NormalFlowFilterParams& nf_params = NormalFlowFilterParams(),
+    bool enable_joint_seg = true,
+    int joint_min_imo_cells = 120
+) {
+    const TimeSurface* arr[2] = {&pts.on, &pts.off};
+    return joint_foe_and_filter(result, arr, 2, intr, foe_params, nf_params, enable_joint_seg, joint_min_imo_cells);
+}
+
+inline FoeEstimate joint_foe_and_filter(
+    DetectResult& result,
+    const TimeSurface& ts,
+    const CameraIntrinsics& intr,
+    const FoeEstParams& foe_params = FoeEstParams(),
+    const NormalFlowFilterParams& nf_params = NormalFlowFilterParams(),
+    bool enable_joint_seg = true,
+    int joint_min_imo_cells = 120
+) {
+    const TimeSurface* arr[1] = {&ts};
+    return joint_foe_and_filter(result, arr, 1, intr, foe_params, nf_params, enable_joint_seg, joint_min_imo_cells);
 }
 
 } // namespace evimo2

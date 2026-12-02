@@ -259,10 +259,13 @@ void test_python_reference(const std::string& data_dir) {
     std::cout << " -> ZGODNOŚĆ 100% (OK)\n";
 
     // 4. Walidacja parzystości Modułu II (Normal Flow FOE + Cheirality Filter) na prawdziwych danych EVIMO2
-    std::cout << "[7b/12] Parzystość Python<->C++ Modułu II (FOE + Cheirality na 233k zdarzeń)... ";
+    std::cout << "[7b/15] Parzystość Python<->C++ Modułu II (1-pass agnostyczny na 233k zdarzeń)... ";
     TimeSurface ts = build_time_surface(xs.data(), ys.data(), te.data(), n_ev, tc, wlen, 2);
+    FoeEstParams legacy_foe_p;
+    legacy_foe_p.irls_iters = 0;
+    legacy_foe_p.use_sobel_planarity = false;
     FoeEstimate foe = estimate_foe_normal_flow(
-        xs.data(), ys.data(), te.data(), n_ev, tc, intr, wlen, FoeEstParams(), DEFAULT_W, DEFAULT_H, &ts
+        xs.data(), ys.data(), te.data(), n_ev, tc, intr, wlen, legacy_foe_p, DEFAULT_W, DEFAULT_H, &ts
     );
 
     NpyArray npy_foe_v(data_dir + "/foe_v_dir_raw.npy");
@@ -282,6 +285,8 @@ void test_python_reference(const std::string& data_dir) {
     NormalFlowFilterParams legacy_nf;
     legacy_nf.min_viol_frac = 0.20;
     legacy_nf.max_mean_dot = 0.30;
+    legacy_nf.use_cluster_mask = false;
+    legacy_nf.use_sobel_planarity = false;
     filter_clusters_normal_flow(det_v2, ts, foe.v_dir_raw, intr, legacy_nf);
     size_t v2_mismatches = 0;
     for (size_t i = 0; i < n_ev; ++i) {
@@ -292,8 +297,8 @@ void test_python_reference(const std::string& data_dir) {
     assert(v2_mismatches == 0);
     std::cout << " -> ZGODNOŚĆ 100% (OK)\n";
 
-    // 5. Walidacja parzystości Dual-Channel ON/OFF (Moduł I D_pol + Moduł II PolarityTimeSurface)
-    std::cout << "[7c/13] Parzystość Python<->C++ Dual-Channel ON/OFF (D_pol + FOE/Cheirality na 233k zdarzeń)... ";
+    // 5. Walidacja parzystości pełnego potoku SOTA (ON/OFF + Sobel/Hesjan + Cauchy-IRLS + JointSeg + Maska Klastra)
+    std::cout << "[7c/15] Parzystość Python<->C++ SOTA (ON/OFF + Sobel/Hesjan + IRLS + JointSeg + Maska)... ";
     DetectResult det_pol = detect_imo(xs.data(), ys.data(), te.data(), n_ev, tc, params,
                                       nullptr, nullptr, DEFAULT_W, DEFAULT_H, ev_p.data());
     NpyArray npy_pol_pred(data_dir + "/pol_pred_imo.npy");
@@ -307,7 +312,9 @@ void test_python_reference(const std::string& data_dir) {
     PolarityTimeSurface pts = build_polarity_time_surfaces(
         xs.data(), ys.data(), te.data(), ev_p.data(), n_ev, tc, wlen, 2
     );
-    FoeEstimate foe_pol = estimate_foe_normal_flow(pts, intr);
+    DetectResult det_pol_v2 = det_pol;
+    FoeEstimate foe_pol = joint_foe_and_filter(det_pol_v2, pts, intr);
+
     NpyArray npy_pfoe_v(data_dir + "/pol_foe_v_dir_raw.npy");
     NpyArray npy_pfoe_st(data_dir + "/pol_foe_stats.npy");
     NpyArray npy_pfoe_pred(data_dir + "/pol_foe_pred_imo.npy");
@@ -320,14 +327,14 @@ void test_python_reference(const std::string& data_dir) {
     assert(pang_diff < 0.05);
     assert(std::abs(foe_pol.inlier_frac - exp_pst[0]) < 1e-3);
     assert(std::abs(foe_pol.tile_coverage - exp_pst[1]) < 1e-6);
+    assert(foe_pol.joint_refined == (exp_pst[4] > 0.5));
 
-    DetectResult det_pol_v2 = det_pol;
-    filter_clusters_normal_flow(det_pol_v2, pts, foe_pol.v_dir_raw, intr);
     size_t pol_m2_mism = 0;
     for (size_t i = 0; i < n_ev; ++i) {
         if (det_pol_v2.is_imo[i] != (exp_pfpred[i] != 0)) ++pol_m2_mism;
     }
     std::cout << "M1=" << pol_m1_mism << "/" << n_ev
+              << ", joint=" << (foe_pol.joint_refined ? "TAK" : "NIE")
               << ", d_ang=" << std::setprecision(4) << pang_diff << " deg"
               << ", M2=" << pol_m2_mism << "/" << n_ev;
     assert(pol_m2_mism == 0);
@@ -445,22 +452,27 @@ void test_self_contained_foe_normal_flow() {
 
     auto synth_events = [&](const Vec3& v_cam, std::vector<float>& xs, std::vector<float>& ys, std::vector<double>& te) {
         xs.clear(); ys.clear(); te.clear();
-        double tc = 1.0, wlen = 0.040, Z = 1.5;
-        for (int iu = 0; iu < 12; ++iu) {
-            double u0 = 40.0 + iu * (560.0 / 11.0);
-            for (int iv = 0; iv < 9; ++iv) {
-                double v0 = 40.0 + iv * (400.0 / 8.0);
+        double tc = 1.0, wlen = 0.040;
+        for (int iu = 0; iu < 16; ++iu) {
+            double u0 = 30.0 + iu * (580.0 / 15.0);
+            for (int iv = 0; iv < 12; ++iv) {
+                double v0 = 30.0 + iv * (420.0 / 11.0);
                 double xn = (u0 - intr.cx) / intr.fx;
                 double yn = (v0 - intr.cy) / intr.fy;
-                double ud = intr.fx * (-v_cam.x + xn * v_cam.z) / Z;
-                double vd = intr.fy * (-v_cam.y + yn * v_cam.z) / Z;
-                for (int it = 0; it < 16; ++it) {
-                    double dt = -wlen * 0.5 + wlen * (it / 15.0);
+                double ud = intr.fx * (-v_cam.x + xn * v_cam.z);
+                double vd = intr.fy * (-v_cam.y + yn * v_cam.z);
+                bool horiz = ((iu + iv) % 2 == 0);
+                for (int it = 0; it < 24; ++it) {
+                    double dt = -wlen * 0.5 + wlen * (it / 23.0);
                     double uc = u0 + ud * dt;
                     double vc = v0 + vd * dt;
-                    for (double off : {-4.0, -2.0, 0.0, 2.0, 4.0}) {
-                        xs.push_back(static_cast<float>(uc + off)); ys.push_back(static_cast<float>(vc)); te.push_back(tc + dt);
-                        xs.push_back(static_cast<float>(uc)); ys.push_back(static_cast<float>(vc + off)); te.push_back(tc + dt);
+                    for (int io = 0; io < 15; ++io) {
+                        double off = -14.0 + 2.0 * io;
+                        if (horiz) {
+                            xs.push_back(static_cast<float>(uc + off)); ys.push_back(static_cast<float>(vc)); te.push_back(tc + dt);
+                        } else {
+                            xs.push_back(static_cast<float>(uc)); ys.push_back(static_cast<float>(vc + off)); te.push_back(tc + dt);
+                        }
                     }
                 }
             }
@@ -471,18 +483,18 @@ void test_self_contained_foe_normal_flow() {
     std::vector<double> te;
 
     // 1. Czysta ekspansja (+Z)
-    synth_events(Vec3{0.0, 0.0, 0.4}, xs, ys, te);
+    synth_events(Vec3{0.0, 0.0, 0.8}, xs, ys, te);
     FoeEstimate est_z = estimate_foe_normal_flow(xs.data(), ys.data(), te.data(), xs.size(), 1.0, intr);
     assert(est_z.valid);
     double ang_z = std::acos(std::clamp(est_z.v_dir.dot(Vec3{0.0, 0.0, 1.0}), -1.0, 1.0)) * 180.0 / M_PI;
-    assert(ang_z < 8.0);
+    assert(ang_z < 5.0);
 
     // 2. Translacja boczna (-Y)
-    synth_events(Vec3{0.0, -0.3, 0.0}, xs, ys, te);
+    synth_events(Vec3{0.0, -0.5, 0.0}, xs, ys, te);
     FoeEstimate est_y = estimate_foe_normal_flow(xs.data(), ys.data(), te.data(), xs.size(), 1.0, intr);
     assert(est_y.valid);
     double ang_y = std::acos(std::clamp(est_y.v_dir.dot(Vec3{0.0, -1.0, 0.0}), -1.0, 1.0)) * 180.0 / M_PI;
-    assert(ang_y < 8.0);
+    assert(ang_y < 5.0);
 
     // 3. Bramka stacjonarności (lokalny IMO w jednym kafelku -> valid == false)
     xs.clear(); ys.clear(); te.clear();
@@ -581,6 +593,211 @@ void test_polarity_dual_channel_cancellation() {
               << " -> D_pol=" << D_pol[c_idx] << " (OK)\n";
 }
 
+void test_joint_segmentation_giant_imo() {
+    std::cout << "[14/14] Testowanie odporności IRLS + JointSeg na gigantyczne IMO (38% kadru)... ";
+
+    CameraIntrinsics intr;
+    intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
+    double tc = 1.0, wlen = 0.040;
+
+    std::vector<float> xs, ys;
+    std::vector<double> te;
+    std::vector<uint8_t> pol;
+
+    // Statyczne tło przy translacji v_cam = [0, -0.35, 0] -> u_epi = [0, +1]
+    for (int iu = 0; iu < 14; ++iu) {
+        double u0 = 30.0 + iu * (580.0 / 13.0);
+        for (int iv = 0; iv < 10; ++iv) {
+            double v0 = 30.0 + iv * (420.0 / 9.0);
+            if (u0 >= 60.0 && u0 <= 420.0 && v0 >= 40.0 && v0 <= 300.0) continue;
+            for (int it = 0; it < 16; ++it) {
+                double dt = -0.02 + 0.04 * (it / 15.0);
+                double uc = u0, vc = v0 + (500.0 * 0.35 / 1.5) * dt;
+                for (double off : {-3.0, 0.0, 3.0}) {
+                    xs.push_back(static_cast<float>(uc + off)); ys.push_back(static_cast<float>(vc)); te.push_back(tc + dt); pol.push_back(1);
+                    xs.push_back(static_cast<float>(uc)); ys.push_back(static_cast<float>(vc + off)); te.push_back(tc + dt); pol.push_back(0);
+                }
+            }
+        }
+    }
+    // Gigantyczne IMO zajmujące 38% kadru poruszające się przeciwnie/skośnie do tła
+    for (int iu = 0; iu < 10; ++iu) {
+        double u0 = 80.0 + iu * (320.0 / 9.0);
+        for (int iv = 0; iv < 8; ++iv) {
+            double v0 = 60.0 + iv * (220.0 / 7.0);
+            for (int it = 0; it < 16; ++it) {
+                double dt = -0.02 + 0.04 * (it / 15.0);
+                double uc = u0 - 350.0 * dt;
+                double vc = v0 - 250.0 * dt;
+                for (double off : {-3.0, 0.0, 3.0}) {
+                    xs.push_back(static_cast<float>(uc + off)); ys.push_back(static_cast<float>(vc)); te.push_back(tc + dt); pol.push_back(1);
+                    xs.push_back(static_cast<float>(uc)); ys.push_back(static_cast<float>(vc + off)); te.push_back(tc + dt); pol.push_back(0);
+                }
+            }
+        }
+    }
+
+    PolarityTimeSurface pts = build_polarity_time_surfaces(xs.data(), ys.data(), te.data(), pol.data(), xs.size(), tc, wlen, 2);
+    Vec3 gt_dir{0.0, -1.0, 0.0};
+
+    // 1-pass (bez wykluczenia IMO): duży błąd przez porwanie FOE
+    FoeEstParams p_1pass; p_1pass.irls_iters = 0;
+    FoeEstimate est_1p = estimate_foe_normal_flow(pts, intr, p_1pass);
+    double ang_1p = std::acos(std::clamp(est_1p.v_dir_raw.dot(gt_dir), -1.0, 1.0)) * 180.0 / M_PI;
+
+    // 2. przebieg Joint Segmentation z maską wykluczenia IMO na siatce 4x4 (160x120)
+    std::vector<uint8_t> excl(160 * 120, 0);
+    for (int cy = 10; cy < 76; ++cy) {
+        for (int cx = 15; cx < 106; ++cx) {
+            excl[cy * 160 + cx] = 1;
+        }
+    }
+    FoeEstimate est_j = estimate_foe_normal_flow(pts, intr, FoeEstParams(), excl.data(), 160, 120);
+    double ang_j = std::acos(std::clamp(est_j.v_dir_raw.dot(gt_dir), -1.0, 1.0)) * 180.0 / M_PI;
+
+    assert(est_j.valid && est_j.joint_refined);
+    assert(ang_1p > 30.0);
+    assert(ang_j < 2.0);
+    std::cout << "1-pass=" << std::fixed << std::setprecision(1) << ang_1p
+              << " deg -> JointSeg=" << ang_j << " deg (OK)\n";
+}
+
+void test_sobel_hessian_planarity_filter() {
+    std::cout << "[15/15] Testowanie filtra jakości płaszczyzny (Sobel 3x3 + krzywizna Hesjanu)... ";
+
+    CameraIntrinsics intr;
+    intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
+    Vec3 v_cam{0.0, -1.0, 0.0};
+
+    TimeSurface ts;
+    ts.W = 640; ts.H = 480; ts.Ws = 320; ts.Hs = 240;
+    ts.T.assign(320 * 240, 0.0f);
+    ts.valid.assign(320 * 240, 0);
+
+    // Łata 1 (płaska krawędź): T(x, y) = 0.08 * y -> ||H_T||_F == 0, wszystkie punkty przechodzą!
+    for (int y = 30; y < 70; ++y) {
+        for (int x = 30; x < 70; ++x) {
+            ts.T[y * 320 + x] = 0.08f * y;
+            ts.valid[y * 320 + x] = 1;
+        }
+    }
+    // Łata 2 (punkt siodłowy / skrzyżowanie krawędzi): T(x, y) = 0.15 * (x - 150) * (y - 150)
+    // Uwaga: Laplasjan Txx + Tyy == 0, ale pełny Hesjan ||H_T||_F = sqrt(2)*|Txy| jest duży w centrum siodła!
+    for (int y = 146; y < 155; ++y) {
+        for (int x = 146; x < 155; ++x) {
+            ts.T[y * 320 + x] = 0.15f * (x - 150.0f) * (y - 150.0f);
+            ts.valid[y * 320 + x] = 1;
+        }
+    }
+
+    DetectResult det;
+    det.n_clusters = 2;
+    det.is_imo.assign(20, true);
+    det.event_cluster.assign(20, 1);
+    det.clusters = {
+        ClusterInfo{1, 70, 70, 130, 130, 10, 16},
+        ClusterInfo{2, 298, 298, 303, 303, 10, 16},
+    };
+
+    DetectResult det_nc = det;
+    NormalFlowFilterParams p_nc;
+    p_nc.use_sobel_planarity = true;
+    p_nc.max_curv_ratio = 0.0f;
+    p_nc.use_cluster_mask = false;
+    p_nc.margin = 0;
+    auto info_nc = filter_clusters_normal_flow(det_nc, ts, v_cam, intr, p_nc);
+
+    NormalFlowFilterParams p;
+    p.use_sobel_planarity = true;
+    p.max_curv_ratio = 0.5f;
+    p.use_cluster_mask = false;
+    p.margin = 0;
+    auto info = filter_clusters_normal_flow(det, ts, v_cam, intr, p);
+
+    assert(info[0].n_vectors > 500 && !info[0].is_imo && info[0].mean_dot > 0.99);
+    assert(info_nc[1].n_vectors > 0);
+    // W okolicy centrum siodła krzywizna Hesjanu odrzuca skrzyżowane krawędzie (n_vectors == 0!)
+    assert(info[1].n_vectors == 0);
+    std::cout << "planar_n=" << info[0].n_vectors << ", saddle_n=" << info_nc[1].n_vectors << "->" << info[1].n_vectors << " (OK)\n";
+}
+
+void test_auto_imu_lag_sync() {
+    std::cout << "[16/16] Testowanie automatycznej synchronizacji IMU-DVS (CMax: d<0, d>0, ZUPT)... ";
+
+    CameraIntrinsics intr;
+    intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
+    const double A = 1.6;
+    const double w_freq = 2.0 * M_PI * 1.0;
+
+    std::vector<double> bx0, by0;
+    std::vector<uint8_t> pol0;
+    for (int iu = 0; iu < 8; ++iu) {
+        double u = -0.42 + iu * (0.84 / 7.0);
+        for (int iv = 0; iv < 20; ++iv) {
+            double v = -0.32 + iv * (0.64 / 19.0);
+            bx0.push_back(u);
+            by0.push_back(v);
+            pol0.push_back(((iu * 20 + iv) % 2 == 0) ? 1 : 0);
+        }
+    }
+
+    std::vector<double> t_ev;
+    std::vector<float> x_ev, y_ev;
+    std::vector<uint8_t> p_ev;
+    t_ev.reserve(130000); x_ev.reserve(130000); y_ev.reserve(130000); p_ev.reserve(130000);
+    for (int it = 0; it <= 800; ++it) {
+        double t_s = 1.6 * (static_cast<double>(it) / 800.0);
+        double th = (A / w_freq) * (1.0 - std::cos(w_freq * t_s));
+        double c = std::cos(-th), s = std::sin(-th);
+        for (size_t k = 0; k < bx0.size(); ++k) {
+            double xc = c * bx0[k] + s;
+            double zc = -s * bx0[k] + c;
+            float px = static_cast<float>(500.0 * (xc / zc) + 320.0);
+            float py = static_cast<float>(500.0 * (by0[k] / zc) + 240.0);
+            if (px >= 2.0f && px <= 637.0f && py >= 2.0f && py <= 477.0f) {
+                t_ev.push_back(t_s);
+                x_ev.push_back(px);
+                y_ev.push_back(py);
+                p_ev.push_back(pol0[k]);
+            }
+        }
+    }
+
+    auto gt = [&](size_t i) { return t_ev[i]; };
+    auto gx = [&](size_t i) { return x_ev[i]; };
+    auto gy = [&](size_t i) { return y_ev[i]; };
+    auto gp = [&](size_t i) { return p_ev[i]; };
+
+    std::vector<double> cal_ts(1801);
+    std::vector<Vec3> cal_w(1801);
+    for (size_t i = 0; i < cal_ts.size(); ++i) cal_ts[i] = -0.1 + 1.8 * (static_cast<double>(i) / 1800.0);
+
+    LagSyncParams sp;
+    sp.prior_lag_s = 0.0;
+    sp.prior_weight = 0.0; // czysty ML-CMax bez priora
+    sp.max_windows = 6;
+
+    // 1. Ujemne opóźnienie d = -26.0 ms
+    for (size_t i = 0; i < cal_ts.size(); ++i) cal_w[i] = Vec3{0.0, A * std::sin(w_freq * (cal_ts[i] - (-0.026))), 0.0};
+    LagSyncResult r_neg = estimate_imu_lag(t_ev.size(), gt, gx, gy, gp, cal_ts.data(), cal_w.data(), cal_ts.size(), intr, nullptr, sp);
+    assert(r_neg.valid && std::abs(r_neg.lag_ms - (-26.0)) < 1.5);
+
+    // 2. Dodatnie opóźnienie d = +18.0 ms
+    for (size_t i = 0; i < cal_ts.size(); ++i) cal_w[i] = Vec3{0.0, A * std::sin(w_freq * (cal_ts[i] - 0.018)), 0.0};
+    LagSyncResult r_pos = estimate_imu_lag(t_ev.size(), gt, gx, gy, gp, cal_ts.data(), cal_w.data(), cal_ts.size(), intr, nullptr, sp);
+    assert(r_pos.valid && std::abs(r_pos.lag_ms - 18.0) < 1.5);
+
+    // 3. Spoczynek (fallback ZUPT)
+    for (size_t i = 0; i < cal_ts.size(); ++i) cal_w[i] = Vec3{0.0, 0.0, 0.0};
+    LagSyncParams sp_stat;
+    sp_stat.prior_lag_s = LAG_CONST_S;
+    LagSyncResult r_stat = estimate_imu_lag(t_ev.size(), gt, gx, gy, gp, cal_ts.data(), cal_w.data(), cal_ts.size(), intr, nullptr, sp_stat);
+    assert(!r_stat.valid && r_stat.reason == "low_excitation" && std::abs(r_stat.lag_s - LAG_CONST_S) < 1e-12);
+
+    std::cout << "d_neg=" << std::fixed << std::setprecision(2) << r_neg.lag_ms
+              << "ms, d_pos=" << r_pos.lag_ms << "ms, zupt=OK (OK)\n";
+}
+
 int main(int argc, char** argv) {
     std::cout << "============================================================\n";
     std::cout << "      TESTY JEDNOSTKOWE I WALIDACJA NUMERYCZNA C++ (EVIMO2) \n";
@@ -601,6 +818,9 @@ int main(int argc, char** argv) {
     test_self_contained_foe_normal_flow();
     test_normal_flow_cheirality_filter();
     test_polarity_dual_channel_cancellation();
+    test_joint_segmentation_giant_imo();
+    test_sobel_hessian_planarity_filter();
+    test_auto_imu_lag_sync();
 
     std::cout << "============================================================\n";
     std::cout << "           WSZYSTKIE TESTY ZAKOŃCZONE SUKCESEM!             \n";
