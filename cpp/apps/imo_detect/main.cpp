@@ -8,6 +8,11 @@
 #include <iomanip>
 #include <sstream>
 #include <algorithm>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <functional>
+#include <memory>
 
 #include "camera.hpp"
 #include "calibration.hpp"
@@ -19,6 +24,61 @@
 #include "npy.hpp"
 
 using namespace evimo2;
+
+// Lekki trwały wątek roboczy (czysty C++17 STL, zero narzutu spawn/join per okno — idealny pod 4-rdzeniowe ARM RPi 5)
+class PersistentWorker {
+public:
+    PersistentWorker() : th_([this]() { loop(); }) {}
+    ~PersistentWorker() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_one();
+        if (th_.joinable()) th_.join();
+    }
+
+    void submit(std::function<void()> fn) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = std::move(fn);
+            busy_ = true;
+        }
+        cv_work_.notify_one();
+    }
+
+    void wait() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [this]() { return !busy_; });
+    }
+
+private:
+    void loop() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [this]() { return stop_ || busy_; });
+                if (stop_ && !busy_) return;
+                task = std::move(fn_);
+            }
+            if (task) task();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                busy_ = false;
+            }
+            cv_done_.notify_one();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::function<void()> fn_;
+    bool busy_ = false;
+    bool stop_ = false;
+    std::thread th_;
+};
 
 struct AppArgs {
     std::string seq_dir;
@@ -37,12 +97,14 @@ struct AppArgs {
     bool use_lut = true;                 // Prekomputowana tablica LUT dla O(1) undistort (Raspberry Pi 5)
     bool use_polarity = true;            // Dwukanałowe przetwarzanie polaryzacji ON/OFF (Gallego 2022, Hua 2025)
     bool no_comp = false;                // Tryb referencyjny bez kompensacji rotacji (R(t) = I)
+    bool log_contrast = false;           // Opcjonalne diagnostyczne liczenie statystyk IWE (wyłączone w runtime)
+    int threads = 2;                     // Liczba wątków roboczych (2 = równoległe M1 || M2 Pass 1 pod ARM)
     std::string detector_mode = "residual"; // "residual" (Moduł I: D_pol) lub "iwe_peak" (Ref B: pik IWE)
     float peak_ratio = 1.5f;             // Mnożnik progu piku IWE dla trybu "iwe_peak"
 
     // Okienkowanie adaptacyjne hybrydowe (Bounded Adaptive Windowing - Gallego 2022, Gehrig 2020)
     std::string slice_mode = "fixed";    // "fixed" (domyślny czasowy), "adaptive" (Dual-Trigger)
-    double dt_min_ms = 10.0;             // [ms] minimalny czas trwania okna (max 100 FPS)
+    double dt_min_ms = 15.0;             // [ms] minimalny czas trwania okna (max ~67 FPS; optimum Pareto)
     double dt_max_ms = 40.0;             // [ms] maksymalny czas trwania okna (timeout min 25 FPS)
     size_t n_target = 60000;             // docelowa liczba zdarzeń w oknie
     size_t n_min = 5000;                 // minimalna liczba zdarzeń w oknie
@@ -58,6 +120,11 @@ struct AppArgs {
     bool use_foe_smooth = true;          // Czasowe wygładzanie FOE na sferze S^2 (SLERP + IMU dR)
     bool use_track_gate = true;          // Pętla zwrotna Moduł III -> Moduł II (Track-Assisted Epipolar Gating)
     bool use_adaptive_nf = true;         // Statystycznie adaptacyjne progi + strefa niepewności wokół FOE
+    bool use_adaptive_blur = true;       // Adaptacyjny promień rozmycia dla krótkich okien (<25 ms: r=2)
+    bool use_consolidate = true;         // Konsolidacja fragmentów po M2 (merge_gap) + domknięcie/fill po M3
+    int merge_gap_cells = 2;             // Promień dylatacji łączenia fragmentów IMO po M2 [komórki 4x4]
+    int refine_close = 1;                // Promień domknięcia morfologicznego potwierdzonych masek po M3
+    bool refine_fill = true;             // Wypełnianie dziur wewnątrz potwierdzonych masek po M3
     bool has_vcam_override = false;
     Vec3 vcam_override{0.0, 0.0, 0.0};
 
@@ -112,6 +179,14 @@ static bool parse_args(int argc, char** argv, AppArgs& a) {
         else if (s == "--no-track-gate") a.use_track_gate = false;
         else if (s == "--adaptive-nf") a.use_adaptive_nf = true;
         else if (s == "--no-adaptive-nf") a.use_adaptive_nf = false;
+        else if (s == "--adaptive-blur") a.use_adaptive_blur = true;
+        else if (s == "--no-adaptive-blur") a.use_adaptive_blur = false;
+        else if (s == "--consolidate") a.use_consolidate = true;
+        else if (s == "--no-consolidate") a.use_consolidate = false;
+        else if (s == "--merge-gap-cells" && need(1)) a.merge_gap_cells = std::atoi(argv[++i]);
+        else if (s == "--refine-close" && need(1)) a.refine_close = std::atoi(argv[++i]);
+        else if (s == "--refine-fill") a.refine_fill = true;
+        else if (s == "--no-refine-fill") a.refine_fill = false;
         else if (s == "--track") a.use_track = true;
         else if (s == "--no-track") a.use_track = false;
         else if (s == "--track-min-hits" && need(1)) a.track_min_hits = std::atoi(argv[++i]);
@@ -142,6 +217,9 @@ static bool parse_args(int argc, char** argv, AppArgs& a) {
         else if (s == "--no-polarity") a.use_polarity = false;
         else if (s == "--polarity") a.use_polarity = true;
         else if (s == "--no-comp") a.no_comp = true;
+        else if (s == "--log-contrast") a.log_contrast = true;
+        else if (s == "--no-log-contrast") a.log_contrast = false;
+        else if (s == "--threads" && need(1)) a.threads = std::max(1, std::atoi(argv[++i]));
         else if (s == "--detector" && need(1)) a.detector_mode = argv[++i];
         else if (s == "--peak-ratio" && need(1)) a.peak_ratio = static_cast<float>(std::atof(argv[++i]));
         else if (s == "--slice-mode" && need(1)) a.slice_mode = argv[++i];
@@ -475,6 +553,8 @@ int main(int argc, char** argv) {
     int foe_smoothed_windows = 0;
     int foe_coasted_windows = 0;
     int total_track_rescued = 0;
+    int short_blur_windows = 0;
+    int total_merged_fragments = 0;
 
     TrackerParams tr_params;
     tr_params.min_hits = a.track_min_hits;
@@ -485,10 +565,19 @@ int main(int argc, char** argv) {
 
     // Tablica LUT została zainicjalizowana przed opcjonalną synchronizacją Auto-Lag powyżej.
 
-    // Bufory wielokrotnego użytku per okno
+    // Bufory wielokrotnego użytku per okno (eliminują zbędne alokacje sterty między oknami)
+    EventWindow win;
+    win.intr = intr;
     std::vector<float> xs, ys;
     std::vector<double> te;
     std::vector<uint8_t> pol;
+
+    const bool parallel_m1_m2 = (a.threads >= 2 && a.epipolar &&
+                                 !a.has_vcam_override && a.foe_source != "oracle");
+    std::unique_ptr<PersistentWorker> worker;
+    if (parallel_m1_m2) {
+        worker = std::make_unique<PersistentWorker>();
+    }
 
     for (size_t win_idx = 0; win_idx < slices.size(); ++win_idx) {
         const auto& slice = slices[win_idx];
@@ -497,38 +586,46 @@ int main(int argc, char** argv) {
         size_t n = slice.count;
         size_t i0 = slice.i0;
 
-        // 1. Undistort & prep_window
+        // 1. Undistort & prep_window (1 przebieg: uzupełnia win.events, te, pol jednocześnie)
         auto t0 = std::chrono::high_resolution_clock::now();
 
-        EventWindow win;
         win.tc = tc;
         win.wlen = win_wlen;
-        win.intr = intr;
         win.events.resize(n);
+        te.resize(n);
+        pol.resize(n);
 
         if (a.use_lut) {
             for (size_t i = 0; i < n; ++i) {
                 size_t src = i0 + i;
                 float x = get_x(src);
                 float y = get_y(src);
-                win.events[i].t = get_time(src);
+                double t_val = get_time(src);
+                uint8_t p_val = get_p(src);
+                win.events[i].t = t_val;
                 win.events[i].px = x;
                 win.events[i].py = y;
                 win.events[i].bearing = lut.lookup(static_cast<int>(x), static_cast<int>(y));
-                win.events[i].p = get_p(src);
+                win.events[i].p = p_val;
+                te[i] = t_val;
+                pol[i] = p_val;
             }
         } else {
             for (size_t i = 0; i < n; ++i) {
                 size_t src = i0 + i;
                 float x = get_x(src);
                 float y = get_y(src);
+                double t_val = get_time(src);
+                uint8_t p_val = get_p(src);
                 double bx = 0.0, by = 0.0;
                 undistort_point(x, y, intr, bx, by, 8);
-                win.events[i].t = get_time(src);
+                win.events[i].t = t_val;
                 win.events[i].px = x;
                 win.events[i].py = y;
                 win.events[i].bearing = Vec3{bx, by, 1.0};
-                win.events[i].p = get_p(src);
+                win.events[i].p = p_val;
+                te[i] = t_val;
+                pol[i] = p_val;
             }
         }
 
@@ -540,39 +637,73 @@ int main(int argc, char** argv) {
 
         auto t1 = std::chrono::high_resolution_clock::now();
 
-        // 2. Warp
+        // 2. Warp (fuzja z całkowaniem SO(3), bez alokacji M(n_ev))
         xs.resize(n);
         ys.resize(n);
-        te.resize(n);
-        pol.resize(n);
-        for (size_t i = 0; i < n; ++i) {
-            te[i] = win.events[i].t;
-            pol[i] = win.events[i].p;
-        }
-
         double effective_lag = a.no_comp ? std::numeric_limits<double>::quiet_NaN() : lag_s;
         warp(win, imu_ts.data(), cal_w.data(), n_imu, effective_lag, xs.data(), ys.data());
 
         auto t2 = std::chrono::high_resolution_clock::now();
 
-        // 3. Detect IMO (Moduł I residual [Dual-Channel ON/OFF] lub Ref B iwe_peak)
+        // 3. Moduł I (+ równoległy Moduł II Pass 1 na 2. wątku roboczym, gdy --threads >= 2)
+        DetectParams win_det_params = det_params;
+        if (a.use_adaptive_blur) {
+            win_det_params.blur = adaptive_blur_radius(det_params.blur, win_wlen);
+        }
+        bool used_short_blur = (win_det_params.blur < det_params.blur);
+
+        // Stan współdzielony z wątkiem roboczym (zapisywany wyłącznie przez worker przed wait())
+        bool par_stationary = false;
+        PolarityTimeSurface par_pts;
+        TimeSurface par_ts;
+        FoePrediction par_pred;
+        FoeEstimate par_foe1;
+        FoeEstParams par_foe_params;
+        par_foe_params.irls_iters = a.irls_iters;
+
+        if (worker) {
+            const double* sm_imu_ts = a.no_comp ? nullptr : imu_ts.data();
+            const Vec3* sm_cal_w = a.no_comp ? nullptr : cal_w.data();
+            const size_t sm_n_imu = a.no_comp ? 0 : n_imu;
+            worker->submit([&, sm_imu_ts, sm_cal_w, sm_n_imu]() {
+                par_stationary = imu_is_stationary(imu_ts.data(), cal_w.data(), raw_acc.data(), n_imu, tc);
+                if (par_stationary) return;
+                if (a.use_foe_smooth) {
+                    par_pred = foe_smoother.predict(tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s);
+                }
+                const Vec3* vp = par_pred.has_pred ? &par_pred.v_pred : nullptr;
+                if (a.use_polarity) {
+                    par_pts = build_polarity_time_surfaces(
+                        xs.data(), ys.data(), te.data(), pol.data(), n, tc, win_wlen, 2
+                    );
+                    if (!par_pts.empty()) {
+                        par_foe1 = estimate_foe_normal_flow(
+                            par_pts, intr, par_foe_params, nullptr, 0, 0, vp
+                        );
+                    }
+                } else {
+                    par_ts = build_time_surface(xs.data(), ys.data(), te.data(), n, tc, win_wlen, 2);
+                    if (!par_ts.empty()) {
+                        par_foe1 = estimate_foe_normal_flow(
+                            par_ts, intr, par_foe_params, nullptr, 0, 0, vp
+                        );
+                    }
+                }
+            });
+        }
+
         DetectResult res;
         if (a.detector_mode == "iwe_peak") {
-            res = detect_imo_iwe_peak(xs.data(), ys.data(), n, det_params, a.peak_ratio);
+            res = detect_imo_iwe_peak(xs.data(), ys.data(), n, win_det_params, a.peak_ratio);
         } else {
-            res = detect_imo(xs.data(), ys.data(), te.data(), n, tc, det_params,
+            res = detect_imo(xs.data(), ys.data(), te.data(), n, tc, win_det_params,
                              nullptr, nullptr, DEFAULT_W, DEFAULT_H,
                              a.use_polarity ? pol.data() : nullptr);
         }
         auto t2_det_end = std::chrono::high_resolution_clock::now();
 
-        IweContrastStats iwe_st = iwe_contrast_stats(xs.data(), ys.data(), n);
-
         // 3b. Epipolar filter FOE (v2)
         int v1_clusters = res.n_clusters;
-        size_t v1_imo_count = 0;
-        for (bool b : res.is_imo) v1_imo_count += b;
-
         double d_epi = 0.0;
         bool win_joint_refined = false;
         bool win_foe_smoothed = false;
@@ -602,7 +733,45 @@ int main(int argc, char** argv) {
                 }
             }
 
-            if (a.has_vcam_override || a.foe_source == "oracle") {
+            if (worker) {
+                worker->wait();
+                if (!par_stationary) {
+                    FoeEstimate foe_est;
+                    FoeTemporalSmoother* sm_ptr = a.use_foe_smooth ? &foe_smoother : nullptr;
+                    const double* sm_imu_ts = a.no_comp ? nullptr : imu_ts.data();
+                    const Vec3* sm_cal_w = a.no_comp ? nullptr : cal_w.data();
+                    size_t sm_n_imu = a.no_comp ? 0 : n_imu;
+                    const FoePrediction* pred_ptr = a.use_foe_smooth ? &par_pred : nullptr;
+
+                    if (a.use_polarity) {
+                        if (!par_pts.empty()) {
+                            foe_est = joint_foe_and_filter(
+                                res, par_pts, intr, par_foe_params, nf_params, a.use_joint_seg, 120,
+                                sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s, priors_ptr,
+                                nullptr, &par_foe1, pred_ptr
+                            );
+                        } else if (sm_ptr) {
+                            sm_ptr->reset();
+                        }
+                    } else {
+                        if (!par_ts.empty()) {
+                            foe_est = joint_foe_and_filter(
+                                res, par_ts, intr, par_foe_params, nf_params, a.use_joint_seg, 120,
+                                sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s, priors_ptr,
+                                nullptr, &par_foe1, pred_ptr
+                            );
+                        } else if (sm_ptr) {
+                            sm_ptr->reset();
+                        }
+                    }
+                    win_joint_refined = foe_est.joint_refined;
+                    win_foe_smoothed = foe_est.smoothed;
+                    win_foe_coasted = foe_est.coasted;
+                    win_track_rescued = foe_est.n_track_rescued;
+                } else if (a.use_foe_smooth) {
+                    foe_smoother.reset();
+                }
+            } else if (a.has_vcam_override || a.foe_source == "oracle") {
                 Vec3 v_cam{0.0, 0.0, 0.0};
                 bool foe_ready = false;
                 if (a.has_vcam_override) {
@@ -634,10 +803,8 @@ int main(int argc, char** argv) {
                     for (const auto& ci : cinfo) if (ci.track_rescued) ++win_track_rescued;
                 }
             } else {
-                // DOMYŚLNY TRYB AUTONOMICZNY (SOTA: ON/OFF + Cauchy-IRLS + JointSeg + S^2 FOE Smooth + M3->M2 Gate + ZUPT, ZERO GT!)
+                // TRYB AUTONOMICZNY 1-WĄTKOWY (identyczny bit-do-bitu z trybem 2-wątkowym)
                 if (!imu_is_stationary(imu_ts.data(), cal_w.data(), raw_acc.data(), n_imu, tc)) {
-                    FoeEstParams foe_params;
-                    foe_params.irls_iters = a.irls_iters;
                     FoeEstimate foe_est;
                     FoeTemporalSmoother* sm_ptr = a.use_foe_smooth ? &foe_smoother : nullptr;
                     const double* sm_imu_ts = a.no_comp ? nullptr : imu_ts.data();
@@ -650,7 +817,7 @@ int main(int argc, char** argv) {
                         );
                         if (!pts.empty()) {
                             foe_est = joint_foe_and_filter(
-                                res, pts, intr, foe_params, nf_params, a.use_joint_seg, 120,
+                                res, pts, intr, par_foe_params, nf_params, a.use_joint_seg, 120,
                                 sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s, priors_ptr
                             );
                         } else if (sm_ptr) {
@@ -660,7 +827,7 @@ int main(int argc, char** argv) {
                         TimeSurface ts = build_time_surface(xs.data(), ys.data(), te.data(), n, tc, win_wlen, 2);
                         if (!ts.empty()) {
                             foe_est = joint_foe_and_filter(
-                                res, ts, intr, foe_params, nf_params, a.use_joint_seg, 120,
+                                res, ts, intr, par_foe_params, nf_params, a.use_joint_seg, 120,
                                 sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s, priors_ptr
                             );
                         } else if (sm_ptr) {
@@ -679,6 +846,20 @@ int main(int argc, char** argv) {
             d_epi = std::chrono::duration<double, std::milli>(t_epi_1 - t_epi_0).count();
         }
 
+        // 4a. Konsolidacja fragmentów klastrów PO Module II (przed trackerem M3; zero dodanych komórek)
+        int win_merged_frags = 0;
+        double d_merge = 0.0;
+        if (a.use_consolidate && (a.epipolar || a.use_track) && a.merge_gap_cells > 0) {
+            auto t_m0 = std::chrono::high_resolution_clock::now();
+            int before_merge = res.n_clusters;
+            consolidate_imo_clusters(res, xs.data(), ys.data(), n, a.merge_gap_cells);
+            if (before_merge > res.n_clusters) {
+                win_merged_frags = before_merge - res.n_clusters;
+            }
+            auto t_m1 = std::chrono::high_resolution_clock::now();
+            d_merge = std::chrono::duration<double, std::milli>(t_m1 - t_m0).count();
+        }
+
         // 4b. Moduł III: Lekki tracker międzyklatkowy DVS-SORT (6-stanowy Kalman + Węgierski + IMU-CMC)
         double d_track = 0.0;
         TrackStepResult tr_res;
@@ -690,14 +871,26 @@ int main(int argc, char** argv) {
                 a.no_comp ? nullptr : cal_w.data(),
                 a.no_comp ? 0 : n_imu, lag_s
             );
+            // 4c. Domknięcie morfologiczne + wypełnienie dziur WYŁĄCZNIE dla potwierdzonych ścieżek M3
+            if (a.use_consolidate && (a.refine_close > 0 || a.refine_fill)) {
+                refine_confirmed_mask(res, xs.data(), ys.data(), n, a.refine_close, a.refine_fill);
+            }
             auto t_tr_1 = std::chrono::high_resolution_clock::now();
-            d_track = std::chrono::duration<double, std::milli>(t_tr_1 - t_tr_0).count();
+            d_track = d_merge + std::chrono::duration<double, std::milli>(t_tr_1 - t_tr_0).count();
+        } else {
+            d_epi += d_merge;
         }
 
+        auto t_win_end = std::chrono::high_resolution_clock::now();
         double d_undist = std::chrono::duration<double, std::milli>(t1 - t0).count();
         double d_warp   = std::chrono::duration<double, std::milli>(t2 - t1).count();
         double d_det    = std::chrono::duration<double, std::milli>(t2_det_end - t2).count();
-        double d_sum    = d_undist + d_warp + d_det + d_epi + d_track;
+        double d_sum    = std::chrono::duration<double, std::milli>(t_win_end - t0).count();
+
+        IweContrastStats iwe_st;
+        if (a.log_contrast) {
+            iwe_st = iwe_contrast_stats(xs.data(), ys.data(), n);
+        }
 
         size_t imo_count = 0;
         for (bool b : res.is_imo) imo_count += b;
@@ -722,6 +915,8 @@ int main(int argc, char** argv) {
             if (win_foe_smoothed) ++foe_smoothed_windows;
             if (win_foe_coasted) ++foe_coasted_windows;
             total_track_rescued += win_track_rescued;
+            if (used_short_blur) ++short_blur_windows;
+            total_merged_fragments += win_merged_frags;
         }
 
         std::cout << std::setw(6)  << (is_warmup ? "warm" : std::to_string(processed_windows))
@@ -753,16 +948,22 @@ int main(int argc, char** argv) {
             if (should_save) {
                 // Wyznaczenie bounding boxów klastrów we współrzędnych sensora
                 std::vector<ClusterInfo> sensor_clusters = res.clusters;
+                int max_sc_id = 0;
                 for (auto& cl : sensor_clusters) {
                     cl.x_min = DEFAULT_W; cl.y_min = DEFAULT_H;
                     cl.x_max = -1; cl.y_max = -1;
+                    if (cl.id > max_sc_id) max_sc_id = cl.id;
+                }
+                std::vector<int> sc_idx(static_cast<size_t>(max_sc_id) + 1, -1);
+                for (size_t k = 0; k < sensor_clusters.size(); ++k) {
+                    if (sensor_clusters[k].id > 0) sc_idx[static_cast<size_t>(sensor_clusters[k].id)] = static_cast<int>(k);
                 }
                 for (size_t i = 0; i < n; ++i) {
                     int cid = res.event_cluster[i];
-                    if (cid > 0 && cid <= static_cast<int>(sensor_clusters.size())) {
+                    if (cid > 0 && cid <= max_sc_id && sc_idx[static_cast<size_t>(cid)] >= 0) {
                         int px = static_cast<int>(std::round(win.events[i].px));
                         int py = static_cast<int>(std::round(win.events[i].py));
-                        auto& cl = sensor_clusters[cid - 1];
+                        auto& cl = sensor_clusters[static_cast<size_t>(sc_idx[static_cast<size_t>(cid)])];
                         cl.x_min = std::min(cl.x_min, px);
                         cl.y_min = std::min(cl.y_min, py);
                         cl.x_max = std::max(cl.x_max, px);
@@ -876,8 +1077,11 @@ int main(int argc, char** argv) {
     double throughput_mev = (processed_events / (total_time_ms * 1e-3)) * 1e-6;
     double avg_iwe_var = processed_windows ? (total_iwe_var / processed_windows) : 0.0;
     double avg_iwe_peak = processed_windows ? (total_iwe_peak / processed_windows) : 0.0;
-    std::cout << "  Kontrast IWE (śr.)       : Var = " << std::setprecision(4) << avg_iwe_var
-              << ", Max Peak = " << std::setprecision(1) << avg_iwe_peak << " ev/px\n";
+    if (a.log_contrast) {
+        std::cout << "  Kontrast IWE (śr.)       : Var = " << std::setprecision(4) << avg_iwe_var
+                  << ", Max Peak = " << std::setprecision(1) << avg_iwe_peak << " ev/px\n";
+    }
+    std::cout << "  Wątki obliczeniowe       : " << (parallel_m1_m2 ? "2 (równoległe M1 || M2 Pass 1)" : "1 (sekwencyjnie)") << "\n";
     std::cout << "  Średnia przepustowość     : " << std::setprecision(2) << throughput_mev << " Mev/s\n";
     double rt_factor = (total_simulated_s * 1000.0) / std::max(total_time_ms, 1e-6);
     std::cout << "  Współczynnik czasu rzecz.: " << std::setprecision(2) << rt_factor
@@ -911,6 +1115,8 @@ int main(int argc, char** argv) {
                << "  \"lag_sync_reason\": \"" << lag_sync.reason << "\",\n"
                << "  \"lag_sync_time_ms\": " << lag_sync.elapsed_ms << ",\n"
                << "  \"no_comp\": " << (a.no_comp ? "true" : "false") << ",\n"
+               << "  \"threads\": " << (parallel_m1_m2 ? 2 : 1) << ",\n"
+               << "  \"log_contrast\": " << (a.log_contrast ? "true" : "false") << ",\n"
                << "  \"use_polarity\": " << (a.use_polarity ? "true" : "false") << ",\n"
                << "  \"detector_mode\": \"" << a.detector_mode << "\",\n"
                << "  \"peak_ratio\": " << a.peak_ratio << ",\n"
@@ -927,6 +1133,13 @@ int main(int argc, char** argv) {
                << "  \"foe_coasted_windows\": " << foe_coasted_windows << ",\n"
                << "  \"track_gate\": " << (a.use_track_gate ? "true" : "false") << ",\n"
                << "  \"adaptive_nf\": " << (a.use_adaptive_nf ? "true" : "false") << ",\n"
+               << "  \"adaptive_blur\": " << (a.use_adaptive_blur ? "true" : "false") << ",\n"
+               << "  \"short_blur_windows\": " << short_blur_windows << ",\n"
+               << "  \"consolidate\": " << (a.use_consolidate ? "true" : "false") << ",\n"
+               << "  \"merge_gap_cells\": " << a.merge_gap_cells << ",\n"
+               << "  \"refine_close\": " << a.refine_close << ",\n"
+               << "  \"refine_fill\": " << (a.refine_fill ? "true" : "false") << ",\n"
+               << "  \"merged_fragments_total\": " << total_merged_fragments << ",\n"
                << "  \"track_rescued_clusters\": " << total_track_rescued << ",\n"
                << "  \"epipolar_min_speed\": " << a.epipolar_min_speed << ",\n"
                << "  \"processed_windows\": " << processed_windows << ",\n"

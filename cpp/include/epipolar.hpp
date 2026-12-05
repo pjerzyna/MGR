@@ -404,52 +404,39 @@ inline std::pair<Vec2, double> epipolar_direction(
     return {{u_dot / norm, v_dot / norm}, norm};
 }
 
-// Buduje znormalizowaną powierzchnię średniego czasu zdarzeń (SAE) w pół-rozdzielczości (W/2 x H/2)
-inline TimeSurface build_time_surface(
-    const float* xs,
-    const float* ys,
-    const double* te,
-    size_t n,
-    double tc,
-    double wlen = 0.040,
-    int blur_r = 2,
-    int W = DEFAULT_W,
-    int H = DEFAULT_H
+// Wewnętrzny helper finalizujący powierzchnię czasu z już zakumulowanych siatek cnt / tsum
+namespace detail {
+
+inline TimeSurface finalize_time_surface(
+    const float* cnt_in,
+    const float* tsum_in,
+    size_t valid_ev,
+    double wlen,
+    int blur_r,
+    int W,
+    int H
 ) {
     TimeSurface ts;
-    if (n < 1000) return ts;
-
+    if (valid_ev < 1000) return ts;
     const int Ws = W / 2;
     const int Hs = H / 2;
-    const size_t img_size = static_cast<size_t>(Ws) * Hs;
-    const double inv_wlen = 1.0 / std::max(wlen, 1e-4);
-    std::vector<float> cnt(img_size, 0.0f);
-    std::vector<float> tsum(img_size, 0.0f);
-    size_t valid_ev = 0;
+    const size_t img_size = static_cast<size_t>(Ws) * static_cast<size_t>(Hs);
 
-    for (size_t i = 0; i < n; ++i) {
-        int xi = static_cast<int>(std::floor(xs[i] * 0.5f));
-        int yi = static_cast<int>(std::floor(ys[i] * 0.5f));
-        if (xi >= 0 && xi < Ws && yi >= 0 && yi < Hs) {
-            size_t idx = static_cast<size_t>(yi) * Ws + xi;
-            cnt[idx] += 1.0f;
-            tsum[idx] += static_cast<float>((te[i] - tc) * inv_wlen);
-            ++valid_ev;
-        }
-    }
-    if (valid_ev < 1000) return ts;
+    thread_local std::vector<float> tmp, cnt_s, tsum_s;
+    if (tmp.size() < img_size) tmp.resize(img_size);
+    if (cnt_s.size() < img_size) cnt_s.resize(img_size);
+    if (tsum_s.size() < img_size) tsum_s.resize(img_size);
 
-    std::vector<float> tmp(img_size), cnt_s(img_size), tsum_s(img_size);
-    box_blur(cnt.data(), tmp.data(), Ws, Hs, blur_r);
+    box_blur(cnt_in, tmp.data(), Ws, Hs, blur_r);
     box_blur(tmp.data(), cnt_s.data(), Ws, Hs, blur_r);
 
-    box_blur(tsum.data(), tmp.data(), Ws, Hs, blur_r);
+    box_blur(tsum_in, tmp.data(), Ws, Hs, blur_r);
     box_blur(tmp.data(), tsum_s.data(), Ws, Hs, blur_r);
 
     double cnt_mean = 0.0;
-    for (size_t i = 0; i < img_size; ++i) cnt_mean += cnt_s[i];
+    for (size_t i = 0; i < img_size; ++i) cnt_mean += static_cast<double>(cnt_s[i]);
     cnt_mean /= static_cast<double>(img_size);
-    float cnt_thr = static_cast<float>(std::max(cnt_mean, 0.5));
+    const float cnt_thr = static_cast<float>(std::max(cnt_mean, 0.5));
 
     ts.W = W;
     ts.H = H;
@@ -467,7 +454,53 @@ inline TimeSurface build_time_surface(
     return ts;
 }
 
-// Buduje parę niezależnych znormalizowanych powierzchni czasu (T_norm^+, T_norm^-) dla polaryzacji ON i OFF
+} // namespace detail
+
+// Buduje znormalizowaną powierzchnię średniego czasu zdarzeń (SAE) w pół-rozdzielczości (W/2 x H/2)
+inline TimeSurface build_time_surface(
+    const float* xs,
+    const float* ys,
+    const double* te,
+    size_t n,
+    double tc,
+    double wlen = 0.040,
+    int blur_r = 2,
+    int W = DEFAULT_W,
+    int H = DEFAULT_H
+) {
+    TimeSurface ts;
+    if (n < 1000) return ts;
+
+    const int Ws = W / 2;
+    const int Hs = H / 2;
+    const size_t img_size = static_cast<size_t>(Ws) * static_cast<size_t>(Hs);
+    const double inv_wlen = 1.0 / std::max(wlen, 1e-4);
+
+    thread_local std::vector<float> cnt_buf, tsum_buf;
+    cnt_buf.assign(img_size, 0.0f);
+    tsum_buf.assign(img_size, 0.0f);
+    float* cnt = cnt_buf.data();
+    float* tsum = tsum_buf.data();
+    size_t valid_ev = 0;
+
+    for (size_t i = 0; i < n; ++i) {
+        float x = xs[i];
+        float y = ys[i];
+        if (x >= 0.0f && y >= 0.0f) {
+            int xi = static_cast<int>(x * 0.5f);
+            int yi = static_cast<int>(y * 0.5f);
+            if (xi < Ws && yi < Hs) {
+                size_t idx = static_cast<size_t>(yi) * Ws + xi;
+                cnt[idx] += 1.0f;
+                tsum[idx] += static_cast<float>((te[i] - tc) * inv_wlen);
+                ++valid_ev;
+            }
+        }
+    }
+    return detail::finalize_time_surface(cnt, tsum, valid_ev, wlen, blur_r, W, H);
+}
+
+// Buduje parę niezależnych znormalizowanych powierzchni czasu (T_norm^+, T_norm^-) w JEDNYM przebiegu bez kopii wektorów
 inline PolarityTimeSurface build_polarity_time_surfaces(
     const float* xs,
     const float* ys,
@@ -483,28 +516,50 @@ inline PolarityTimeSurface build_polarity_time_surfaces(
     PolarityTimeSurface pts;
     if (!pol || n < 1000) return pts;
 
-    std::vector<float> on_x, on_y, off_x, off_y;
-    std::vector<double> on_t, off_t;
-    on_x.reserve(n / 2); on_y.reserve(n / 2); on_t.reserve(n / 2);
-    off_x.reserve(n / 2); off_y.reserve(n / 2); off_t.reserve(n / 2);
+    const int Ws = W / 2;
+    const int Hs = H / 2;
+    const size_t img_size = static_cast<size_t>(Ws) * static_cast<size_t>(Hs);
+    const double inv_wlen = 1.0 / std::max(wlen, 1e-4);
+
+    thread_local std::vector<float> cnt_on_buf, tsum_on_buf, cnt_off_buf, tsum_off_buf;
+    cnt_on_buf.assign(img_size, 0.0f);
+    tsum_on_buf.assign(img_size, 0.0f);
+    cnt_off_buf.assign(img_size, 0.0f);
+    tsum_off_buf.assign(img_size, 0.0f);
+
+    float* cnt_on = cnt_on_buf.data();
+    float* tsum_on = tsum_on_buf.data();
+    float* cnt_off = cnt_off_buf.data();
+    float* tsum_off = tsum_off_buf.data();
+    size_t on_valid = 0, off_valid = 0;
 
     for (size_t i = 0; i < n; ++i) {
-        if (pol[i] > 0) {
-            on_x.push_back(xs[i]);
-            on_y.push_back(ys[i]);
-            on_t.push_back(te[i]);
-        } else {
-            off_x.push_back(xs[i]);
-            off_y.push_back(ys[i]);
-            off_t.push_back(te[i]);
+        float x = xs[i];
+        float y = ys[i];
+        if (x >= 0.0f && y >= 0.0f) {
+            int xi = static_cast<int>(x * 0.5f);
+            int yi = static_cast<int>(y * 0.5f);
+            if (xi < Ws && yi < Hs) {
+                size_t idx = static_cast<size_t>(yi) * Ws + xi;
+                float tn = static_cast<float>((te[i] - tc) * inv_wlen);
+                if (pol[i] > 0) {
+                    cnt_on[idx] += 1.0f;
+                    tsum_on[idx] += tn;
+                    ++on_valid;
+                } else {
+                    cnt_off[idx] += 1.0f;
+                    tsum_off[idx] += tn;
+                    ++off_valid;
+                }
+            }
         }
     }
 
-    if (on_x.size() >= 1000) {
-        pts.on = build_time_surface(on_x.data(), on_y.data(), on_t.data(), on_x.size(), tc, wlen, blur_r, W, H);
+    if (on_valid >= 1000) {
+        pts.on = detail::finalize_time_surface(cnt_on, tsum_on, on_valid, wlen, blur_r, W, H);
     }
-    if (off_x.size() >= 1000) {
-        pts.off = build_time_surface(off_x.data(), off_y.data(), off_t.data(), off_x.size(), tc, wlen, blur_r, W, H);
+    if (off_valid >= 1000) {
+        pts.off = detail::finalize_time_surface(cnt_off, tsum_off, off_valid, wlen, blur_r, W, H);
     }
     return pts;
 }
@@ -524,12 +579,14 @@ inline FoeEstimate estimate_foe_from_surfaces(
     const Vec3* v_prior = nullptr
 ) {
     FoeEstimate est;
-    struct NfSample {
-        double xn, yn, nx, ny, w_base, w;
-        int tid;
-    };
-    std::vector<NfSample> samples;
-    samples.reserve(static_cast<size_t>(n_surfaces) * 2048);
+    // Structure-of-Arrays (SoA) dla automatycznej wektoryzacji SIMD (AVX2 / ARM NEON) w pętli score_dir
+    const size_t cap = static_cast<size_t>(n_surfaces) * 2048;
+    std::vector<double> s_xn, s_yn, s_nx, s_ny, s_w_base, s_w;
+    std::vector<int> s_tid;
+    s_xn.reserve(cap); s_yn.reserve(cap);
+    s_nx.reserve(cap); s_ny.reserve(cap);
+    s_w_base.reserve(cap); s_w.reserve(cap);
+    s_tid.reserve(cap);
 
     int tile_counts[48] = {0};
     int tile_w = std::max(W / 8, 1);
@@ -556,7 +613,7 @@ inline FoeEstimate estimate_foe_from_surfaces(
                     }
                     dTx = (T[c_idx + 1] - T[c_idx - 1]) * 0.5f;
                     dTy = (T[c_idx + Ws] - T[c_idx - Ws]) * 0.5f;
-                    gn = std::hypot(dTx, dTy);
+                    gn = std::sqrt(dTx * dTx + dTy * dTy);
                     if (gn <= params.min_grad_t) continue;
                 } else {
                     if (!valid[c_idx] ||
@@ -571,7 +628,7 @@ inline FoeEstimate estimate_foe_from_surfaces(
 
                     dTx = 0.125f * ((t_tr + 2.0f * t_mr + t_br) - (t_tl + 2.0f * t_ml + t_bl));
                     dTy = 0.125f * ((t_bl + 2.0f * t_bc + t_br) - (t_tl + 2.0f * t_tc + t_tr));
-                    gn = std::hypot(dTx, dTy);
+                    gn = std::sqrt(dTx * dTx + dTy * dTy);
                     if (gn <= params.min_grad_t) continue;
 
                     if (params.max_curv_ratio > 0.0f) {
@@ -599,20 +656,17 @@ inline FoeEstimate estimate_foe_from_surfaces(
                 int tid = ty * 8 + tx;
                 tile_counts[tid]++;
 
-                NfSample s;
-                s.xn = (xf - intr.cx) / intr.fx;
-                s.yn = (yf - intr.cy) / intr.fy;
-                s.nx = static_cast<double>(dTx) / static_cast<double>(gn);
-                s.ny = static_cast<double>(dTy) / static_cast<double>(gn);
-                s.tid = tid;
-                s.w_base = 1.0;
-                s.w = 1.0;
-                samples.push_back(s);
+                s_xn.push_back((xf - intr.cx) / intr.fx);
+                s_yn.push_back((yf - intr.cy) / intr.fy);
+                s_nx.push_back(static_cast<double>(dTx) / static_cast<double>(gn));
+                s_ny.push_back(static_cast<double>(dTy) / static_cast<double>(gn));
+                s_tid.push_back(tid);
             }
         }
     }
 
-    est.n_vectors = static_cast<int>(samples.size());
+    const size_t n_samp = s_xn.size();
+    est.n_vectors = static_cast<int>(n_samp);
     if (est.n_vectors < 30) return est;
 
     int active_tiles = 0;
@@ -621,22 +675,36 @@ inline FoeEstimate estimate_foe_from_surfaces(
     }
     est.tile_coverage = static_cast<double>(active_tiles) / 48.0;
 
+    s_w_base.resize(n_samp);
+    s_w.resize(n_samp);
     double total_w = 0.0;
-    for (auto& s : samples) {
-        s.w_base = 1.0 / static_cast<double>(std::max(tile_counts[s.tid], 1));
-        s.w = s.w_base;
-        total_w += s.w_base;
+    for (size_t i = 0; i < n_samp; ++i) {
+        double wb = 1.0 / static_cast<double>(std::max(tile_counts[s_tid[i]], 1));
+        s_w_base[i] = wb;
+        s_w[i] = wb;
+        total_w += wb;
     }
 
+    const double* xn_p = s_xn.data();
+    const double* yn_p = s_yn.data();
+    const double* nx_p = s_nx.data();
+    const double* ny_p = s_ny.data();
+    const double* wb_p = s_w_base.data();
+    double* w_p = s_w.data();
+
     auto score_dir = [&](const Vec3& vc) -> double {
+        const double fx_x = -intr.fx * vc.x;
+        const double fx_z =  intr.fx * vc.z;
+        const double fy_y = -intr.fy * vc.y;
+        const double fy_z =  intr.fy * vc.z;
         double sc = 0.0;
-        for (const auto& s : samples) {
-            double ud = intr.fx * (-vc.x + s.xn * vc.z);
-            double vd = intr.fy * (-vc.y + s.yn * vc.z);
-            double en = std::hypot(ud, vd) + 1e-9;
-            double dot = (ud * s.nx + vd * s.ny) / en;
+        for (size_t i = 0; i < n_samp; ++i) {
+            double ud = fx_x + xn_p[i] * fx_z;
+            double vd = fy_y + yn_p[i] * fy_z;
+            double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
+            double dot = (ud * nx_p[i] + vd * ny_p[i]) / en;
             double pt = (dot >= 0.0) ? dot : (2.0 * std::max(dot, -0.5));
-            sc += s.w * pt;
+            sc += w_p[i] * pt;
         }
         return sc;
     };
@@ -669,22 +737,54 @@ inline FoeEstimate estimate_foe_from_surfaces(
         return vb;
     };
 
-    // Przebieg 0: globalna siatka Fibonacciego 320 pkt (+ opcjonalny prior czasowy v_prior) + 3-etapowe dostrojenie styczne
+    // Przebieg 0: globalna siatka Fibonacciego 320 pkt w float SIMD (+ opcjonalny prior czasowy v_prior)
+    // oraz 3-etapowe dostrojenie styczne w pełnej precyzji double
+    std::vector<float> f_xn(n_samp), f_yn(n_samp), f_nx(n_samp), f_ny(n_samp), f_w(n_samp);
+    for (size_t i = 0; i < n_samp; ++i) {
+        f_xn[i] = static_cast<float>(xn_p[i]);
+        f_yn[i] = static_cast<float>(yn_p[i]);
+        f_nx[i] = static_cast<float>(nx_p[i]);
+        f_ny[i] = static_cast<float>(ny_p[i]);
+        f_w[i]  = static_cast<float>(wb_p[i]);
+    }
+    const float* fxn_p = f_xn.data();
+    const float* fyn_p = f_yn.data();
+    const float* fnx_p = f_nx.data();
+    const float* fny_p = f_ny.data();
+    const float* fw_p  = f_w.data();
+
+    auto score_dir_coarse_f = [&](const Vec3& vc) -> float {
+        const float fx_x = static_cast<float>(-intr.fx * vc.x);
+        const float fx_z = static_cast<float>( intr.fx * vc.z);
+        const float fy_y = static_cast<float>(-intr.fy * vc.y);
+        const float fy_z = static_cast<float>( intr.fy * vc.z);
+        float sc = 0.0f;
+        for (size_t i = 0; i < n_samp; ++i) {
+            float ud = fx_x + fxn_p[i] * fx_z;
+            float vd = fy_y + fyn_p[i] * fy_z;
+            float en = std::sqrt(ud * ud + vd * vd) + 1e-9f;
+            float dot = (ud * fnx_p[i] + vd * fny_p[i]) / en;
+            float pt = (dot >= 0.0f) ? dot : (2.0f * std::max(dot, -0.5f));
+            sc += fw_p[i] * pt;
+        }
+        return sc;
+    };
+
     const auto& cands = fibonacci_sphere_320();
     Vec3 v_best = cands[0];
-    double best_sc = -1e18;
+    float best_sc_f = -1e30f;
     for (const auto& c : cands) {
-        double sc = score_dir(c);
-        if (sc > best_sc) {
-            best_sc = sc;
+        float sc = score_dir_coarse_f(c);
+        if (sc > best_sc_f) {
+            best_sc_f = sc;
             v_best = c;
         }
     }
     if (v_prior != nullptr && v_prior->norm() > 0.5) {
         Vec3 vp = (*v_prior) / v_prior->norm();
-        double sc_p = score_dir(vp);
-        if (sc_p > best_sc) {
-            best_sc = sc_p;
+        float sc_p = score_dir_coarse_f(vp);
+        if (sc_p > best_sc_f) {
+            best_sc_f = sc_p;
             v_best = vp;
         }
     }
@@ -694,15 +794,19 @@ inline FoeEstimate estimate_foe_from_surfaces(
     const double inv_scale = 1.0 / std::max(params.irls_scale, 1e-6);
     int irls_done = 0;
     for (int it = 0; it < params.irls_iters; ++it) {
-        for (auto& s : samples) {
-            double ud = intr.fx * (-v_best.x + s.xn * v_best.z);
-            double vd = intr.fy * (-v_best.y + s.yn * v_best.z);
-            double en = std::hypot(ud, vd) + 1e-9;
-            double dot = (ud * s.nx + vd * s.ny) / en;
+        const double fx_x = -intr.fx * v_best.x;
+        const double fx_z =  intr.fx * v_best.z;
+        const double fy_y = -intr.fy * v_best.y;
+        const double fy_z =  intr.fy * v_best.z;
+        for (size_t i = 0; i < n_samp; ++i) {
+            double ud = fx_x + xn_p[i] * fx_z;
+            double vd = fy_y + yn_p[i] * fy_z;
+            double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
+            double dot = (ud * nx_p[i] + vd * ny_p[i]) / en;
             double excess = std::max(0.0, -dot - params.irls_deadzone);
             double u = excess * inv_scale;
             double r_w = 1.0 / (1.0 + u * u);
-            s.w = s.w_base * r_w;
+            w_p[i] = wb_p[i] * r_w;
         }
         Vec3 v_new = refine_tangent(v_best, 0.10, 3);
         ++irls_done;
@@ -713,24 +817,34 @@ inline FoeEstimate estimate_foe_from_surfaces(
 
     // Ocena wiarygodności ZAWSZE na pierwotnych wagach kafelkowych w_base
     double pos_w = 0.0;
-    for (const auto& s : samples) {
-        double ud = intr.fx * (-v_best.x + s.xn * v_best.z);
-        double vd = intr.fy * (-v_best.y + s.yn * v_best.z);
-        double en = std::hypot(ud, vd) + 1e-9;
-        double dot = (ud * s.nx + vd * s.ny) / en;
-        if (dot > 0.0) pos_w += s.w_base;
+    {
+        const double fx_x = -intr.fx * v_best.x;
+        const double fx_z =  intr.fx * v_best.z;
+        const double fy_y = -intr.fy * v_best.y;
+        const double fy_z =  intr.fy * v_best.z;
+        for (size_t i = 0; i < n_samp; ++i) {
+            double ud = fx_x + xn_p[i] * fx_z;
+            double vd = fy_y + yn_p[i] * fy_z;
+            double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
+            double dot = (ud * nx_p[i] + vd * ny_p[i]) / en;
+            if (dot > 0.0) pos_w += wb_p[i];
+        }
     }
 
     // Bezstronna ocena zgodności priora czasowego (do bezpiecznego coastingu bez dryfu)
     double prior_pos_w = 0.0;
     if (v_prior != nullptr && v_prior->norm() > 0.5) {
         Vec3 vp = (*v_prior) / v_prior->norm();
-        for (const auto& s : samples) {
-            double ud = intr.fx * (-vp.x + s.xn * vp.z);
-            double vd = intr.fy * (-vp.y + s.yn * vp.z);
-            double en = std::hypot(ud, vd) + 1e-9;
-            double dot = (ud * s.nx + vd * s.ny) / en;
-            if (dot > 0.0) prior_pos_w += s.w_base;
+        const double fx_x = -intr.fx * vp.x;
+        const double fx_z =  intr.fx * vp.z;
+        const double fy_y = -intr.fy * vp.y;
+        const double fy_z =  intr.fy * vp.z;
+        for (size_t i = 0; i < n_samp; ++i) {
+            double ud = fx_x + xn_p[i] * fx_z;
+            double vd = fy_y + yn_p[i] * fy_z;
+            double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
+            double dot = (ud * nx_p[i] + vd * ny_p[i]) / en;
+            if (dot > 0.0) prior_pos_w += wb_p[i];
         }
     }
 
@@ -744,7 +858,7 @@ inline FoeEstimate estimate_foe_from_surfaces(
     est.joint_refined = use_excl && est.valid;
 
     // Statystyka rozkładu tła w bieżącym oknie (adaptacyjne progi + strefa niepewności wokół FOE)
-    if (est.valid && !samples.empty()) {
+    if (est.valid && n_samp > 0) {
         double conf = std::clamp((est.inlier_frac - 0.72) / 0.23, 0.0, 1.0);
         double foe_unc_deg = 5.0 + (15.0 - 5.0) * (1.0 - conf);
         double sin_dfoe = std::sin(foe_unc_deg * (M_PI / 180.0));
@@ -753,19 +867,25 @@ inline FoeEstimate estimate_foe_from_surfaces(
         double viol_w = 0.0;
         double wm_sum = 0.0;
         double mu_sum = 0.0;
-        std::vector<double> dots_buf(samples.size(), 0.0);
-        std::vector<double> wm_buf(samples.size(), 0.0);
+        std::vector<double> dots_buf(n_samp, 0.0);
+        std::vector<double> wm_buf(n_samp, 0.0);
 
-        for (size_t i = 0; i < samples.size(); ++i) {
-            const auto& s = samples[i];
-            double ud = intr.fx * (-v_best.x + s.xn * v_best.z);
-            double vd = intr.fy * (-v_best.y + s.yn * v_best.z);
-            double en = std::hypot(ud, vd) + 1e-9;
-            double dot = (ud * s.nx + vd * s.ny) / en;
+        const double fx_x = -intr.fx * v_best.x;
+        const double fx_z =  intr.fx * v_best.z;
+        const double fy_y = -intr.fy * v_best.y;
+        const double fy_z =  intr.fy * v_best.z;
+
+        for (size_t i = 0; i < n_samp; ++i) {
+            double xn_i = xn_p[i];
+            double yn_i = yn_p[i];
+            double ud = fx_x + xn_i * fx_z;
+            double vd = fy_y + yn_i * fy_z;
+            double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
+            double dot = (ud * nx_p[i] + vd * ny_p[i]) / en;
             dots_buf[i] = dot;
 
-            double r_inv = 1.0 / std::sqrt(s.xn * s.xn + s.yn * s.yn + 1.0);
-            double rx = s.xn * r_inv, ry = s.yn * r_inv, rz = r_inv;
+            double r_inv = 1.0 / std::sqrt(xn_i * xn_i + yn_i * yn_i + 1.0);
+            double rx = xn_i * r_inv, ry = yn_i * r_inv, rz = r_inv;
             double cx_v = ry * v_best.z - rz * v_best.y;
             double cy_v = rz * v_best.x - rx * v_best.z;
             double cz_v = rx * v_best.y - ry * v_best.x;
@@ -778,7 +898,7 @@ inline FoeEstimate estimate_foe_from_surfaces(
             double u = excess * inv_scale;
             double rw = 1.0 / (1.0 + u * u);
 
-            double w_eff = s.w_base * rw * rel;
+            double w_eff = wb_p[i] * rw * rel;
             w_sum += w_eff;
             double neg_m = -std::max(0.05, 0.6 * sin_dphi);
             if (dot < neg_m) viol_w += w_eff;
@@ -796,7 +916,7 @@ inline FoeEstimate estimate_foe_from_surfaces(
             if (wm_sum > 1e-9) {
                 mu_bg = mu_sum / wm_sum;
                 double var_sum = 0.0;
-                for (size_t i = 0; i < samples.size(); ++i) {
+                for (size_t i = 0; i < n_samp; ++i) {
                     if (wm_buf[i] > 0.0) {
                         double diff = dots_buf[i] - mu_bg;
                         var_sum += wm_buf[i] * diff * diff;
@@ -1184,6 +1304,21 @@ inline FoeEstimate estimate_foe_normal_flow(
     return detail::estimate_foe_from_surfaces(arr, 1, intr, params, W, H);
 }
 
+// Jednokanałowa estymacja FOE z gotowej powierzchni czasu TimeSurface
+inline FoeEstimate estimate_foe_normal_flow(
+    const TimeSurface& ts,
+    const CameraIntrinsics& intr,
+    const FoeEstParams& params = FoeEstParams(),
+    const uint8_t* exclude_grid = nullptr,
+    int grid_w = 0,
+    int grid_h = 0,
+    const Vec3* v_prior = nullptr
+) {
+    if (ts.empty()) return FoeEstimate{};
+    const TimeSurface* arr[1] = {&ts};
+    return detail::estimate_foe_from_surfaces(arr, 1, intr, params, ts.W, ts.H, exclude_grid, grid_w, grid_h, v_prior);
+}
+
 // Dual-Channel ON/OFF estymacja FOE z niezależnych powierzchni czasu (Benosman 2014; Hua CVPR 2025)
 inline FoeEstimate estimate_foe_normal_flow(
     const PolarityTimeSurface& pts,
@@ -1248,7 +1383,9 @@ inline FoeEstimate joint_foe_and_filter(
     size_t n_imu = 0,
     double lag_s = 0.0,
     const std::vector<TrackPrior>* track_priors = nullptr,
-    const Mat3* dR_override = nullptr
+    const Mat3* dR_override = nullptr,
+    const FoeEstimate* precomputed_foe1 = nullptr,
+    const FoePrediction* precomputed_pred = nullptr
 ) {
     int W = 0, H = 0;
     for (int s = 0; s < n_surfaces; ++s) {
@@ -1265,15 +1402,20 @@ inline FoeEstimate joint_foe_and_filter(
 
     FoePrediction pred;
     const Vec3* v_prior_ptr = nullptr;
-    if (foe_smoother) {
+    if (precomputed_pred) {
+        pred = *precomputed_pred;
+        if (pred.has_pred) v_prior_ptr = &pred.v_pred;
+    } else if (foe_smoother) {
         pred = foe_smoother->predict(tc, cal_ts, cal_w, n_imu, lag_s, dR_override);
         if (pred.has_pred) v_prior_ptr = &pred.v_pred;
     }
 
-    // Przebieg 1: estymacja FOE z Cauchy-IRLS (+ seed v_prior)
-    FoeEstimate foe = detail::estimate_foe_from_surfaces(
-        surfaces, n_surfaces, intr, foe_params, W, H, nullptr, 0, 0, v_prior_ptr
-    );
+    // Przebieg 1: estymacja FOE z Cauchy-IRLS (+ seed v_prior) — lub użycie wyniku policzonego równolegle z M1
+    FoeEstimate foe = precomputed_foe1
+        ? (*precomputed_foe1)
+        : detail::estimate_foe_from_surfaces(
+              surfaces, n_surfaces, intr, foe_params, W, H, nullptr, 0, 0, v_prior_ptr
+          );
 
     // Podgląd wygładzonego/podtrzymanego kierunku FOE bez mutacji stanu przed JointSeg
     FoeEstimate foe1_eff = foe_smoother ? foe_smoother->preview(foe, pred) : foe;
@@ -1362,12 +1504,15 @@ inline FoeEstimate joint_foe_and_filter(
     size_t n_imu = 0,
     double lag_s = 0.0,
     const std::vector<TrackPrior>* track_priors = nullptr,
-    const Mat3* dR_override = nullptr
+    const Mat3* dR_override = nullptr,
+    const FoeEstimate* precomputed_foe1 = nullptr,
+    const FoePrediction* precomputed_pred = nullptr
 ) {
     const TimeSurface* arr[2] = {&pts.on, &pts.off};
     return joint_foe_and_filter(
         result, arr, 2, intr, foe_params, nf_params, enable_joint_seg, joint_min_imo_cells,
-        foe_smoother, tc, cal_ts, cal_w, n_imu, lag_s, track_priors, dR_override
+        foe_smoother, tc, cal_ts, cal_w, n_imu, lag_s, track_priors, dR_override,
+        precomputed_foe1, precomputed_pred
     );
 }
 
@@ -1386,12 +1531,15 @@ inline FoeEstimate joint_foe_and_filter(
     size_t n_imu = 0,
     double lag_s = 0.0,
     const std::vector<TrackPrior>* track_priors = nullptr,
-    const Mat3* dR_override = nullptr
+    const Mat3* dR_override = nullptr,
+    const FoeEstimate* precomputed_foe1 = nullptr,
+    const FoePrediction* precomputed_pred = nullptr
 ) {
     const TimeSurface* arr[1] = {&ts};
     return joint_foe_and_filter(
         result, arr, 1, intr, foe_params, nf_params, enable_joint_seg, joint_min_imo_cells,
-        foe_smoother, tc, cal_ts, cal_w, n_imu, lag_s, track_priors, dR_override
+        foe_smoother, tc, cal_ts, cal_w, n_imu, lag_s, track_priors, dR_override,
+        precomputed_foe1, precomputed_pred
     );
 }
 

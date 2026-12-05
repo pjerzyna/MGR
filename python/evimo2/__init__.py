@@ -3,10 +3,15 @@
 from .calibration import GYRO_BIAS, LAG_CONST_S, R_IMU2CAM, calibrated_gyro
 from .common import event_index_at_time, load_events, load_info
 from .detector import (
+    adaptive_blur_radius,
+    apply_cell_mask_to_events,
+    close_mask,
+    consolidate_imo_clusters,
     depth_for_events,
     detect_imo,
     detect_imo_iwe_peak,
     iwe_contrast_stats,
+    refine_confirmed_mask,
     regions_for_frame,
     residual_map,
 )
@@ -81,6 +86,11 @@ __all__ = [
     "load_tracks",
     "pose_series",
     "kinematics",
+    "adaptive_blur_radius",
+    "close_mask",
+    "consolidate_imo_clusters",
+    "refine_confirmed_mask",
+    "apply_cell_mask_to_events",
     "detect_imo",
     "detect_imo_iwe_peak",
     "iwe_contrast_stats",

@@ -1,5 +1,5 @@
 CXX ?= g++
-CXXFLAGS ?= -O3 -std=c++17 -Wall -Wextra -Iinclude
+CXXFLAGS ?= -O3 -fno-math-errno -std=c++17 -pthread -Wall -Wextra -Iinclude
 
 BUILD_DIR = build
 BIN_DIR = bin

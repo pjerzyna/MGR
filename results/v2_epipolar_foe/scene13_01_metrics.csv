@@ -1,3 +1,0 @@
-model,sequence,frames,total_events,tp,fp,fn,recall_pct,precision_pct,f1_pct,fp_reduction_ratio
-v1_rotcomp,scene13_dyn_test_01_000000,20,4651091,0,1506971,0,0.00,0.00,0.00,1.00
-v2_epipolar_foe,scene13_dyn_test_01_000000,20,4651091,0,367036,0,0.00,0.00,0.00,4.11

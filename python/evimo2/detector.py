@@ -293,6 +293,111 @@ def render_events(
     return img
 
 
+def adaptive_blur_radius(base_blur: int, wlen_s: float, short_wlen_s: float = 0.025) -> int:
+    """Adaptacyjny promień rozmycia Box Blur dla krótkich okien Dual-Trigger (wlen < 25 ms -> r-1)."""
+    if base_blur >= 3 and wlen_s > 0.0 and wlen_s < short_wlen_s:
+        return int(base_blur) - 1
+    return int(base_blur)
+
+
+def close_mask(g: np.ndarray, r: int) -> np.ndarray:
+    """Domknięcie morfologiczne maski logicznej (8-sąsiedztwo: dylatacja, a następnie erozja)."""
+    if r <= 0:
+        return g.copy()
+    return ~dilate(~dilate(g, r), r)
+
+
+def consolidate_imo_clusters(
+    cell_cluster: np.ndarray,
+    strong_cids: Optional[Set[int]] = None,
+    rescued_cids: Optional[Set[int]] = None,
+    merge_gap_cells: int = 2,
+) -> Tuple[np.ndarray, Set[int], Set[int]]:
+    """Konsolidacja fragmentów klastrów PO Module II (przed trackerem M3; 1:1 z C++ `consolidate_imo_clusters`).
+
+    Łączy etykiety pobliskich klastrów IMO w promieniu `merge_gap_cells` komórek 4x4 bez dodawania nowych komórek,
+    propagując flagi `strong_cids` (OR) oraz `rescued_cids` (AND).
+    """
+    strong_old = set(strong_cids) if strong_cids else set()
+    resc_old = set(rescued_cids) if rescued_cids else set()
+    if merge_gap_cells <= 0 or cell_cluster.size == 0 or not np.any(cell_cluster > 0):
+        return cell_cluster.copy(), strong_old, resc_old
+
+    imo_mask = cell_cluster > 0
+    bridged = dilate(imo_mask, merge_gap_cells)
+    glab, _ = label_cc(bridged)
+    raw_lab = np.where(imo_mask, glab, 0)
+
+    uniq = [int(u) for u in np.unique(raw_lab) if u > 0]
+    if not uniq:
+        return np.zeros_like(cell_cluster, dtype=np.int32), set(), set()
+
+    remap = np.zeros(int(raw_lab.max()) + 1, dtype=np.int32)
+    for ni, oi in enumerate(uniq, start=1):
+        remap[oi] = ni
+    new_lab = remap[raw_lab].astype(np.int32, copy=False)
+
+    new_strong: Set[int] = set()
+    new_resc: Set[int] = set()
+    for nc in range(1, len(uniq) + 1):
+        old_here = {int(c) for c in np.unique(cell_cluster[(new_lab == nc) & (cell_cluster > 0)])}
+        if old_here & strong_old:
+            new_strong.add(nc)
+        if old_here and old_here.issubset(resc_old):
+            new_resc.add(nc)
+    return new_lab, new_strong, new_resc
+
+
+def refine_confirmed_mask(
+    cell_cluster: np.ndarray,
+    confirmed_cids: Set[int],
+    close_r: int = 1,
+    fill: bool = True,
+) -> np.ndarray:
+    """Morfologiczne domknięcie (close_r) i wypełnienie dziur WYŁĄCZNIE dla potwierdzonych ścieżek M3 (1:1 z C++)."""
+    if not confirmed_cids or cell_cluster.size == 0:
+        return np.zeros_like(cell_cluster, dtype=np.int32)
+    if close_r <= 0 and not fill:
+        keep_mask = np.isin(cell_cluster, sorted(confirmed_cids))
+        return np.where(keep_mask, cell_cluster, 0).astype(np.int32, copy=False)
+
+    out_cell = np.zeros_like(cell_cluster, dtype=np.int32)
+    for cid in sorted(confirmed_cids):
+        if cid <= 0:
+            continue
+        cm = cell_cluster == cid
+        if not np.any(cm):
+            continue
+        ref = cm
+        if close_r > 0:
+            ref = close_mask(ref, close_r)
+        if fill:
+            ref = fill_holes(ref)
+        out_cell[ref & (out_cell == 0)] = int(cid)
+    return out_cell
+
+
+def apply_cell_mask_to_events(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    cell_cluster: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Rzutuje siatkę etykiet komórek 4x4 na maskę logiczną zdarzeń `pred` oraz wektor `event_cluster`."""
+    n = len(xs)
+    pred = np.zeros(n, dtype=bool)
+    ev_cl = np.zeros(n, dtype=np.int32)
+    if n == 0 or cell_cluster.size == 0 or not np.any(cell_cluster > 0):
+        return pred, ev_cl
+    hg, wg = cell_cluster.shape
+    cx = np.floor(np.asarray(xs, dtype=np.float32) / CELL).astype(np.int32)
+    cy = np.floor(np.asarray(ys, dtype=np.float32) / CELL).astype(np.int32)
+    ok = (cx >= 0) & (cx < wg) & (cy >= 0) & (cy < hg)
+    cids = cell_cluster[cy[ok], cx[ok]]
+    ev_cl[ok] = cids
+    pred[ok] = cids > 0
+    return pred, ev_cl
+
+
 def depth_for_events(
     zd: Any,
     zdfiles: Set[str],

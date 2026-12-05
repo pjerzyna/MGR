@@ -19,7 +19,7 @@ class AdaptiveWindowConfig:
     """
     def __init__(
         self,
-        dt_min: float = 0.010,
+        dt_min: float = 0.015,
         dt_max: float = 0.040,
         n_target: int = 60000,
         n_min: int = 5000,

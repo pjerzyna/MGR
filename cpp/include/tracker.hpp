@@ -452,6 +452,12 @@ public:
                 }
             }
         }
+        for (size_t i = 0; i < res.cell_cluster.size(); ++i) {
+            int cid = res.cell_cluster[i];
+            if (cid > 0 && (cid > max_cid || !keep[static_cast<size_t>(cid)])) {
+                res.cell_cluster[i] = 0;
+            }
+        }
         std::vector<ClusterInfo> kept_clusters;
         kept_clusters.reserve(tr_res.confirmed_cids.size());
         for (const auto& cl : res.clusters) {

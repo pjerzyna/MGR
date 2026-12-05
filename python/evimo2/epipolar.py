@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import math
 import numpy as np
 
-from .detector import CELL, box_blur, label_cc, residual_map
+from .detector import CELL, adaptive_blur_radius, box_blur, label_cc, residual_map
 from .kinematics import dilate
 from .rotcomp import integrate_delta_rotation
 
@@ -1116,6 +1116,7 @@ def detect_imo_v2(
     dR_override: Optional[np.ndarray] = None,
     track_priors: Optional[List[TrackPrior]] = None,
     adaptive_thresholds: bool = True,
+    adaptive_blur: bool = True,
 ) -> Dict[str, Any]:
     """Kompletny, w pełni autonomiczny potok Modułu II (1:1 odpowiednik silnika C++ `imo_detect --epipolar`).
 
@@ -1133,7 +1134,8 @@ def detect_imo_v2(
     pred_v1 = np.zeros(n, dtype=bool)
     pred_v2 = np.zeros(n, dtype=bool)
 
-    rm = residual_map(xs, ys, te, tc, blur, pe=pe)
+    eff_blur = adaptive_blur_radius(blur, wlen) if adaptive_blur else int(blur)
+    rm = residual_map(xs, ys, te, tc, eff_blur, pe=pe)
     if rm is None:
         if foe_smoother is not None:
             foe_smoother.reset()
@@ -1141,6 +1143,9 @@ def detect_imo_v2(
             "pred_v1": pred_v1,
             "pred_v2": pred_v2,
             "event_cluster": np.zeros(n, dtype=np.int32),
+            "cell_labels": np.zeros((H // CELL, W // CELL), dtype=np.int32),
+            "cell_cluster_v2": np.zeros((H // CELL, W // CELL), dtype=np.int32),
+            "effective_blur": eff_blur,
             "rescued_cids": set(),
             "strong_cids": set(),
             "n_track_rescued": 0,
@@ -1337,6 +1342,9 @@ def detect_imo_v2(
         pred_v2 = pred_v1.copy()
         n_cl_v2 = len(clusters)
 
+    kept_cids = [c["cid"] for c in clusters if c.get("is_imo", False)]
+    cell_cluster_v2 = np.where(np.isin(lab, kept_cids), lab, 0).astype(np.int32) if kept_cids else np.zeros_like(lab, dtype=np.int32)
+
     event_cluster = np.zeros(len(xs), dtype=np.int32)
     if pred_v2.any():
         m_ok = ok & pred_v2
@@ -1347,6 +1355,8 @@ def detect_imo_v2(
         "pred_v2": pred_v2,
         "event_cluster": event_cluster,
         "cell_labels": lab,
+        "cell_cluster_v2": cell_cluster_v2,
+        "effective_blur": eff_blur,
         "rescued_cids": rescued_cids,
         "strong_cids": strong_cids,
         "n_track_rescued": len(rescued_cids),

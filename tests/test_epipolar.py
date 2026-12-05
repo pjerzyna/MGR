@@ -479,3 +479,50 @@ def test_adaptive_thresholds_and_foe_uncertainty_zone():
     assert cl_fixed[0]["nf_viol_frac"] > 0.90
     assert cl_zone[0]["nf_viol_frac"] < 0.20
     assert cl_zone[1]["nf_viol_frac"] > 0.95 and cl_zone[1]["is_imo"] is True
+
+
+def test_adaptive_blur_and_post_m2_m3_consolidation():
+    """Adaptacyjny blur dla krótkich okien + konsolidacja po M2 (bez dodawania komórek) + domknięcie/fill po M3."""
+    from evimo2.detector import (
+        adaptive_blur_radius,
+        apply_cell_mask_to_events,
+        consolidate_imo_clusters,
+        refine_confirmed_mask,
+    )
+
+    assert adaptive_blur_radius(3, 0.040) == 3
+    assert adaptive_blur_radius(3, 0.025) == 3
+    assert adaptive_blur_radius(3, 0.020) == 2
+    assert adaptive_blur_radius(3, 0.010) == 2
+    assert adaptive_blur_radius(2, 0.010) == 2
+
+    # Post-M2 konsolidacja fragmentów (luka 3 komórek -> dylatacja r=2 łączy, zero dodanych komórek!)
+    grid = np.zeros((120, 160), dtype=np.int32)
+    grid[20:23, 10:13] = 1
+    grid[20:23, 16:19] = 2
+    grid[80:83, 80:83] = 3
+    new_lab, new_strong, new_resc = consolidate_imo_clusters(
+        grid, strong_cids={1}, rescued_cids={2, 3}, merge_gap_cells=2
+    )
+    assert int(new_lab.max()) == 2
+    assert int((new_lab == 1).sum()) == 18
+    assert int((new_lab == 2).sum()) == 9
+    assert int(new_lab[21, 14]) == 0  # luka nie została wypełniona przed M3
+    assert new_strong == {1}          # OR
+    assert new_resc == {2}            # AND (klaster 1 zawierał nie-ratowany składnik)
+
+    # Post-M3 domknięcie i wypełnienie dziur wyłącznie dla potwierdzonych klastrów
+    ring = np.zeros((120, 160), dtype=np.int32)
+    ring[30:35, 30:35] = 1
+    ring[31:34, 31:34] = 0
+    ring[30, 32] = 0  # 1-komórkowa przerwa w krawędzi
+    ring[80:83, 80:83] = 2  # niepotwierdzony klaster 2 -> musi zniknąć
+    ref = refine_confirmed_mask(ring, confirmed_cids={1}, close_r=1, fill=True)
+    assert int((ref == 1).sum()) == 25
+    assert int((ref == 2).sum()) == 0
+
+    xs = np.array([121.0, 129.0, 129.0, 325.0], dtype=np.float32)
+    ys = np.array([121.0, 121.0, 129.0, 325.0], dtype=np.float32)
+    pred, ev_cl = apply_cell_mask_to_events(xs, ys, ref)
+    assert pred.tolist() == [True, True, True, False]
+    assert ev_cl.tolist() == [1, 1, 1, 0]

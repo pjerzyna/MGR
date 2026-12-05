@@ -36,4 +36,6 @@ python/scripts/quick.py
 /results/v2_epipolar_foe/sota_eval/anim_*/
 /results/v2_epipolar_foe/sota_eval/*.gif
 /results/v2_epipolar_foe/sota_eval/*.webp
+/results/v2_epipolar_foe/sota_eval/comparisons/*.gif
+/results/v2_epipolar_foe/sota_eval/comparisons/*.webp
 /results/**/cpp_scene*.json

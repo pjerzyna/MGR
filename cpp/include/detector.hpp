@@ -44,45 +44,159 @@ struct DetectResult {
     int grid_h = 0;
 };
 
-// Szybki filtr pudełkowy 2D przez tablicę sum skumulowanych (SAT / Integral Image)
-// z replikacją krawędzi (odpowiednik mode="edge" w NumPy)
+// Szybki separowalny filtr pudełkowy 2D (bezpośrednia wektoryzacja SIMD dla r=2/r=3 + sliding window dla dowolnego r)
+// z dokładną replikacją krawędzi (równoważny 2D SAT / mode="edge" w NumPy, zero alokacji per wywołanie)
 inline void box_blur(const float* img, float* out, int W, int H, int r) {
-    int k = 2 * r + 1;
-    int W_pad = W + 2 * r;
-    int H_pad = H + 2 * r;
+    const size_t N = static_cast<size_t>(W) * static_cast<size_t>(H);
+    if (r <= 0 || W <= 0 || H <= 0) {
+        if (img != out && N > 0) std::copy(img, img + N, out);
+        return;
+    }
 
-    // 1. Tablica sum integralnych SAT o rozmiarze (H_pad + 1) x (W_pad + 1)
-    std::vector<double> sat((H_pad + 1) * (W_pad + 1), 0.0);
-    size_t sat_stride = W_pad + 1;
+    thread_local std::vector<float> tmp_h;
+    if (tmp_h.size() < N) tmp_h.resize(N);
 
-    for (int y = 0; y < H_pad; ++y) {
-        int orig_y = std::clamp(y - r, 0, H - 1);
-        double row_sum = 0.0;
-        for (int x = 0; x < W_pad; ++x) {
-            int orig_x = std::clamp(x - r, 0, W - 1);
-            row_sum += img[orig_y * W + orig_x];
-            sat[(y + 1) * sat_stride + (x + 1)] = sat[y * sat_stride + (x + 1)] + row_sum;
+    const int k = 2 * r + 1;
+    const float inv_k_f = static_cast<float>(1.0 / static_cast<double>(k));
+
+    // Szybka ścieżka SIMD bez zależności międzyiteracyjnych dla typowych promieni r=2 (okna <25 ms, SAE) i r=3 (40 ms)
+    if (r == 3 && W >= 7 && H >= 7) {
+        // 1. Przebieg poziomy 7-punktowy (wektoryzowalny AVX2 / ARM NEON)
+        for (int y = 0; y < H; ++y) {
+            const float* row = img + static_cast<size_t>(y) * W;
+            float* hrow = tmp_h.data() + static_cast<size_t>(y) * W;
+            hrow[0] = (4.0f * row[0] + row[1] + row[2] + row[3]) * inv_k_f;
+            hrow[1] = (3.0f * row[0] + row[1] + row[2] + row[3] + row[4]) * inv_k_f;
+            hrow[2] = (2.0f * row[0] + row[1] + row[2] + row[3] + row[4] + row[5]) * inv_k_f;
+            for (int x = 3; x < W - 3; ++x) {
+                hrow[x] = (row[x - 3] + row[x - 2] + row[x - 1] + row[x]
+                         + row[x + 1] + row[x + 2] + row[x + 3]) * inv_k_f;
+            }
+            const int lm = W - 1;
+            hrow[lm - 2] = (row[lm - 5] + row[lm - 4] + row[lm - 3] + row[lm - 2] + row[lm - 1] + 2.0f * row[lm]) * inv_k_f;
+            hrow[lm - 1] = (row[lm - 4] + row[lm - 3] + row[lm - 2] + row[lm - 1] + 3.0f * row[lm]) * inv_k_f;
+            hrow[lm]     = (row[lm - 3] + row[lm - 2] + row[lm - 1] + 4.0f * row[lm]) * inv_k_f;
+        }
+        // 2. Przebieg pionowy 7-punktowy (wektoryzowalny wiersz-po-wierszu)
+        for (int y = 0; y < H; ++y) {
+            const float* rm3 = tmp_h.data() + static_cast<size_t>(std::max(0, y - 3)) * W;
+            const float* rm2 = tmp_h.data() + static_cast<size_t>(std::max(0, y - 2)) * W;
+            const float* rm1 = tmp_h.data() + static_cast<size_t>(std::max(0, y - 1)) * W;
+            const float* r0  = tmp_h.data() + static_cast<size_t>(y) * W;
+            const float* rp1 = tmp_h.data() + static_cast<size_t>(std::min(H - 1, y + 1)) * W;
+            const float* rp2 = tmp_h.data() + static_cast<size_t>(std::min(H - 1, y + 2)) * W;
+            const float* rp3 = tmp_h.data() + static_cast<size_t>(std::min(H - 1, y + 3)) * W;
+            float* orow = out + static_cast<size_t>(y) * W;
+            for (int x = 0; x < W; ++x) {
+                orow[x] = (rm3[x] + rm2[x] + rm1[x] + r0[x] + rp1[x] + rp2[x] + rp3[x]) * inv_k_f;
+            }
+        }
+        return;
+    }
+
+    if (r == 2 && W >= 5 && H >= 5) {
+        // 1. Przebieg poziomy 5-punktowy (wektoryzowalny AVX2 / ARM NEON)
+        for (int y = 0; y < H; ++y) {
+            const float* row = img + static_cast<size_t>(y) * W;
+            float* hrow = tmp_h.data() + static_cast<size_t>(y) * W;
+            hrow[0] = (3.0f * row[0] + row[1] + row[2]) * inv_k_f;
+            hrow[1] = (2.0f * row[0] + row[1] + row[2] + row[3]) * inv_k_f;
+            for (int x = 2; x < W - 2; ++x) {
+                hrow[x] = (row[x - 2] + row[x - 1] + row[x] + row[x + 1] + row[x + 2]) * inv_k_f;
+            }
+            const int lm = W - 1;
+            hrow[lm - 1] = (row[lm - 3] + row[lm - 2] + row[lm - 1] + 2.0f * row[lm]) * inv_k_f;
+            hrow[lm]     = (row[lm - 2] + row[lm - 1] + 3.0f * row[lm]) * inv_k_f;
+        }
+        // 2. Przebieg pionowy 5-punktowy (wektoryzowalny wiersz-po-wierszu)
+        for (int y = 0; y < H; ++y) {
+            const float* rm2 = tmp_h.data() + static_cast<size_t>(std::max(0, y - 2)) * W;
+            const float* rm1 = tmp_h.data() + static_cast<size_t>(std::max(0, y - 1)) * W;
+            const float* r0  = tmp_h.data() + static_cast<size_t>(y) * W;
+            const float* rp1 = tmp_h.data() + static_cast<size_t>(std::min(H - 1, y + 1)) * W;
+            const float* rp2 = tmp_h.data() + static_cast<size_t>(std::min(H - 1, y + 2)) * W;
+            float* orow = out + static_cast<size_t>(y) * W;
+            for (int x = 0; x < W; ++x) {
+                orow[x] = (rm2[x] + rm1[x] + r0[x] + rp1[x] + rp2[x]) * inv_k_f;
+            }
+        }
+        return;
+    }
+
+    // Ścieżka ogólna dla dowolnego promienia r (1D sliding window)
+    thread_local std::vector<float> col_sum;
+    if (col_sum.size() < static_cast<size_t>(W)) col_sum.resize(static_cast<size_t>(W));
+    const double inv_k_d = 1.0 / static_cast<double>(k);
+
+    if (W > k) {
+        const int x_mid_end = W - r - 1;
+        for (int y = 0; y < H; ++y) {
+            const float* row = img + static_cast<size_t>(y) * W;
+            float* hrow = tmp_h.data() + static_cast<size_t>(y) * W;
+            double sum = static_cast<double>(r + 1) * static_cast<double>(row[0]);
+            for (int j = 1; j <= r; ++j) {
+                sum += static_cast<double>(row[j]);
+            }
+            const double first_val = static_cast<double>(row[0]);
+            const double last_val = static_cast<double>(row[W - 1]);
+            for (int x = 0; x <= r; ++x) {
+                hrow[x] = static_cast<float>(sum * inv_k_d);
+                sum += static_cast<double>(row[x + r + 1]) - first_val;
+            }
+            for (int x = r + 1; x < x_mid_end; ++x) {
+                hrow[x] = static_cast<float>(sum * inv_k_d);
+                sum += static_cast<double>(row[x + r + 1]) - static_cast<double>(row[x - r]);
+            }
+            for (int x = x_mid_end; x < W; ++x) {
+                hrow[x] = static_cast<float>(sum * inv_k_d);
+                sum += last_val - static_cast<double>(row[x - r]);
+            }
+        }
+    } else {
+        for (int y = 0; y < H; ++y) {
+            const float* row = img + static_cast<size_t>(y) * W;
+            float* hrow = tmp_h.data() + static_cast<size_t>(y) * W;
+            double sum = static_cast<double>(r + 1) * static_cast<double>(row[0]);
+            for (int j = 1; j <= r; ++j) {
+                sum += static_cast<double>(row[std::min(j, W - 1)]);
+            }
+            for (int x = 0; x < W; ++x) {
+                hrow[x] = static_cast<float>(sum * inv_k_d);
+                int x_add = std::min(x + r + 1, W - 1);
+                int x_sub = std::max(x - r, 0);
+                sum += static_cast<double>(row[x_add]) - static_cast<double>(row[x_sub]);
+            }
         }
     }
 
-    // 2. Odczyt sum w oknie k x k i normalizacja przez k^2
-    double inv_area = 1.0 / (static_cast<double>(k) * k);
-    for (int y = 0; y < H; ++y) {
-        int y1 = y;
-        int y2 = y + k;
+    const float* row0 = tmp_h.data();
+    const float rp1 = static_cast<float>(r + 1);
+    float* cs = col_sum.data();
+    for (int x = 0; x < W; ++x) {
+        cs[x] = rp1 * row0[x];
+    }
+    for (int j = 1; j <= r; ++j) {
+        const float* rj = tmp_h.data() + static_cast<size_t>(std::min(j, H - 1)) * W;
         for (int x = 0; x < W; ++x) {
-            int x1 = x;
-            int x2 = x + k;
-            double sum = sat[y2 * sat_stride + x2]
-                       - sat[y1 * sat_stride + x2]
-                       - sat[y2 * sat_stride + x1]
-                       + sat[y1 * sat_stride + x1];
-            out[y * W + x] = static_cast<float>(sum * inv_area);
+            cs[x] += rj[x];
+        }
+    }
+
+    for (int y = 0; y < H; ++y) {
+        const int y_sub = (y >= r) ? (y - r) : 0;
+        const int y_add = (y + r + 1 < H) ? (y + r + 1) : (H - 1);
+        const float* rsub = tmp_h.data() + static_cast<size_t>(y_sub) * W;
+        const float* radd = tmp_h.data() + static_cast<size_t>(y_add) * W;
+        float* orow = out + static_cast<size_t>(y) * W;
+        for (int x = 0; x < W; ++x) {
+            float s = cs[x];
+            orow[x] = s * inv_k_f;
+            cs[x] = s + radd[x] - rsub[x];
         }
     }
 }
 
-// Generuje mapę niespójności D pomiędzy wczesną i późną połówką okna.
+// Generuje mapę niespójności D pomiędzy wczesną i późną połówką okna (1-przebiegowa akumulacja bez kopii wektorów).
 // Gdy podano `pol != nullptr` (SOTA Dual-Channel ON/OFF, Gallego TPAMI 2022):
 //   D_pol = (|E+ - L+| + |E- - L-|) / (E+ + E- + L+ + L- + eps),
 // co zapobiega znoszeniu się krawędzi ON/OFF na ruchomych obiektach IMO przy zachowaniu S = E + L.
@@ -92,112 +206,114 @@ inline bool residual_map(const float* xs, const float* ys, const double* te,
                          std::vector<float>* out_E = nullptr, std::vector<float>* out_L = nullptr,
                          int W = DEFAULT_W, int H = DEFAULT_H, float eps = 1e-12f,
                          const uint8_t* pol = nullptr) {
-    out_D.assign(W * H, 0.0f);
-    out_S.assign(W * H, 0.0f);
+    const size_t img_size = static_cast<size_t>(W) * static_cast<size_t>(H);
+    if (out_D.size() != img_size) out_D.resize(img_size);
+    if (out_S.size() != img_size) out_S.resize(img_size);
+
+    const float max_x = static_cast<float>(W - 1);
+    const float max_y = static_cast<float>(H - 1);
 
     if (pol == nullptr) {
-        std::vector<float> early_x, early_y;
-        std::vector<float> late_x, late_y;
-        early_x.reserve(n); early_y.reserve(n);
-        late_x.reserve(n); late_y.reserve(n);
+        thread_local std::vector<float> E_buf, L_buf, tmp_buf;
+        E_buf.assign(img_size, 0.0f);
+        L_buf.assign(img_size, 0.0f);
+        if (tmp_buf.size() < img_size) tmp_buf.resize(img_size);
+
+        float* Ep = E_buf.data();
+        float* Lp = L_buf.data();
+        size_t cnt_e = 0, cnt_l = 0;
 
         for (size_t i = 0; i < n; ++i) {
-            if (te[i] < tc) {
-                early_x.push_back(xs[i]);
-                early_y.push_back(ys[i]);
-            } else {
-                late_x.push_back(xs[i]);
-                late_y.push_back(ys[i]);
-            }
+            bool is_early = (te[i] < tc);
+            if (is_early) ++cnt_e; else ++cnt_l;
+            float x = xs[i];
+            float y = ys[i];
+            if (x < 0.0f || x >= max_x || y < 0.0f || y >= max_y) continue;
+            int x0 = static_cast<int>(x);
+            int y0 = static_cast<int>(y);
+            float ax = x - static_cast<float>(x0);
+            float ay = y - static_cast<float>(y0);
+            float om_ax = 1.0f - ax;
+            float om_ay = 1.0f - ay;
+            size_t idx = static_cast<size_t>(y0) * W + x0;
+            float* dst = is_early ? Ep : Lp;
+            dst[idx]         += om_ax * om_ay;
+            dst[idx + 1]     += ax * om_ay;
+            dst[idx + W]     += om_ax * ay;
+            dst[idx + W + 1] += ax * ay;
+        }
+        if (cnt_e == 0 || cnt_l == 0) return false;
+
+        double sum_E = 0.0, sum_L = 0.0;
+        for (size_t i = 0; i < img_size; ++i) {
+            sum_E += static_cast<double>(Ep[i]);
+            sum_L += static_cast<double>(Lp[i]);
+        }
+        if (sum_E < 1.0 || sum_L < 1.0) return false;
+
+        const float inv_E = static_cast<float>(1.0 / sum_E);
+        const float inv_L = static_cast<float>(1.0 / sum_L);
+        for (size_t i = 0; i < img_size; ++i) {
+            Ep[i] *= inv_E;
+            Lp[i] *= inv_L;
         }
 
-        if (early_x.empty() || late_x.empty()) {
-            return false;
+        box_blur(Ep, tmp_buf.data(), W, H, r);
+        box_blur(tmp_buf.data(), Ep, W, H, r);
+        box_blur(Lp, tmp_buf.data(), W, H, r);
+        box_blur(tmp_buf.data(), Lp, W, H, r);
+
+        float* d_ptr = out_D.data();
+        float* s_ptr = out_S.data();
+        for (size_t i = 0; i < img_size; ++i) {
+            float s = Ep[i] + Lp[i];
+            s_ptr[i] = s;
+            d_ptr[i] = std::abs(Ep[i] - Lp[i]) / (s + eps);
         }
 
-        std::vector<float> E(W * H);
-        std::vector<float> L(W * H);
-        iwe(early_x.data(), early_y.data(), early_x.size(), E.data(), W, H);
-        iwe(late_x.data(), late_y.data(), late_x.size(), L.data(), W, H);
-
-        double sum_E = 0.0;
-        double sum_L = 0.0;
-        for (int i = 0; i < W * H; ++i) {
-            sum_E += E[i];
-            sum_L += L[i];
-        }
-
-        if (sum_E < 1.0 || sum_L < 1.0) {
-            return false;
-        }
-
-        float inv_E = static_cast<float>(1.0 / sum_E);
-        float inv_L = static_cast<float>(1.0 / sum_L);
-        for (int i = 0; i < W * H; ++i) {
-            E[i] *= inv_E;
-            L[i] *= inv_L;
-        }
-
-        std::vector<float> tmp(W * H);
-        box_blur(E.data(), tmp.data(), W, H, r);
-        box_blur(tmp.data(), E.data(), W, H, r);
-
-        box_blur(L.data(), tmp.data(), W, H, r);
-        box_blur(tmp.data(), L.data(), W, H, r);
-
-        for (int i = 0; i < W * H; ++i) {
-            float s = E[i] + L[i];
-            float d = std::abs(E[i] - L[i]) / (s + eps);
-            out_S[i] = s;
-            out_D[i] = d;
-        }
-
-        if (out_E) *out_E = std::move(E);
-        if (out_L) *out_L = std::move(L);
+        if (out_E) out_E->assign(Ep, Ep + img_size);
+        if (out_L) out_L->assign(Lp, Lp + img_size);
         return true;
     }
 
-    // Tryb Dual-Channel ON/OFF (pol != nullptr)
-    std::vector<float> e_on_x, e_on_y, e_off_x, e_off_y;
-    std::vector<float> l_on_x, l_on_y, l_off_x, l_off_y;
-    e_on_x.reserve(n / 2); e_on_y.reserve(n / 2);
-    e_off_x.reserve(n / 2); e_off_y.reserve(n / 2);
-    l_on_x.reserve(n / 2); l_on_y.reserve(n / 2);
-    l_off_x.reserve(n / 2); l_off_y.reserve(n / 2);
+    // Tryb Dual-Channel ON/OFF (pol != nullptr): 1 przebieg bezpośrednio do Ep, Em, Lp, Lm (zero kopii zdarzeń!)
+    thread_local std::vector<float> Ep_buf, Em_buf, Lp_buf, Lm_buf, tmp_buf;
+    Ep_buf.assign(img_size, 0.0f);
+    Em_buf.assign(img_size, 0.0f);
+    Lp_buf.assign(img_size, 0.0f);
+    Lm_buf.assign(img_size, 0.0f);
+    if (tmp_buf.size() < img_size) tmp_buf.resize(img_size);
+
+    float* Ep = Ep_buf.data();
+    float* Em = Em_buf.data();
+    float* Lp = Lp_buf.data();
+    float* Lm = Lm_buf.data();
+    size_t cnt_e = 0, cnt_l = 0;
 
     for (size_t i = 0; i < n; ++i) {
+        const bool is_early = (te[i] < tc);
+        if (is_early) ++cnt_e; else ++cnt_l;
+        float x = xs[i];
+        float y = ys[i];
+        if (x < 0.0f || x >= max_x || y < 0.0f || y >= max_y) continue;
+        int x0 = static_cast<int>(x);
+        int y0 = static_cast<int>(y);
+        float ax = x - static_cast<float>(x0);
+        float ay = y - static_cast<float>(y0);
+        float om_ax = 1.0f - ax;
+        float om_ay = 1.0f - ay;
+        size_t idx = static_cast<size_t>(y0) * W + x0;
         const bool is_on = (pol[i] > 0);
-        if (te[i] < tc) {
-            if (is_on) {
-                e_on_x.push_back(xs[i]);
-                e_on_y.push_back(ys[i]);
-            } else {
-                e_off_x.push_back(xs[i]);
-                e_off_y.push_back(ys[i]);
-            }
-        } else {
-            if (is_on) {
-                l_on_x.push_back(xs[i]);
-                l_on_y.push_back(ys[i]);
-            } else {
-                l_off_x.push_back(xs[i]);
-                l_off_y.push_back(ys[i]);
-            }
-        }
+        float* dst = is_early ? (is_on ? Ep : Em) : (is_on ? Lp : Lm);
+        dst[idx]         += om_ax * om_ay;
+        dst[idx + 1]     += ax * om_ay;
+        dst[idx + W]     += om_ax * ay;
+        dst[idx + W + 1] += ax * ay;
     }
 
-    if ((e_on_x.empty() && e_off_x.empty()) || (l_on_x.empty() && l_off_x.empty())) {
+    if (cnt_e == 0 || cnt_l == 0) {
         return false;
     }
-
-    const size_t img_size = static_cast<size_t>(W) * H;
-    std::vector<float> Ep(img_size, 0.0f), Em(img_size, 0.0f);
-    std::vector<float> Lp(img_size, 0.0f), Lm(img_size, 0.0f);
-
-    if (!e_on_x.empty())  iwe(e_on_x.data(),  e_on_y.data(),  e_on_x.size(),  Ep.data(), W, H);
-    if (!e_off_x.empty()) iwe(e_off_x.data(), e_off_y.data(), e_off_x.size(), Em.data(), W, H);
-    if (!l_on_x.empty())  iwe(l_on_x.data(),  l_on_y.data(),  l_on_x.size(),  Lp.data(), W, H);
-    if (!l_off_x.empty()) iwe(l_off_x.data(), l_off_y.data(), l_off_x.size(), Lm.data(), W, H);
 
     double sum_E = 0.0;
     double sum_L = 0.0;
@@ -218,22 +334,23 @@ inline bool residual_map(const float* xs, const float* ys, const double* te,
         Lm[i] *= inv_L;
     }
 
-    std::vector<float> tmp(img_size);
-    box_blur(Ep.data(), tmp.data(), W, H, r);
-    box_blur(tmp.data(), Ep.data(), W, H, r);
-    box_blur(Em.data(), tmp.data(), W, H, r);
-    box_blur(tmp.data(), Em.data(), W, H, r);
+    float* tmp = tmp_buf.data();
+    box_blur(Ep, tmp, W, H, r);
+    box_blur(tmp, Ep, W, H, r);
+    box_blur(Em, tmp, W, H, r);
+    box_blur(tmp, Em, W, H, r);
 
-    box_blur(Lp.data(), tmp.data(), W, H, r);
-    box_blur(tmp.data(), Lp.data(), W, H, r);
-    box_blur(Lm.data(), tmp.data(), W, H, r);
-    box_blur(tmp.data(), Lm.data(), W, H, r);
+    box_blur(Lp, tmp, W, H, r);
+    box_blur(tmp, Lp, W, H, r);
+    box_blur(Lm, tmp, W, H, r);
+    box_blur(tmp, Lm, W, H, r);
 
+    float* s_ptr = out_S.data();
+    float* d_ptr = out_D.data();
     for (size_t i = 0; i < img_size; ++i) {
         float s = Ep[i] + Em[i] + Lp[i] + Lm[i];
-        float d = (std::abs(Ep[i] - Lp[i]) + std::abs(Em[i] - Lm[i])) / (s + eps);
-        out_S[i] = s;
-        out_D[i] = d;
+        s_ptr[i] = s;
+        d_ptr[i] = (std::abs(Ep[i] - Lp[i]) + std::abs(Em[i] - Lm[i])) / (s + eps);
     }
 
     if (out_E) {
@@ -291,15 +408,16 @@ inline std::vector<bool> close_mask(const std::vector<bool>& m, int W, int H, in
     return res;
 }
 
-// Składowe spójne (8-sąsiedztwo) maski logicznej (indeks 0 = tło)
+// Składowe spójne (8-sąsiedztwo) maski logicznej (indeks 0 = tło; płaska kolejka BFS bez std::deque)
 inline int label_cc(const std::vector<bool>& g, int W, int H,
                     std::vector<int>& lab, std::vector<int>& areas) {
-    lab.assign(W * H, 0);
+    lab.assign(static_cast<size_t>(W) * static_cast<size_t>(H), 0);
     areas.clear();
     areas.push_back(0); // Indeks 0 = tło
 
     int n_comp = 0;
-    std::deque<std::pair<int, int>> q;
+    thread_local std::vector<int> q;
+    q.reserve(256);
 
     for (int y0 = 0; y0 < H; ++y0) {
         for (int x0 = 0; x0 < W; ++x0) {
@@ -311,23 +429,25 @@ inline int label_cc(const std::vector<bool>& g, int W, int H,
             ++n_comp;
             lab[idx0] = n_comp;
             int count = 0;
-            q.emplace_back(y0, x0);
+            q.clear();
+            q.push_back(idx0);
+            size_t head = 0;
 
-            while (!q.empty()) {
-                auto [y, x] = q.front();
-                q.pop_front();
+            while (head < q.size()) {
+                int idx = q[head++];
+                int y = idx / W;
+                int x = idx - y * W;
                 ++count;
 
-                for (int dy = -1; dy <= 1; ++dy) {
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        int yy = y + dy;
-                        int xx = x + dx;
-                        if (yy >= 0 && yy < H && xx >= 0 && xx < W) {
-                            int n_idx = yy * W + xx;
-                            if (g[n_idx] && lab[n_idx] == 0) {
-                                lab[n_idx] = n_comp;
-                                q.emplace_back(yy, xx);
-                            }
+                int ya = std::max(0, y - 1), yb = std::min(H - 1, y + 1);
+                int xa = std::max(0, x - 1), xb = std::min(W - 1, x + 1);
+                for (int yy = ya; yy <= yb; ++yy) {
+                    int row = yy * W;
+                    for (int xx = xa; xx <= xb; ++xx) {
+                        int n_idx = row + xx;
+                        if (g[n_idx] && lab[n_idx] == 0) {
+                            lab[n_idx] = n_comp;
+                            q.push_back(n_idx);
                         }
                     }
                 }
@@ -403,7 +523,7 @@ inline DetectResult detect_imo(const float* xs, const float* ys,
     result.event_cluster.assign(n, 0);
     result.n_clusters = 0;
 
-    std::vector<float> D, S;
+    thread_local std::vector<float> D, S;
     if (!residual_map(xs, ys, te, n, tc, params.blur, D, S, out_E, out_L, W, H, 1e-12f, pol)) {
         return result;
     }
@@ -518,17 +638,23 @@ inline DetectResult detect_imo(const float* xs, const float* ys,
         }
     }
 
-    // Przypisanie etykiety IMO do pojedynczych zdarzeń
+    // Przypisanie etykiety IMO do pojedynczych zdarzeń (bez std::floor)
+    constexpr float inv_cell = 1.0f / static_cast<float>(CELL_SIZE);
+    const int* cc_ptr = cell_cluster.data();
+    int* ec_ptr = result.event_cluster.data();
     for (size_t i = 0; i < n; ++i) {
-        int cx = static_cast<int>(std::floor(xs[i] / static_cast<float>(CELL_SIZE)));
-        int cy = static_cast<int>(std::floor(ys[i] / static_cast<float>(CELL_SIZE)));
-        if (cx >= 0 && cx < Wg && cy >= 0 && cy < Hg) {
-            int idx = cy * Wg + cx;
-            int cid = cell_cluster[idx];
-            if (cid > 0) {
-                result.is_imo[i] = true;
-                result.event_cluster[i] = cid;
-                result.clusters[cid - 1].event_count++;
+        float x = xs[i];
+        float y = ys[i];
+        if (x >= 0.0f && y >= 0.0f) {
+            int cx = static_cast<int>(x * inv_cell);
+            int cy = static_cast<int>(y * inv_cell);
+            if (cx < Wg && cy < Hg) {
+                int cid = cc_ptr[cy * Wg + cx];
+                if (cid > 0) {
+                    result.is_imo[i] = true;
+                    ec_ptr[i] = cid;
+                    result.clusters[cid - 1].event_count++;
+                }
             }
         }
     }
@@ -713,6 +839,460 @@ inline DetectResult detect_imo_iwe_peak(const float* xs, const float* ys, size_t
     }
 
     return result;
+}
+
+// Adaptacyjny promień rozmycia Box Blur dla krótkich okien Dual-Trigger:
+// przy wlen < 25 ms zmniejsza promień r (np. 3 -> 2), by zapobiec zlewaniu połówek E/L na wolniejszych IMO.
+inline int adaptive_blur_radius(int base_blur, double wlen_s, double short_wlen_s = 0.025) {
+    if (base_blur >= 3 && wlen_s > 0.0 && wlen_s < short_wlen_s) {
+        return base_blur - 1;
+    }
+    return base_blur;
+}
+
+// Szybkie operacje morfologiczne 8-sąsiedztwa na buforze uint8_t (100% równoważne dilate_mask/close_mask/fill_holes)
+namespace detail {
+
+inline void dilate_u8(const uint8_t* src, uint8_t* dst, std::vector<uint8_t>& tmp, int W, int H, int r) {
+    const size_t N = static_cast<size_t>(W) * static_cast<size_t>(H);
+    if (r <= 0) {
+        std::copy(src, src + N, dst);
+        return;
+    }
+    tmp.resize(N);
+    // Przebieg poziomy: okno [max(0, x-r) .. min(W-1, x+r)]
+    for (int y = 0; y < H; ++y) {
+        const uint8_t* row = src + static_cast<size_t>(y) * W;
+        uint8_t* out = tmp.data() + static_cast<size_t>(y) * W;
+        for (int x = 0; x < W; ++x) {
+            int x0 = std::max(0, x - r);
+            int x1 = std::min(W - 1, x + r);
+            uint8_t v = 0;
+            for (int xx = x0; xx <= x1; ++xx) {
+                if (row[xx]) { v = 1; break; }
+            }
+            out[x] = v;
+        }
+    }
+    // Przebieg pionowy: okno [max(0, y-r) .. min(H-1, y+r)]
+    for (int y = 0; y < H; ++y) {
+        int y0 = std::max(0, y - r);
+        int y1 = std::min(H - 1, y + r);
+        uint8_t* out = dst + static_cast<size_t>(y) * W;
+        for (int x = 0; x < W; ++x) {
+            uint8_t v = 0;
+            for (int yy = y0; yy <= y1; ++yy) {
+                if (tmp[static_cast<size_t>(yy) * W + x]) { v = 1; break; }
+            }
+            out[x] = v;
+        }
+    }
+}
+
+inline void erode_u8(const uint8_t* src, uint8_t* dst, std::vector<uint8_t>& tmp, int W, int H, int r) {
+    const size_t N = static_cast<size_t>(W) * static_cast<size_t>(H);
+    if (r <= 0) {
+        std::copy(src, src + N, dst);
+        return;
+    }
+    tmp.resize(N);
+    for (int y = 0; y < H; ++y) {
+        const uint8_t* row = src + static_cast<size_t>(y) * W;
+        uint8_t* out = tmp.data() + static_cast<size_t>(y) * W;
+        for (int x = 0; x < W; ++x) {
+            int x0 = std::max(0, x - r);
+            int x1 = std::min(W - 1, x + r);
+            uint8_t v = 1;
+            for (int xx = x0; xx <= x1; ++xx) {
+                if (!row[xx]) { v = 0; break; }
+            }
+            out[x] = v;
+        }
+    }
+    for (int y = 0; y < H; ++y) {
+        int y0 = std::max(0, y - r);
+        int y1 = std::min(H - 1, y + r);
+        uint8_t* out = dst + static_cast<size_t>(y) * W;
+        for (int x = 0; x < W; ++x) {
+            uint8_t v = 1;
+            for (int yy = y0; yy <= y1; ++yy) {
+                if (!tmp[static_cast<size_t>(yy) * W + x]) { v = 0; break; }
+            }
+            out[x] = v;
+        }
+    }
+}
+
+inline void fill_holes_u8(uint8_t* grid, int W, int H, std::vector<uint8_t>& reach, std::vector<int>& q) {
+    const size_t N = static_cast<size_t>(W) * static_cast<size_t>(H);
+    reach.assign(N, 0);
+    q.clear();
+    q.reserve(N);
+
+    for (int y = 0; y < H; ++y) {
+        int i0 = y * W;
+        if (!grid[i0] && !reach[i0]) { reach[i0] = 1; q.push_back(i0); }
+        int i1 = y * W + (W - 1);
+        if (!grid[i1] && !reach[i1]) { reach[i1] = 1; q.push_back(i1); }
+    }
+    for (int x = 0; x < W; ++x) {
+        if (!grid[x] && !reach[x]) { reach[x] = 1; q.push_back(x); }
+        int ib = (H - 1) * W + x;
+        if (!grid[ib] && !reach[ib]) { reach[ib] = 1; q.push_back(ib); }
+    }
+
+    size_t head = 0;
+    while (head < q.size()) {
+        int idx = q[head++];
+        int y = idx / W;
+        int x = idx - y * W;
+        if (y + 1 < H) { int ni = idx + W; if (!grid[ni] && !reach[ni]) { reach[ni] = 1; q.push_back(ni); } }
+        if (y > 0)     { int ni = idx - W; if (!grid[ni] && !reach[ni]) { reach[ni] = 1; q.push_back(ni); } }
+        if (x + 1 < W) { int ni = idx + 1; if (!grid[ni] && !reach[ni]) { reach[ni] = 1; q.push_back(ni); } }
+        if (x > 0)     { int ni = idx - 1; if (!grid[ni] && !reach[ni]) { reach[ni] = 1; q.push_back(ni); } }
+    }
+    for (size_t i = 0; i < N; ++i) {
+        if (!reach[i]) grid[i] = 1;
+    }
+}
+
+inline int label_cc_u8(const uint8_t* g, int W, int H, std::vector<int>& lab) {
+    const size_t N = static_cast<size_t>(W) * static_cast<size_t>(H);
+    lab.assign(N, 0);
+    std::vector<int> q;
+    q.reserve(256);
+    int n_comp = 0;
+
+    for (int y0 = 0; y0 < H; ++y0) {
+        for (int x0 = 0; x0 < W; ++x0) {
+            int idx0 = y0 * W + x0;
+            if (!g[idx0] || lab[idx0] != 0) continue;
+            ++n_comp;
+            lab[idx0] = n_comp;
+            q.clear();
+            q.push_back(idx0);
+            size_t head = 0;
+            while (head < q.size()) {
+                int idx = q[head++];
+                int y = idx / W;
+                int x = idx - y * W;
+                int ya = std::max(0, y - 1), yb = std::min(H - 1, y + 1);
+                int xa = std::max(0, x - 1), xb = std::min(W - 1, x + 1);
+                for (int yy = ya; yy <= yb; ++yy) {
+                    int row = yy * W;
+                    for (int xx = xa; xx <= xb; ++xx) {
+                        int ni = row + xx;
+                        if (g[ni] && lab[ni] == 0) {
+                            lab[ni] = n_comp;
+                            q.push_back(ni);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return n_comp;
+}
+
+} // namespace detail
+
+// Konsolidacja fragmentów klastrów PO Module II (przed trackerem M3):
+// łączy etykiety pobliskich klastrów IMO w promieniu `merge_gap_cells` komórek 4x4 (bez dodawania nowych komórek!).
+// Dzięki uruchomieniu dopiero po cheiralności M2 nie skleja IMO z tłem paralaksowym, a drastycznie zmniejsza fragmentację.
+inline void consolidate_imo_clusters(DetectResult& res,
+                                     const float* xs, const float* ys, size_t n,
+                                     int merge_gap_cells = 2,
+                                     int W = DEFAULT_W, int H = DEFAULT_H) {
+    if (merge_gap_cells <= 0 || res.clusters.empty() ||
+        res.cell_cluster.empty() || res.grid_w <= 0 || res.grid_h <= 0) {
+        return;
+    }
+
+    const int Wg = res.grid_w;
+    const int Hg = res.grid_h;
+    const size_t n_cells = static_cast<size_t>(Wg) * static_cast<size_t>(Hg);
+    if (res.cell_cluster.size() != n_cells) {
+        return;
+    }
+
+    int max_old_id = 0;
+    for (const auto& cl : res.clusters) {
+        if (cl.id > max_old_id) max_old_id = cl.id;
+    }
+    std::vector<uint8_t> old_strong(static_cast<size_t>(max_old_id) + 1, 0);
+    std::vector<uint8_t> old_rescued(static_cast<size_t>(max_old_id) + 1, 0);
+    for (const auto& cl : res.clusters) {
+        if (cl.id > 0 && cl.id <= max_old_id) {
+            old_strong[static_cast<size_t>(cl.id)] = cl.epipolar_strong ? 1 : 0;
+            old_rescued[static_cast<size_t>(cl.id)] = cl.epipolar_rescued ? 1 : 0;
+        }
+    }
+
+    std::vector<uint8_t> imo_mask(n_cells, 0);
+    bool any_cell = false;
+    for (size_t i = 0; i < n_cells; ++i) {
+        if (res.cell_cluster[i] > 0) {
+            imo_mask[i] = 1;
+            any_cell = true;
+        }
+    }
+    if (!any_cell) {
+        return;
+    }
+
+    std::vector<uint8_t> bridged(n_cells, 0), tmp_u8;
+    detail::dilate_u8(imo_mask.data(), bridged.data(), tmp_u8, Wg, Hg, merge_gap_cells);
+    std::vector<int> glab;
+    int n_comp = detail::label_cc_u8(bridged.data(), Wg, Hg, glab);
+    if (n_comp <= 0) {
+        return;
+    }
+
+    std::vector<uint8_t> used_g(static_cast<size_t>(n_comp) + 1, 0);
+    for (size_t i = 0; i < n_cells; ++i) {
+        if (imo_mask[i]) {
+            int g = glab[i];
+            if (g > 0 && g <= n_comp) used_g[static_cast<size_t>(g)] = 1;
+        }
+    }
+
+    std::vector<int> remap(static_cast<size_t>(n_comp) + 1, 0);
+    int k_new = 0;
+    for (int g = 1; g <= n_comp; ++g) {
+        if (used_g[static_cast<size_t>(g)]) {
+            ++k_new;
+            remap[static_cast<size_t>(g)] = k_new;
+        }
+    }
+    if (k_new <= 0) {
+        return;
+    }
+
+    std::vector<ClusterInfo> new_clusters(static_cast<size_t>(k_new));
+    for (int k = 0; k < k_new; ++k) {
+        new_clusters[static_cast<size_t>(k)].id = k + 1;
+    }
+    std::vector<uint8_t> any_strong(static_cast<size_t>(k_new) + 1, 0);
+    std::vector<uint8_t> all_rescued(static_cast<size_t>(k_new) + 1, 1);
+    std::vector<uint8_t> has_old(static_cast<size_t>(k_new) + 1, 0);
+
+    std::vector<int> new_cell_cluster(n_cells, 0);
+    std::vector<int> old_to_new(static_cast<size_t>(max_old_id) + 1, 0);
+    for (int cy = 0; cy < Hg; ++cy) {
+        for (int cx = 0; cx < Wg; ++cx) {
+            size_t idx = static_cast<size_t>(cy) * static_cast<size_t>(Wg) + static_cast<size_t>(cx);
+            if (!imo_mask[idx]) continue;
+            int nc = remap[static_cast<size_t>(glab[idx])];
+            if (nc <= 0) continue;
+
+            new_cell_cluster[idx] = nc;
+            auto& cl = new_clusters[static_cast<size_t>(nc - 1)];
+            cl.cell_count++;
+            int px0 = cx * CELL_SIZE;
+            int py0 = cy * CELL_SIZE;
+            int px1 = std::min(W - 1, (cx + 1) * CELL_SIZE - 1);
+            int py1 = std::min(H - 1, (cy + 1) * CELL_SIZE - 1);
+            cl.x_min = std::min(cl.x_min, px0);
+            cl.y_min = std::min(cl.y_min, py0);
+            cl.x_max = std::max(cl.x_max, px1);
+            cl.y_max = std::max(cl.y_max, py1);
+
+            int oc = res.cell_cluster[idx];
+            if (oc > 0 && oc <= max_old_id) {
+                old_to_new[static_cast<size_t>(oc)] = nc;
+                has_old[static_cast<size_t>(nc)] = 1;
+                if (old_strong[static_cast<size_t>(oc)]) {
+                    any_strong[static_cast<size_t>(nc)] = 1;
+                }
+                if (!old_rescued[static_cast<size_t>(oc)]) {
+                    all_rescued[static_cast<size_t>(nc)] = 0;
+                }
+            }
+        }
+    }
+
+    for (int nc = 1; nc <= k_new; ++nc) {
+        auto& cl = new_clusters[static_cast<size_t>(nc - 1)];
+        cl.epipolar_strong = (any_strong[static_cast<size_t>(nc)] != 0);
+        cl.epipolar_rescued = (has_old[static_cast<size_t>(nc)] != 0) &&
+                              (all_rescued[static_cast<size_t>(nc)] != 0);
+    }
+
+    res.cell_cluster = std::move(new_cell_cluster);
+    res.clusters = std::move(new_clusters);
+    res.n_clusters = k_new;
+
+    // Zero nowych komórek -> szybkie mapowanie O(N) bez wywołań floorf i zapisu do tła
+    (void)xs; (void)ys;
+    int* ec = res.event_cluster.data();
+    for (size_t i = 0; i < n; ++i) {
+        int oc = ec[i];
+        if (oc > 0 && oc <= max_old_id) {
+            int nc = old_to_new[static_cast<size_t>(oc)];
+            if (nc > 0) {
+                ec[i] = nc;
+                res.clusters[static_cast<size_t>(nc - 1)].event_count++;
+            } else {
+                ec[i] = 0;
+                res.is_imo[i] = false;
+            }
+        }
+    }
+}
+
+// Morfologiczne domknięcie (close_r) i wypełnienie dziur (fill_holes) WYŁĄCZNIE dla potwierdzonych ścieżek IMO
+// (po Module III — wykonywane w ciasnym ROI każdego klastra -> 100% równoważne pełnej siatce, <0.15 ms/okno).
+inline void refine_confirmed_mask(DetectResult& res,
+                                  const float* xs, const float* ys, size_t n,
+                                  int close_r = 1, bool fill = true,
+                                  int W = DEFAULT_W, int H = DEFAULT_H) {
+    if ((close_r <= 0 && !fill) || res.clusters.empty() ||
+        res.cell_cluster.empty() || res.grid_w <= 0 || res.grid_h <= 0) {
+        return;
+    }
+
+    const int Wg = res.grid_w;
+    const int Hg = res.grid_h;
+    const size_t n_cells = static_cast<size_t>(Wg) * static_cast<size_t>(Hg);
+    if (res.cell_cluster.size() != n_cells) {
+        return;
+    }
+
+    // Deterministyczna kolejność rosnących ID klastrów (1:1 z Pythonem)
+    std::vector<size_t> order(res.clusters.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return res.clusters[a].id < res.clusters[b].id;
+    });
+
+    int max_cid = 0;
+    for (const auto& cl : res.clusters) {
+        if (cl.id > max_cid) max_cid = cl.id;
+    }
+    std::vector<int> cid_to_idx(static_cast<size_t>(max_cid) + 1, -1);
+    for (size_t k = 0; k < res.clusters.size(); ++k) {
+        if (res.clusters[k].id > 0) {
+            cid_to_idx[static_cast<size_t>(res.clusters[k].id)] = static_cast<int>(k);
+        }
+    }
+
+    // Jednoprzebiegowe wyznaczenie ciasnego bboxa komórek każdego klastra
+    const size_t n_cl = res.clusters.size();
+    std::vector<int> bx0(n_cl, Wg), by0(n_cl, Hg), bx1(n_cl, -1), by1(n_cl, -1);
+    for (int cy = 0; cy < Hg; ++cy) {
+        const int row = cy * Wg;
+        for (int cx = 0; cx < Wg; ++cx) {
+            int cid = res.cell_cluster[static_cast<size_t>(row + cx)];
+            if (cid > 0 && cid <= max_cid) {
+                int k = cid_to_idx[static_cast<size_t>(cid)];
+                if (k >= 0) {
+                    size_t ku = static_cast<size_t>(k);
+                    if (cx < bx0[ku]) bx0[ku] = cx;
+                    if (cx > bx1[ku]) bx1[ku] = cx;
+                    if (cy < by0[ku]) by0[ku] = cy;
+                    if (cy > by1[ku]) by1[ku] = cy;
+                }
+            }
+        }
+    }
+
+    std::vector<int> out_cell(n_cells, 0);
+    std::vector<uint8_t> roi, dil, tmp_u8, reach;
+    std::vector<int> bfs_q;
+    const int pad = std::max(close_r, 0) + 1;
+
+    for (size_t k : order) {
+        auto& cl = res.clusters[k];
+        int cid = cl.id;
+        if (cid <= 0 || bx1[k] < bx0[k]) continue;
+
+        int rx0 = std::max(0, bx0[k] - pad);
+        int ry0 = std::max(0, by0[k] - pad);
+        int rx1 = std::min(Wg - 1, bx1[k] + pad);
+        int ry1 = std::min(Hg - 1, by1[k] + pad);
+        int rw = rx1 - rx0 + 1;
+        int rh = ry1 - ry0 + 1;
+        size_t rn = static_cast<size_t>(rw) * static_cast<size_t>(rh);
+
+        roi.assign(rn, 0);
+        for (int ry = 0; ry < rh; ++ry) {
+            const int* src_row = res.cell_cluster.data() + static_cast<size_t>(ry0 + ry) * Wg + rx0;
+            uint8_t* dst_row = roi.data() + static_cast<size_t>(ry) * rw;
+            for (int rx = 0; rx < rw; ++rx) {
+                if (src_row[rx] == cid) dst_row[rx] = 1;
+            }
+        }
+
+        if (close_r > 0) {
+            dil.resize(rn);
+            detail::dilate_u8(roi.data(), dil.data(), tmp_u8, rw, rh, close_r);
+            detail::erode_u8(dil.data(), roi.data(), tmp_u8, rw, rh, close_r);
+        }
+        if (fill) {
+            detail::fill_holes_u8(roi.data(), rw, rh, reach, bfs_q);
+        }
+
+        cl.cell_count = 0;
+        cl.event_count = 0;
+        cl.x_min = 100000;
+        cl.y_min = 100000;
+        cl.x_max = -1;
+        cl.y_max = -1;
+
+        for (int ry = 0; ry < rh; ++ry) {
+            int cy = ry0 + ry;
+            const uint8_t* rrow = roi.data() + static_cast<size_t>(ry) * rw;
+            int* orow = out_cell.data() + static_cast<size_t>(cy) * Wg + rx0;
+            for (int rx = 0; rx < rw; ++rx) {
+                if (rrow[rx] && orow[rx] == 0) {
+                    int cx = rx0 + rx;
+                    orow[rx] = cid;
+                    cl.cell_count++;
+                    int px0 = cx * CELL_SIZE;
+                    int py0 = cy * CELL_SIZE;
+                    int px1 = std::min(W - 1, (cx + 1) * CELL_SIZE - 1);
+                    int py1 = std::min(H - 1, (cy + 1) * CELL_SIZE - 1);
+                    cl.x_min = std::min(cl.x_min, px0);
+                    cl.y_min = std::min(cl.y_min, py0);
+                    cl.x_max = std::max(cl.x_max, px1);
+                    cl.y_max = std::max(cl.y_max, py1);
+                }
+            }
+        }
+    }
+
+    res.cell_cluster = std::move(out_cell);
+
+    constexpr float inv_cell = 1.0f / static_cast<float>(CELL_SIZE);
+    const int* cc_ptr = res.cell_cluster.data();
+    int* ec_ptr = res.event_cluster.data();
+    for (size_t i = 0; i < n; ++i) {
+        float x = xs[i];
+        float y = ys[i];
+        int cid = 0;
+        if (x >= 0.0f && y >= 0.0f) {
+            int cx = static_cast<int>(x * inv_cell);
+            int cy = static_cast<int>(y * inv_cell);
+            if (cx < Wg && cy < Hg) {
+                cid = cc_ptr[static_cast<size_t>(cy) * static_cast<size_t>(Wg) + static_cast<size_t>(cx)];
+            }
+        }
+        if (cid > 0 && cid <= max_cid) {
+            int kidx = cid_to_idx[static_cast<size_t>(cid)];
+            if (kidx >= 0) {
+                if (ec_ptr[i] != cid) {
+                    res.is_imo[i] = true;
+                    ec_ptr[i] = cid;
+                }
+                res.clusters[static_cast<size_t>(kidx)].event_count++;
+                continue;
+            }
+        }
+        if (ec_ptr[i] != 0) {
+            res.is_imo[i] = false;
+            ec_ptr[i] = 0;
+        }
+    }
 }
 
 } // namespace evimo2

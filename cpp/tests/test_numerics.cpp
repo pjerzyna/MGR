@@ -1121,6 +1121,95 @@ void test_adaptive_thresholds_and_foe_zone() {
               << ", foe_zone_viol=" << i_fix[0].viol_frac << "->" << i_zon[0].viol_frac << " (OK)\n";
 }
 
+void test_adaptive_blur_and_post_consolidation() {
+    std::cout << "[21/22] Test adaptacyjnego blur oraz konsolidacji fragmentów po M2 (consolidate_imo_clusters)... ";
+    // 1. Adaptacyjny promień rozmycia dla krótkich okien Dual-Trigger (<25 ms)
+    assert(adaptive_blur_radius(3, 0.040) == 3);
+    assert(adaptive_blur_radius(3, 0.025) == 3);
+    assert(adaptive_blur_radius(3, 0.024) == 2);
+    assert(adaptive_blur_radius(3, 0.010) == 2);
+    assert(adaptive_blur_radius(2, 0.010) == 2);
+
+    // 2. Konsolidacja fragmentów po M2 (merge_gap_cells=2 -> łączy lukę 3 komórek bez dodawania komórek!)
+    const int Wg = 160, Hg = 120;
+    DetectResult res;
+    res.grid_w = Wg;
+    res.grid_h = Hg;
+    res.cell_cluster.assign(Wg * Hg, 0);
+
+    // Klaster 1 (strong=true, rescued=false): x=[10..12], y=[20..22] (9 komórek)
+    // Klaster 2 (strong=false, rescued=true): x=[16..18], y=[20..22] (luka 3 komórek -> dylatacja r=2 łączy!)
+    // Klaster 3 (strong=false, rescued=true): x=[80..82], y=[80..82] (daleki -> osobny klaster!)
+    for (int y = 20; y <= 22; ++y) {
+        for (int x = 10; x <= 12; ++x) res.cell_cluster[y * Wg + x] = 1;
+        for (int x = 16; x <= 18; ++x) res.cell_cluster[y * Wg + x] = 2;
+    }
+    for (int y = 80; y <= 82; ++y) {
+        for (int x = 80; x <= 82; ++x) res.cell_cluster[y * Wg + x] = 3;
+    }
+    res.clusters = {
+        ClusterInfo{1, 40, 80, 51, 91, 2, 9, false, true},
+        ClusterInfo{2, 64, 80, 75, 91, 2, 9, true, false},
+        ClusterInfo{3, 320, 320, 331, 331, 1, 9, true, false},
+    };
+    res.n_clusters = 3;
+
+    // 6 zdarzeń: po 2 w klastrze 1 i 2, 1 w luce między nimi (x=14 -> px=57), 1 w klastrze 3
+    std::vector<float> xs = {42.0f, 45.0f, 66.0f, 70.0f, 57.0f, 325.0f};
+    std::vector<float> ys = {82.0f, 85.0f, 82.0f, 85.0f, 85.0f, 325.0f};
+    res.is_imo = {true, true, true, true, false, true};
+    res.event_cluster = {1, 1, 2, 2, 0, 3};
+
+    consolidate_imo_clusters(res, xs.data(), ys.data(), xs.size(), 2);
+
+    // 3 klastry -> 2 (klastry 1 i 2 scalone; zero nowych komórek w luce!)
+    assert(res.n_clusters == 2);
+    assert(res.clusters[0].cell_count == 18);
+    assert(res.clusters[0].epipolar_strong == true);   // OR: 1 był strong
+    assert(res.clusters[0].epipolar_rescued == false); // AND: 1 NIE był rescued
+    assert(res.clusters[1].cell_count == 9);
+    assert(res.clusters[1].epipolar_strong == false);
+    assert(res.clusters[1].epipolar_rescued == true);  // jedyny składnik był rescued
+    assert(res.is_imo[4] == false);                    // zdarzenie w luce NIE jest jeszcze dodane przed M3!
+    assert(res.event_cluster[0] == 1 && res.event_cluster[2] == 1 && res.event_cluster[5] == 2);
+    std::cout << "3->2 klastry, flagi strong/rescued OK\n";
+}
+
+void test_refine_confirmed_mask_post_m3() {
+    std::cout << "[22/22] Test domknięcia i wypełnienia dziur po M3 (refine_confirmed_mask)... ";
+    const int Wg = 160, Hg = 120;
+    DetectResult res;
+    res.grid_w = Wg;
+    res.grid_h = Hg;
+    res.cell_cluster.assign(Wg * Hg, 0);
+
+    // Pusty pierścień 5x5 dla potwierdzonego klastra 1: x=[30..34], y=[30..34] z dziurą 3x3 w środku + 1 przerwa na brzegu
+    for (int y = 30; y <= 34; ++y) {
+        for (int x = 30; x <= 34; ++x) {
+            bool border = (x == 30 || x == 34 || y == 30 || y == 34);
+            if (border && !(x == 32 && y == 30)) { // 1-komórkowa przerwa na górnej krawędzi
+                res.cell_cluster[y * Wg + x] = 1;
+            }
+        }
+    }
+    res.clusters = {ClusterInfo{1, 120, 120, 139, 139, 1, 15, false, true}};
+    res.n_clusters = 1;
+
+    // Zdarzenia: [0] na krawędzi (30,30), [1] w przerwie (32,30), [2] w środku dziury (32,32), [3] daleko na tle (5,5)
+    std::vector<float> xs = {121.0f, 129.0f, 129.0f, 21.0f};
+    std::vector<float> ys = {121.0f, 121.0f, 129.0f, 21.0f};
+    res.is_imo = {true, false, false, false};
+    res.event_cluster = {1, 0, 0, 0};
+
+    refine_confirmed_mask(res, xs.data(), ys.data(), xs.size(), 1, true);
+
+    assert(res.clusters[0].cell_count == 25); // pełny blok 5x5 po domknięciu przerwy + fill_holes
+    assert(res.is_imo[0] && res.is_imo[1] && res.is_imo[2]);
+    assert(!res.is_imo[3]);
+    assert(res.clusters[0].event_count == 3);
+    std::cout << "15->25 komórek, 1->3 zdarzeń IMO, tło=0 (OK)\n";
+}
+
 int main(int argc, char** argv) {
     std::cout << "============================================================\n";
     std::cout << "      TESTY JEDNOSTKOWE I WALIDACJA NUMERYCZNA C++ (EVIMO2) \n";
@@ -1148,6 +1237,8 @@ int main(int argc, char** argv) {
     test_foe_temporal_smoother_s2();
     test_track_assisted_epipolar_gating();
     test_adaptive_thresholds_and_foe_zone();
+    test_adaptive_blur_and_post_consolidation();
+    test_refine_confirmed_mask_post_m3();
 
     std::cout << "============================================================\n";
     std::cout << "           WSZYSTKIE TESTY ZAKOŃCZONE SUKCESEM!             \n";

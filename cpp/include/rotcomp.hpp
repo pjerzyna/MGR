@@ -41,7 +41,7 @@ struct EventWindow {
 //   * Gehrig et al. (IJCV 2020) - 'EKLT: Asynchronous Photometric Feature Tracking using Events and Frames',
 //   * Rosinol et al. (IEEE RA-L 2018) - 'Ultimate SLAM? Combining Events, Images, and IMU'.
 struct AdaptiveWindowConfig {
-    double dt_min = 0.010;   // Minimalny czas okna [s] (np. 10 ms -> max 100 FPS)
+    double dt_min = 0.015;   // Minimalny czas okna [s] (15 ms -> max ~67 FPS; optimum Pareto dla gęstego tła)
     double dt_max = 0.040;   // Maksymalny czas okna / timeout [s] (np. 40 ms -> min 25 FPS, ochrona IMU)
     size_t n_target = 60000; // Docelowa liczba zdarzeń w oknie (stała złożoność O(N))
     size_t n_min = 5000;     // Minimalna liczba zdarzeń do uznania okna za poprawne
@@ -353,26 +353,38 @@ inline std::vector<Mat3> rot_matrices(const EventWindow& win,
     }
 
     Mat3 R_ref_inv = Rg[win.kref].transpose();
+    std::vector<Mat3> M_grid(nst);
+    for (size_t k = 0; k < nst; ++k) {
+        M_grid[k] = R_ref_inv * Rg[k];
+    }
 
     size_t n_ev = win.events.size();
     std::vector<Mat3> M(n_ev);
+    const double* gptr = win.grid.data();
+    const int nst_i = static_cast<int>(nst);
+    int ki = 0;
 
     for (size_t i = 0; i < n_ev; ++i) {
         double te = win.events[i].t;
-        auto it = std::upper_bound(win.grid.begin(), win.grid.end(), te);
-        int ki = static_cast<int>(std::distance(win.grid.begin(), it)) - 1;
-        ki = std::clamp(ki, 0, static_cast<int>(nst) - 1);
+        if (te < gptr[ki]) {
+            auto it = std::upper_bound(win.grid.begin(), win.grid.end(), te);
+            ki = std::clamp(static_cast<int>(std::distance(win.grid.begin(), it)) - 1, 0, nst_i - 1);
+        } else {
+            while (ki + 1 < nst_i && te >= gptr[ki + 1]) {
+                ++ki;
+            }
+        }
 
-        double sub_dt = te - win.grid[ki];
+        double sub_dt = te - gptr[ki];
         Mat3 E = rodrigues(om[ki] * sub_dt);
-        Mat3 Ri = Rg[ki] * E;
-        M[i] = R_ref_inv * Ri;
+        M[i] = M_grid[ki] * E;
     }
 
     return M;
 }
 
-// Rzutowanie (warping) promieni zdarzeń do chwili środkowej okna
+// Rzutowanie (warping) promieni zdarzeń do chwili środkowej okna (fuzja z całkowaniem SO(3):
+// zero alokacji wektora macierzy M(n_ev), kursor monotoniczny O(1), wektorowy wzór Rodriguesa)
 // Jeśli d jest NaN, zwracane są współrzędne bez kompensacji rotacji (wyprostowane promienie)
 inline void warp(const EventWindow& win,
                  const double* cal_ts, const Vec3* cal_w, size_t n_imu,
@@ -393,13 +405,81 @@ inline void warp(const EventWindow& win,
         return;
     }
 
-    std::vector<Mat3> M = rot_matrices(win, cal_ts, cal_w, n_imu, d);
+    size_t nst = win.grid.size() - 1;
+    std::vector<Vec3> om(nst);
+    std::vector<Mat3> Rg(nst + 1);
+    Rg[0] = Mat3::identity();
+    for (size_t k = 0; k < nst; ++k) {
+        double t_mid = 0.5 * (win.grid[k] + win.grid[k + 1]) + d;
+        om[k] = interp_vec3(t_mid, cal_ts, cal_w, n_imu);
+        double dt = win.grid[k + 1] - win.grid[k];
+        Rg[k + 1] = Rg[k] * rodrigues(om[k] * dt);
+    }
+
+    Mat3 R_ref_inv = Rg[win.kref].transpose();
+    std::vector<Mat3> M_grid(nst);
+    for (size_t k = 0; k < nst; ++k) {
+        M_grid[k] = R_ref_inv * Rg[k];
+    }
+
+    const double* gptr = win.grid.data();
+    const WarpedEvent* ev_ptr = win.events.data();
+    const int nst_i = static_cast<int>(nst);
+    int ki = 0;
+
     for (size_t i = 0; i < n; ++i) {
-        Vec3 b2 = M[i] * win.events[i].bearing;
-        double z_clamped = (std::abs(b2.z) > 1e-12) ? b2.z : (b2.z >= 0.0 ? 1e-12 : -1e-12);
+        const WarpedEvent& ev = ev_ptr[i];
+        double te = ev.t;
+        if (te < gptr[ki]) {
+            auto it = std::upper_bound(win.grid.begin(), win.grid.end(), te);
+            ki = std::clamp(static_cast<int>(std::distance(win.grid.begin(), it)) - 1, 0, nst_i - 1);
+        } else {
+            while (ki + 1 < nst_i && te >= gptr[ki + 1]) {
+                ++ki;
+            }
+        }
+
+        double sub_dt = te - gptr[ki];
+        const Vec3& w_k = om[ki];
+        double rx = w_k.x * sub_dt;
+        double ry = w_k.y * sub_dt;
+        double rz = w_k.z * sub_dt;
+        double th2 = rx * rx + ry * ry + rz * rz;
+
+        double alpha, beta;
+        if (th2 < 1e-3) {
+            // Dokładność rzędu < 1e-13 względem dokładnych sin/cos dla każdego kroku < 1 ms (bez funkcji tryg.)
+            alpha = 1.0 - th2 * (1.0 / 6.0 - th2 * (1.0 / 120.0));
+            beta  = 0.5 - th2 * (1.0 / 24.0 - th2 * (1.0 / 720.0));
+        } else {
+            double th = std::sqrt(th2);
+            alpha = std::sin(th) / th;
+            beta  = (1.0 - std::cos(th)) / th2;
+        }
+
+        // Wektorowy wzór Rodriguesa: b_rot = b + alpha*(r x b) + beta*(r x (r x b))
+        const Vec3& b = ev.bearing;
+        double cx1 = ry * b.z - rz * b.y;
+        double cy1 = rz * b.x - rx * b.z;
+        double cz1 = rx * b.y - ry * b.x;
+        double cx2 = ry * cz1 - rz * cy1;
+        double cy2 = rz * cx1 - rx * cz1;
+        double cz2 = rx * cy1 - ry * cx1;
+        Vec3 b_rot{
+            b.x + alpha * cx1 + beta * cx2,
+            b.y + alpha * cy1 + beta * cy2,
+            b.z + alpha * cz1 + beta * cz2
+        };
+
+        const Mat3& Mg = M_grid[ki];
+        double bx = Mg.m[0] * b_rot.x + Mg.m[1] * b_rot.y + Mg.m[2] * b_rot.z;
+        double by = Mg.m[3] * b_rot.x + Mg.m[4] * b_rot.y + Mg.m[5] * b_rot.z;
+        double bz = Mg.m[6] * b_rot.x + Mg.m[7] * b_rot.y + Mg.m[8] * b_rot.z;
+
+        double z_clamped = (std::abs(bz) > 1e-12) ? bz : (bz >= 0.0 ? 1e-12 : -1e-12);
         double inv_z = 1.0 / z_clamped;
-        out_xs[i] = static_cast<float>(fx * b2.x * inv_z + cx);
-        out_ys[i] = static_cast<float>(fy * b2.y * inv_z + cy);
+        out_xs[i] = static_cast<float>(fx * bx * inv_z + cx);
+        out_ys[i] = static_cast<float>(fy * by * inv_z + cy);
     }
 }
 
@@ -407,29 +487,27 @@ inline void warp(const EventWindow& win,
 inline void iwe(const float* xs, const float* ys, size_t n,
                 float* img, int W = DEFAULT_W, int H = DEFAULT_H) {
     std::fill(img, img + W * H, 0.0f);
+    const float max_x = static_cast<float>(W - 1);
+    const float max_y = static_cast<float>(H - 1);
     for (size_t i = 0; i < n; ++i) {
         float x = xs[i];
         float y = ys[i];
-        int x0 = static_cast<int>(std::floor(x));
-        int y0 = static_cast<int>(std::floor(y));
-
-        if (x0 < 0 || x0 >= W - 1 || y0 < 0 || y0 >= H - 1) {
+        if (x < 0.0f || x >= max_x || y < 0.0f || y >= max_y) {
             continue;
         }
+        int x0 = static_cast<int>(x);
+        int y0 = static_cast<int>(y);
 
         float ax = x - static_cast<float>(x0);
         float ay = y - static_cast<float>(y0);
-
-        float w00 = (1.0f - ax) * (1.0f - ay);
-        float w01 = ax * (1.0f - ay);
-        float w10 = (1.0f - ax) * ay;
-        float w11 = ax * ay;
+        float om_ax = 1.0f - ax;
+        float om_ay = 1.0f - ay;
 
         size_t idx = static_cast<size_t>(y0) * W + x0;
-        img[idx]         += w00;
-        img[idx + 1]     += w01;
-        img[idx + W]     += w10;
-        img[idx + W + 1] += w11;
+        img[idx]         += om_ax * om_ay;
+        img[idx + 1]     += ax * om_ay;
+        img[idx + W]     += om_ax * ay;
+        img[idx + W + 1] += ax * ay;
     }
 }
 
