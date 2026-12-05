@@ -46,40 +46,269 @@ struct FoeEstParams {
     float max_curv_ratio = 0.5f;     // Max ||H_T||_F / ||grad T|| dla płaskich krawędzi tła (<= 0 wyłącza)
 };
 
+// Zmierzony rozkład statystyczny przepływu normalnego tła w bieżącym oknie (do adaptacyjnych progów i strefy FOE)
+struct BackgroundFlowStats {
+    bool valid = false;
+    double mu_dot = 0.6366;      // Zmierzona średnia n . u_epi na tle (teoria: 2/pi ≈ 0.637)
+    double sigma_dot = 0.3077;   // Zmierzone odchylenie std n . u_epi na tle
+    double p_viol = 0.05;        // Zmierzony bazowy odsetek naruszeń cheiralności na tle (po strefie FOE)
+    double foe_unc_deg = 8.0;    // Estymowana niepewność kątowa FOE [deg] z inlier_frac bieżącego okna
+};
+
 // Wynik autonomicznej estymacji kierunku translacji kamery v_hat in S^2 (FOE)
 struct FoeEstimate {
     Vec3 v_dir{0.0, 0.0, 0.0};       // Wyestymowany kierunek jednostkowy (0 gdy valid == false)
     Vec3 v_dir_raw{0.0, 0.0, 0.0};   // Surowy najlepszy kierunek na sferze S^2
     bool valid = false;              // True = wiarygodna globalna translacja tła
     double inlier_frac = 0.0;        // Odsetek wektorów tła spełniających cheiralność
+    double prior_inlier_frac = 0.0;  // Bezstronna zgodność priora FOE (v_pred) w bieżącym oknie
     double tile_coverage = 0.0;      // Odsetek aktywnych makrokafelków (8x6)
     int n_vectors = 0;               // Liczba użytych wektorów przepływu normalnego
     int irls_steps_done = 0;         // Wykonane kroki Cauchy-IRLS (early-stop przy < 0.1 deg)
     bool joint_refined = false;      // True = zastosowano 2. przebieg Joint Segmentation po wykluczeniu IMO
+    bool smoothed = false;           // True = wygładzono czasowo na sferze S^2 (SLERP + IMU dR)
+    bool coasted = false;            // True = podtrzymano obrócony prior FOE przy chwilowo słabym oknie
+    int n_track_rescued = 0;         // Liczba klastrów podtrzymanych przez Track-Assisted Epipolar Gating
+    BackgroundFlowStats bg_stats;    // Statystyka rozkładu tła w bieżącym oknie (adaptacyjne progi + strefa FOE)
 };
+
+// Parametry czasowego wygładzania FOE na sferze S^2 z kompensacją obrotu IMU (dR = R_curr^T R_prev)
+struct FoeSmootherParams {
+    double alpha_min = 0.35;             // Min. waga SLERP dla słabszego/granicznego okna (inlier_frac ~ 0.72)
+    double alpha_max = 0.75;             // Max. waga SLERP dla pewnego okna (inlier_frac >= 0.95)
+    double inlier_low = 0.72;            // Dolna granica rampy pewności inlier_frac
+    double inlier_high = 0.95;           // Górna granica rampy pewności inlier_frac
+    double ref_dt_s = 0.040;             // Referencyjny krok okna [s] (ciągłe skalowanie pod Dual-Trigger)
+    double max_dt_s = 0.25;              // Maks. przerwa czasowa między oknami przed resetem priora [s]
+    double reset_angle_deg = 55.0;       // Próg kąta [deg] na natychmiastowy reset przy nagłym zwrocie kamery
+    int max_coast_windows = 0;           // Domyślnie 0 (brak sztucznego podtrzymywania przy braku translacji); >0 włącza coasting
+    double coast_min_inlier_frac = 0.68; // Min. bezstronna zgodność v_pred na bieżących wektorach dla coastingu
+    double coast_min_tile_coverage = 0.50; // Min. pokrycie kafelków tła dla coastingu
+};
+
+struct FoePrediction {
+    bool has_pred = false;
+    Vec3 v_pred{0.0, 0.0, 0.0};
+    double dt = 0.0;
+};
+
+// Geodezyjna interpolacja sferyczna (SLERP) dwóch wektorów jednostkowych na sferze S^2
+inline Vec3 slerp_s2(const Vec3& v0, const Vec3& v1, double alpha) {
+    double c = std::clamp(v0.dot(v1), -1.0, 1.0);
+    double omega = std::acos(c);
+    if (omega < 1e-6) {
+        Vec3 v = v0 * (1.0 - alpha) + v1 * alpha;
+        double n = v.norm();
+        return (n > 1e-12) ? (v / n) : v1;
+    }
+    double sin_o = std::sin(omega);
+    double s0 = std::sin((1.0 - alpha) * omega) / sin_o;
+    double s1 = std::sin(alpha * omega) / sin_o;
+    Vec3 v = v0 * s0 + v1 * s1;
+    double n = v.norm();
+    return (n > 1e-12) ? (v / n) : v1;
+}
+
+// Stanowy filtr czasowy kierunku FOE na sferze S^2 z kompensacją rotacji IMU między oknami
+class FoeTemporalSmoother {
+public:
+    explicit FoeTemporalSmoother(const FoeSmootherParams& params = FoeSmootherParams{})
+        : params_(params) {}
+
+    void reset() {
+        has_state_ = false;
+        v_smooth_ = Vec3{0.0, 0.0, 0.0};
+        last_t_ = 0.0;
+        coast_count_ = 0;
+    }
+
+    bool has_state() const { return has_state_; }
+    const Vec3& v_smooth() const { return v_smooth_; }
+    int coast_count() const { return coast_count_; }
+    const FoeSmootherParams& params() const { return params_; }
+
+    // Przewiduje kierunek FOE w bieżącym układzie kamery: v_pred = normalize(dR * v_prev)
+    // Metoda niemutująca (const) — nie modyfikuje stanu filtra aż do wywołania update().
+    FoePrediction predict(double t_curr,
+                          const double* cal_ts = nullptr,
+                          const Vec3* cal_w = nullptr,
+                          size_t n_imu = 0,
+                          double lag_s = 0.0,
+                          const Mat3* dR_override = nullptr) const {
+        FoePrediction pred;
+        if (!has_state_) return pred;
+        double raw_dt = t_curr - last_t_;
+        pred.dt = raw_dt;
+        if (raw_dt <= 0.0 || raw_dt > params_.max_dt_s) {
+            return pred;
+        }
+        Mat3 dR = dR_override
+            ? (*dR_override)
+            : ((cal_ts && cal_w && n_imu > 0)
+                   ? integrate_delta_rotation(last_t_, t_curr, cal_ts, cal_w, n_imu, lag_s)
+                   : Mat3::identity());
+        Vec3 vp = dR * v_smooth_;
+        double n = vp.norm();
+        if (n <= 1e-12) return pred;
+        pred.has_pred = true;
+        pred.v_pred = vp / n;
+        return pred;
+    }
+
+    // Podgląd wygładzonego/podtrzymanego FOE bez mutacji stanu (używany przed 2. przebiegiem JointSeg)
+    FoeEstimate preview(const FoeEstimate& obs, const FoePrediction& pred) const {
+        FoeEstimate out = obs;
+        out.smoothed = false;
+        out.coasted = false;
+
+        if (obs.valid) {
+            if (pred.has_pred) {
+                double c = std::clamp(pred.v_pred.dot(obs.v_dir), -1.0, 1.0);
+                double ang_deg = std::acos(c) * (180.0 / M_PI);
+                if (ang_deg <= params_.reset_angle_deg) {
+                    double denom = std::max(params_.inlier_high - params_.inlier_low, 1e-6);
+                    double conf = std::clamp((obs.inlier_frac - params_.inlier_low) / denom, 0.0, 1.0);
+                    double alpha_base = params_.alpha_min + (params_.alpha_max - params_.alpha_min) * conf;
+                    double dt_ratio = std::clamp(pred.dt / std::max(params_.ref_dt_s, 1e-4), 0.1, 4.0);
+                    double alpha = 1.0 - std::pow(1.0 - alpha_base, dt_ratio);
+                    out.v_dir = slerp_s2(pred.v_pred, obs.v_dir, alpha);
+                    out.smoothed = true;
+                }
+            }
+            return out;
+        }
+
+        if (pred.has_pred &&
+            coast_count_ < params_.max_coast_windows &&
+            obs.n_vectors >= 30 &&
+            obs.tile_coverage >= params_.coast_min_tile_coverage &&
+            obs.prior_inlier_frac >= params_.coast_min_inlier_frac) {
+            out.v_dir = pred.v_pred;
+            out.valid = true;
+            out.smoothed = true;
+            out.coasted = true;
+            return out;
+        }
+
+        out.v_dir = Vec3{0.0, 0.0, 0.0};
+        out.valid = false;
+        return out;
+    }
+
+    // Zatwierdza pojedynczą aktualizację stanu na okno czasowe i aktualizuje FoeEstimate in-place
+    void update(FoeEstimate& est, double t_curr, const FoePrediction& pred, bool is_stationary = false) {
+        if (is_stationary) {
+            reset();
+            est.valid = false;
+            est.v_dir = Vec3{0.0, 0.0, 0.0};
+            est.smoothed = false;
+            est.coasted = false;
+            return;
+        }
+
+        FoeEstimate out = preview(est, pred);
+        if (est.valid) {
+            v_smooth_ = out.v_dir;
+            has_state_ = true;
+            last_t_ = t_curr;
+            coast_count_ = 0;
+        } else if (out.coasted) {
+            v_smooth_ = out.v_dir;
+            has_state_ = true;
+            last_t_ = t_curr;
+            coast_count_ += 1;
+        } else {
+            reset();
+        }
+        est = out;
+    }
+
+private:
+    FoeSmootherParams params_;
+    bool has_state_ = false;
+    Vec3 v_smooth_{0.0, 0.0, 0.0};
+    double last_t_ = 0.0;
+    int coast_count_ = 0;
+};
+
+// Predykcja potwierdzonego tracka z Modułu III (DVS-SORT) przekazywana do Modułu II (pętla zwrotna M3 -> M2)
+struct TrackPrior {
+    int track_id = 0;
+    double cx = 0.0;
+    double cy = 0.0;
+    double x0 = 0.0;
+    double y0 = 0.0;
+    double w = 4.0;
+    double h = 4.0;
+    int hits = 0;
+    int epipolar_hits = 0;   // Liczba potwierdzeń niezależnych od bramki (prawdziwe naruszenia cheiralności)
+    int consec_rescues = 0;  // Liczba kolejnych okien podtrzymanych przez bramkę (twardy limit -> zero FP lock-in)
+};
+
+// Pomocnicza funkcja IoU ramek (x0, y0, w, h) — identyczna z tracker.hpp
+inline double epipolar_bbox_iou(double x1, double y1, double w1, double h1,
+                                double x2, double y2, double w2, double h2) {
+    double xA = std::max(x1, x2);
+    double yA = std::max(y1, y2);
+    double xB = std::min(x1 + w1, x2 + w2);
+    double yB = std::min(y1 + h1, y2 + h2);
+    double iw = std::max(0.0, xB - xA);
+    double ih = std::max(0.0, yB - yA);
+    double inter = iw * ih;
+    if (inter <= 0.0) return 0.0;
+    double uni = w1 * h1 + w2 * h2 - inter;
+    return inter / std::max(uni, 1e-9);
+}
 
 // Parametry SOTA filtru epipolarnego opartego o Normal Flow Cheirality (Hua CVPR 2025 / Ren ECCV 2024)
 struct NormalFlowFilterParams {
-    double min_speed = 0.05;         // Min. długość wektora v_cam do aktywacji filtru
-    double min_viol_frac = 0.12;     // Min. odsetek wektorów łamiących cheiralność (n . u_epi < -0.05) -> IMO
-    double max_mean_dot = 0.37;      // Poniżej tego średniego rzutu (tło ma E=2/pi ≈ 0.637) -> IMO
-    float min_grad_t = 0.0125f;      // Bezwymiarowy min. gradient T_norm [1/px_half] (niezmienniczy na wlen)
-    double neg_margin = -0.05;       // Margines błędu dla wykrywania ujemnego iloczynu skalarnego
-    int min_vectors = 4;             // Min. liczba aktywnych wektorów Normal Flow w klastrze
-    int margin = 4;                  // Margines rozszerzenia bounding boxa klastra [px]
-    bool use_cluster_mask = true;    // Dokładna maska komórek klastra zamiast prostokątnego bboxa (eliminuje tło z narożników)
-    int mask_dilate_cells = 1;       // Dylatacja maski klastra w komórkach 4x4 (1 = margines 4 px, 8-sąsiedztwo)
-    bool use_sobel_planarity = true; // SOTA (Ren ECCV 2024): gradient Sobela 3x3 + filtr krzywizny Hesjanu
-    float max_curv_ratio = 1.0f;     // Max ||H_T||_F / ||grad T|| dla klastrów (odrzuca skrzyżowania/okluzje, zachowuje kontury IMO)
+    double min_speed = 0.05;             // Min. długość wektora v_cam do aktywacji filtru
+    double min_viol_frac = 0.12;         // Min. odsetek wektorów łamiących cheiralność (n . u_epi < -0.05) -> IMO
+    double max_mean_dot = 0.37;          // Poniżej tego średniego rzutu (tło ma E=2/pi ≈ 0.637) -> IMO
+    float min_grad_t = 0.0125f;          // Bezwymiarowy min. gradient T_norm [1/px_half] (niezmienniczy na wlen)
+    double neg_margin = -0.05;           // Margines błędu dla wykrywania ujemnego iloczynu skalarnego
+    int min_vectors = 4;                 // Min. liczba aktywnych wektorów Normal Flow w klastrze
+    int margin = 4;                      // Margines rozszerzenia bounding boxa klastra [px]
+    bool use_cluster_mask = true;        // Dokładna maska komórek klastra zamiast prostokątnego bboxa (eliminuje tło z narożników)
+    int mask_dilate_cells = 1;           // Dylatacja maski klastra w komórkach 4x4 (1 = margines 4 px, 8-sąsiedztwo)
+    bool use_sobel_planarity = true;     // SOTA (Ren ECCV 2024): gradient Sobela 3x3 + filtr krzywizny Hesjanu
+    float max_curv_ratio = 1.0f;         // Max ||H_T||_F / ||grad T|| dla klastrów (odrzuca skrzyżowania/okluzje, zachowuje kontury IMO)
     bool enabled = true;
+
+    // Statystycznie adaptacyjne progi + strefa niepewności kątowej wokół FOE
+    bool adaptive_thresholds = true;     // True = adaptacja progów do rozkładu tła w oknie (gdy bg_stats->valid)
+    double foe_margin_scale = 0.6;       // Lokalny margines przy FOE: -max(|neg_margin|, scale * sin(dphi))
+    double corr_cell_size = 8.0;         // Efektywny rozmiar korelacji przestrzennej SAE (n_indep = w_sum / corr_cell_size)
+    double adapt_delta_dot = 0.26;       // Bazowy margines spadku mean_dot poniżej mu_bg
+    double adapt_z_dot = 1.5;            // Mnożnik sigma_bg / sqrt(n_indep) w 1-stronnym teście Z dla mean_dot
+    double adapt_delta_viol = 0.08;      // Bazowy margines wzrostu viol_frac powyżej p_bg
+    double adapt_z_viol = 2.0;           // Mnożnik błędu standardowego (2-sigma) w teście dwumianowym dla viol_frac
+
+    // Pętla zwrotna Moduł III -> Moduł II: Track-Assisted Epipolar Gating (ekskluzywny ratunek 1-do-1 zaginionych tracków)
+    double gate_iou_threshold = 0.20;      // Próg IoU dopasowania klastra do predykcji zaginionego tracka
+    double gate_radial_iou_threshold = 0.35; // Ciaśniejszy próg IoU dla ruchu czysto radialnego wzdłuż linii epipolarnej
+    double gate_max_dist_px = 36.0;        // Próg odległości centroidów [px] dla ruchu ukośnego (z ochroną skali pola)
+    double gate_max_area_ratio = 2.5;      // Maks. stosunek pól klaster/track (chroni przed ratowaniem ścian tła przez mały track)
+    double gate_max_bbox_frac = 0.25;      // Maks. udział bboxa klastra w polu widzenia (blokuje zlane ściany tła >25% kadru)
+    double gate_min_viol_frac = 0.08;      // Próg naruszeń cheiralności dla ruchu blisko-epipolarnego (z limitem mean_dot < 0.68)
+    double gate_max_mean_dot = 0.55;       // Złagodzony próg średniego rzutu n . u_epi dla śledzonego IMO
+    int gate_min_epipolar_hits = 2;        // Min. SILNYCH potwierdzeń epipolarnych przed ratunkiem ukośnym
+    int gate_radial_min_epipolar_hits = 3; // Min. SILNYCH potwierdzeń przed ratunkiem czysto radialnym
+    int gate_max_consec_rescues = 2;       // Maks. kolejnych okien podtrzymania przez bramkę (zero FP lock-in)
 };
 
 struct ClusterCheiralityInfo {
     int cluster_id = 0;
     double mean_dot = 0.0;
     double viol_frac = 0.0;
+    double eff_vectors = 0.0;
+    double tau_dot_used = 0.37;
+    double tau_viol_used = 0.12;
     int n_vectors = 0;
     bool is_imo = false;
+    bool strong_imo = false;
+    bool track_rescued = false;
+    int matched_track_id = -1;
 };
 
 // Znormalizowana powierzchnia średniego czasu zdarzeń (SAE) w pół-rozdzielczości (W/2 x H/2):
@@ -291,7 +520,8 @@ inline FoeEstimate estimate_foe_from_surfaces(
     int H,
     const uint8_t* exclude_grid = nullptr,
     int grid_w = 0,
-    int grid_h = 0
+    int grid_h = 0,
+    const Vec3* v_prior = nullptr
 ) {
     FoeEstimate est;
     struct NfSample {
@@ -439,7 +669,7 @@ inline FoeEstimate estimate_foe_from_surfaces(
         return vb;
     };
 
-    // Przebieg 0: globalna siatka Fibonacciego 320 pkt + 3-etapowe dostrojenie styczne
+    // Przebieg 0: globalna siatka Fibonacciego 320 pkt (+ opcjonalny prior czasowy v_prior) + 3-etapowe dostrojenie styczne
     const auto& cands = fibonacci_sphere_320();
     Vec3 v_best = cands[0];
     double best_sc = -1e18;
@@ -448,6 +678,14 @@ inline FoeEstimate estimate_foe_from_surfaces(
         if (sc > best_sc) {
             best_sc = sc;
             v_best = c;
+        }
+    }
+    if (v_prior != nullptr && v_prior->norm() > 0.5) {
+        Vec3 vp = (*v_prior) / v_prior->norm();
+        double sc_p = score_dir(vp);
+        if (sc_p > best_sc) {
+            best_sc = sc_p;
+            v_best = vp;
         }
     }
     v_best = refine_tangent(v_best, 0.12, 3);
@@ -483,13 +721,96 @@ inline FoeEstimate estimate_foe_from_surfaces(
         if (dot > 0.0) pos_w += s.w_base;
     }
 
+    // Bezstronna ocena zgodności priora czasowego (do bezpiecznego coastingu bez dryfu)
+    double prior_pos_w = 0.0;
+    if (v_prior != nullptr && v_prior->norm() > 0.5) {
+        Vec3 vp = (*v_prior) / v_prior->norm();
+        for (const auto& s : samples) {
+            double ud = intr.fx * (-vp.x + s.xn * vp.z);
+            double vd = intr.fy * (-vp.y + s.yn * vp.z);
+            double en = std::hypot(ud, vd) + 1e-9;
+            double dot = (ud * s.nx + vd * s.ny) / en;
+            if (dot > 0.0) prior_pos_w += s.w_base;
+        }
+    }
+
     est.v_dir_raw = v_best;
     est.inlier_frac = (total_w > 1e-12) ? (pos_w / total_w) : 0.0;
+    est.prior_inlier_frac = (total_w > 1e-12) ? (prior_pos_w / total_w) : 0.0;
     est.valid = (est.tile_coverage >= params.min_tile_coverage) &&
                 (est.inlier_frac >= params.min_inlier_frac);
     est.v_dir = est.valid ? v_best : Vec3{0.0, 0.0, 0.0};
     est.irls_steps_done = irls_done;
     est.joint_refined = use_excl && est.valid;
+
+    // Statystyka rozkładu tła w bieżącym oknie (adaptacyjne progi + strefa niepewności wokół FOE)
+    if (est.valid && !samples.empty()) {
+        double conf = std::clamp((est.inlier_frac - 0.72) / 0.23, 0.0, 1.0);
+        double foe_unc_deg = 5.0 + (15.0 - 5.0) * (1.0 - conf);
+        double sin_dfoe = std::sin(foe_unc_deg * (M_PI / 180.0));
+
+        double w_sum = 0.0;
+        double viol_w = 0.0;
+        double wm_sum = 0.0;
+        double mu_sum = 0.0;
+        std::vector<double> dots_buf(samples.size(), 0.0);
+        std::vector<double> wm_buf(samples.size(), 0.0);
+
+        for (size_t i = 0; i < samples.size(); ++i) {
+            const auto& s = samples[i];
+            double ud = intr.fx * (-v_best.x + s.xn * v_best.z);
+            double vd = intr.fy * (-v_best.y + s.yn * v_best.z);
+            double en = std::hypot(ud, vd) + 1e-9;
+            double dot = (ud * s.nx + vd * s.ny) / en;
+            dots_buf[i] = dot;
+
+            double r_inv = 1.0 / std::sqrt(s.xn * s.xn + s.yn * s.yn + 1.0);
+            double rx = s.xn * r_inv, ry = s.yn * r_inv, rz = r_inv;
+            double cx_v = ry * v_best.z - rz * v_best.y;
+            double cy_v = rz * v_best.x - rx * v_best.z;
+            double cz_v = rx * v_best.y - ry * v_best.x;
+            double sin_psi = std::sqrt(cx_v * cx_v + cy_v * cy_v + cz_v * cz_v);
+
+            double sin_dphi = std::min(1.0, sin_dfoe / std::max(sin_psi, 1e-6));
+            double rel = std::sqrt(std::max(0.0, 1.0 - sin_dphi * sin_dphi));
+
+            double excess = std::max(0.0, -dot - params.irls_deadzone);
+            double u = excess * inv_scale;
+            double rw = 1.0 / (1.0 + u * u);
+
+            double w_eff = s.w_base * rw * rel;
+            w_sum += w_eff;
+            double neg_m = -std::max(0.05, 0.6 * sin_dphi);
+            if (dot < neg_m) viol_w += w_eff;
+
+            if (dot >= -0.25) {
+                wm_buf[i] = w_eff;
+                wm_sum += w_eff;
+                mu_sum += w_eff * dot;
+            }
+        }
+
+        if (w_sum > 1e-9) {
+            double mu_bg = 0.6366;
+            double sig_bg = 0.3077;
+            if (wm_sum > 1e-9) {
+                mu_bg = mu_sum / wm_sum;
+                double var_sum = 0.0;
+                for (size_t i = 0; i < samples.size(); ++i) {
+                    if (wm_buf[i] > 0.0) {
+                        double diff = dots_buf[i] - mu_bg;
+                        var_sum += wm_buf[i] * diff * diff;
+                    }
+                }
+                sig_bg = std::sqrt(std::max(var_sum / wm_sum, 1e-4));
+            }
+            est.bg_stats.valid = true;
+            est.bg_stats.mu_dot = std::clamp(mu_bg, 0.45, 0.78);
+            est.bg_stats.sigma_dot = std::clamp(sig_bg, 0.18, 0.42);
+            est.bg_stats.p_viol = std::clamp(viol_w / w_sum, 0.02, 0.22);
+            est.bg_stats.foe_unc_deg = foe_unc_deg;
+        }
+    }
     return est;
 }
 
@@ -499,7 +820,9 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
     int n_surfaces,
     const Vec3& v_cam,
     const CameraIntrinsics& intr,
-    const NormalFlowFilterParams& params
+    const NormalFlowFilterParams& params,
+    const std::vector<TrackPrior>* track_priors = nullptr,
+    const BackgroundFlowStats* bg_stats = nullptr
 ) {
     std::vector<ClusterCheiralityInfo> info(result.clusters.size());
     if (result.n_clusters == 0) return info;
@@ -548,6 +871,11 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
         return false;
     };
 
+    const bool use_adapt = params.adaptive_thresholds && (bg_stats != nullptr) && bg_stats->valid;
+    const Vec3 v_unit = v_cam / speed;
+    const double sin_dfoe = use_adapt ? std::sin(bg_stats->foe_unc_deg * (M_PI / 180.0)) : 0.0;
+    const double base_neg_abs = std::abs(params.neg_margin);
+
     for (size_t k = 0; k < result.clusters.size(); ++k) {
         const auto& cl = result.clusters[k];
         auto& ci = info[k];
@@ -559,7 +887,8 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
         int y1 = std::min(H, cl.y_max + params.margin + 1);
 
         double sum_dot = 0.0;
-        int viol_cnt = 0;
+        double sum_viol = 0.0;
+        double sum_w = 0.0;
         int n_vec = 0;
 
         for (int s = 0; s < n_surfaces; ++s) {
@@ -618,30 +947,169 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
 
                     double uf = (static_cast<double>(x) + 0.5) * 2.0;
                     double vf = (static_cast<double>(y) + 0.5) * 2.0;
-                    double ud = intr.fx * (-v_cam.x + ((uf - intr.cx) / intr.fx) * v_cam.z);
-                    double vd = intr.fy * (-v_cam.y + ((vf - intr.cy) / intr.fy) * v_cam.z);
+                    double xn = (uf - intr.cx) / intr.fx;
+                    double yn = (vf - intr.cy) / intr.fy;
+                    double ud = intr.fx * (-v_cam.x + xn * v_cam.z);
+                    double vd = intr.fy * (-v_cam.y + yn * v_cam.z);
                     double en = std::hypot(ud, vd) + 1e-9;
 
                     double nx = static_cast<double>(dTx) / static_cast<double>(gn);
                     double ny = static_cast<double>(dTy) / static_cast<double>(gn);
                     double dot = (ud * nx + vd * ny) / en;
 
-                    sum_dot += dot;
-                    if (dot < params.neg_margin) ++viol_cnt;
+                    if (use_adapt) {
+                        double r_inv = 1.0 / std::sqrt(xn * xn + yn * yn + 1.0);
+                        double rx = xn * r_inv, ry = yn * r_inv, rz = r_inv;
+                        double cx_v = ry * v_unit.z - rz * v_unit.y;
+                        double cy_v = rz * v_unit.x - rx * v_unit.z;
+                        double cz_v = rx * v_unit.y - ry * v_unit.x;
+                        double sin_psi = std::sqrt(cx_v * cx_v + cy_v * cy_v + cz_v * cz_v);
+                        double sin_dphi = std::min(1.0, sin_dfoe / std::max(sin_psi, 1e-6));
+                        double rel = std::sqrt(std::max(0.0, 1.0 - sin_dphi * sin_dphi));
+                        double neg_m = -std::max(base_neg_abs, params.foe_margin_scale * sin_dphi);
+                        sum_w += rel;
+                        sum_dot += rel * dot;
+                        if (dot < neg_m) sum_viol += rel;
+                    } else {
+                        sum_w += 1.0;
+                        sum_dot += dot;
+                        if (dot < params.neg_margin) sum_viol += 1.0;
+                    }
                     ++n_vec;
                 }
             }
         }
 
         ci.n_vectors = n_vec;
-        if (n_vec < params.min_vectors) {
+        ci.eff_vectors = sum_w;
+        ci.strong_imo = false;
+        ci.track_rescued = false;
+        ci.matched_track_id = -1;
+        ci.tau_dot_used = params.max_mean_dot;
+        ci.tau_viol_used = params.min_viol_frac;
+        if (n_vec < params.min_vectors || sum_w < static_cast<double>(params.min_vectors)) {
             ci.mean_dot = 0.0;
             ci.viol_frac = 0.0;
             ci.is_imo = true;
         } else {
-            ci.mean_dot = sum_dot / static_cast<double>(n_vec);
-            ci.viol_frac = static_cast<double>(viol_cnt) / static_cast<double>(n_vec);
-            ci.is_imo = (ci.viol_frac >= params.min_viol_frac) || (ci.mean_dot < params.max_mean_dot);
+            ci.mean_dot = sum_dot / sum_w;
+            ci.viol_frac = sum_viol / sum_w;
+            if (use_adapt) {
+                double n_ind = std::max(1.0, sum_w / std::max(params.corr_cell_size, 1.0));
+                double tau_dot = bg_stats->mu_dot - params.adapt_delta_dot -
+                                 params.adapt_z_dot * (bg_stats->sigma_dot / std::sqrt(n_ind));
+                tau_dot = std::clamp(tau_dot, 0.15, 0.48);
+                double p_bg = bg_stats->p_viol;
+                double tau_viol = p_bg + params.adapt_delta_viol +
+                                  params.adapt_z_viol * std::sqrt(p_bg * (1.0 - p_bg) / n_ind);
+                tau_viol = std::clamp(tau_viol, 0.08, 0.45);
+                ci.tau_dot_used = tau_dot;
+                ci.tau_viol_used = tau_viol;
+                ci.is_imo = (ci.viol_frac >= tau_viol) || (ci.mean_dot < tau_dot);
+                ci.strong_imo = ci.is_imo && (sum_w >= 8.0) &&
+                                (ci.viol_frac >= std::max(0.25, tau_viol + 0.08) ||
+                                 ci.mean_dot < std::min(0.20, tau_dot - 0.10));
+            } else {
+                ci.is_imo = (ci.viol_frac >= params.min_viol_frac) || (ci.mean_dot < params.max_mean_dot);
+                ci.strong_imo = ci.is_imo && (n_vec >= 8) && (ci.viol_frac >= 0.25 || ci.mean_dot < 0.20);
+            }
+        }
+    }
+
+    // Pętla zwrotna Moduł III -> Moduł II: Ekskluzywny 1-do-1 Track-Assisted Epipolar Gating
+    // Ratuje WYŁĄCZNIE zaginione (niepokryte) potwierdzone ścieżki z twardym limitem consec_rescues i kontrolą skali.
+    if (track_priors != nullptr && !track_priors->empty()) {
+        const size_t n_p = track_priors->size();
+        const size_t n_c = result.clusters.size();
+        std::vector<uint8_t> prior_covered(n_p, 0);
+
+        auto cluster_box = [&](size_t k, double& bx0, double& by0, double& bw, double& bh, double& bcx, double& bcy) {
+            const auto& cl = result.clusters[k];
+            bx0 = static_cast<double>(cl.x_min);
+            by0 = static_cast<double>(cl.y_min);
+            bw = std::max(static_cast<double>(cl.x_max - cl.x_min + 1), 4.0);
+            bh = std::max(static_cast<double>(cl.y_max - cl.y_min + 1), 4.0);
+            bcx = bx0 + 0.5 * bw;
+            bcy = by0 + 0.5 * bh;
+        };
+
+        // Krok 1: Oznacz ścieżki już pokryte przez klastry intrinsic_imo (nie są w ślepej plamce!)
+        for (size_t k = 0; k < n_c; ++k) {
+            if (!info[k].is_imo) continue;
+            double bx0, by0, bw, bh, bcx, bcy;
+            cluster_box(k, bx0, by0, bw, bh, bcx, bcy);
+            for (size_t p = 0; p < n_p; ++p) {
+                if (prior_covered[p]) continue;
+                const auto& tp = (*track_priors)[p];
+                double iou = epipolar_bbox_iou(tp.x0, tp.y0, tp.w, tp.h, bx0, by0, bw, bh);
+                double dist = std::hypot(tp.cx - bcx, tp.cy - bcy);
+                if (iou >= 0.15 || dist <= 48.0) {
+                    prior_covered[p] = 1;
+                }
+            }
+        }
+
+        // Krok 2: Zbierz dopuszczalne pary (niepokryty track <-> odrzucony klaster) i przydziel ściśle 1-do-1
+        struct GateCand {
+            double cost;
+            size_t p_idx;
+            size_t k_idx;
+        };
+        std::vector<GateCand> cands;
+        const double max_d_norm = std::max(params.gate_max_dist_px, 1e-6);
+        const double max_ar = std::max(params.gate_max_area_ratio, 1.0);
+        const double max_cl_area = params.gate_max_bbox_frac * static_cast<double>(W) * static_cast<double>(H);
+
+        for (size_t p = 0; p < n_p; ++p) {
+            if (prior_covered[p]) continue;
+            const auto& tp = (*track_priors)[p];
+            if (tp.epipolar_hits < params.gate_min_epipolar_hits) continue;
+            if (tp.consec_rescues >= params.gate_max_consec_rescues) continue;
+            const double tp_area = std::max(tp.w * tp.h, 16.0);
+
+            for (size_t k = 0; k < n_c; ++k) {
+                if (info[k].is_imo) continue;
+                double bx0, by0, bw, bh, bcx, bcy;
+                cluster_box(k, bx0, by0, bw, bh, bcx, bcy);
+                const double cl_area = std::max(bw * bh, 16.0);
+                if (max_cl_area > 0.0 && cl_area > max_cl_area) continue;
+                const double area_ratio = std::max(cl_area / tp_area, tp_area / cl_area);
+                if (area_ratio > max_ar) continue;
+
+                const double iou = epipolar_bbox_iou(tp.x0, tp.y0, tp.w, tp.h, bx0, by0, bw, bh);
+                const double dist = std::hypot(tp.cx - bcx, tp.cy - bcy);
+                const bool near_epipolar =
+                    (info[k].mean_dot < params.gate_max_mean_dot) ||
+                    (info[k].mean_dot < 0.68 && info[k].viol_frac >= params.gate_min_viol_frac);
+
+                bool eligible = false;
+                if (near_epipolar) {
+                    eligible = (iou >= params.gate_iou_threshold) || (dist <= params.gate_max_dist_px);
+                } else if (tp.epipolar_hits >= params.gate_radial_min_epipolar_hits) {
+                    eligible = (iou >= params.gate_radial_iou_threshold);
+                }
+                if (eligible) {
+                    double cost = 0.7 * (1.0 - iou) + 0.3 * std::min(dist / max_d_norm, 1.0);
+                    cands.push_back(GateCand{cost, p, k});
+                }
+            }
+        }
+
+        std::sort(cands.begin(), cands.end(), [](const GateCand& a, const GateCand& b) {
+            if (std::abs(a.cost - b.cost) > 1e-12) return a.cost < b.cost;
+            if (a.p_idx != b.p_idx) return a.p_idx < b.p_idx;
+            return a.k_idx < b.k_idx;
+        });
+
+        std::vector<uint8_t> used_p(n_p, 0);
+        std::vector<uint8_t> used_k(n_c, 0);
+        for (const auto& gc : cands) {
+            if (used_p[gc.p_idx] || used_k[gc.k_idx]) continue;
+            used_p[gc.p_idx] = 1;
+            used_k[gc.k_idx] = 1;
+            info[gc.k_idx].is_imo = true;
+            info[gc.k_idx].track_rescued = true;
+            info[gc.k_idx].matched_track_id = (*track_priors)[gc.p_idx].track_id;
         }
     }
 
@@ -654,6 +1122,8 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
             remap[info[k].cluster_id] = new_id;
             ClusterInfo cl = result.clusters[k];
             cl.id = new_id;
+            cl.epipolar_rescued = info[k].track_rescued;
+            cl.epipolar_strong = info[k].strong_imo;
             kept_clusters.push_back(cl);
             new_id++;
         }
@@ -721,13 +1191,14 @@ inline FoeEstimate estimate_foe_normal_flow(
     const FoeEstParams& params = FoeEstParams(),
     const uint8_t* exclude_grid = nullptr,
     int grid_w = 0,
-    int grid_h = 0
+    int grid_h = 0,
+    const Vec3* v_prior = nullptr
 ) {
     if (pts.empty()) return FoeEstimate{};
     int W = !pts.on.empty() ? pts.on.W : pts.off.W;
     int H = !pts.on.empty() ? pts.on.H : pts.off.H;
     const TimeSurface* arr[2] = {&pts.on, &pts.off};
-    return detail::estimate_foe_from_surfaces(arr, 2, intr, params, W, H, exclude_grid, grid_w, grid_h);
+    return detail::estimate_foe_from_surfaces(arr, 2, intr, params, W, H, exclude_grid, grid_w, grid_h, v_prior);
 }
 
 // SOTA filtr epipolarny Normal Flow Cheirality (Hua CVPR 2025 / Ren ECCV 2024):
@@ -737,10 +1208,12 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_normal_flow(
     const TimeSurface& ts,
     const Vec3& v_cam,
     const CameraIntrinsics& intr,
-    const NormalFlowFilterParams& params = NormalFlowFilterParams()
+    const NormalFlowFilterParams& params = NormalFlowFilterParams(),
+    const std::vector<TrackPrior>* track_priors = nullptr,
+    const BackgroundFlowStats* bg_stats = nullptr
 ) {
     const TimeSurface* arr[1] = {&ts};
-    return detail::filter_clusters_from_surfaces(result, arr, 1, v_cam, intr, params);
+    return detail::filter_clusters_from_surfaces(result, arr, 1, v_cam, intr, params, track_priors, bg_stats);
 }
 
 // Dual-Channel ON/OFF filtr epipolarny Normal Flow Cheirality (łączy czyste statystyki z T_norm^+ i T_norm^-)
@@ -749,15 +1222,16 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_normal_flow(
     const PolarityTimeSurface& pts,
     const Vec3& v_cam,
     const CameraIntrinsics& intr,
-    const NormalFlowFilterParams& params = NormalFlowFilterParams()
+    const NormalFlowFilterParams& params = NormalFlowFilterParams(),
+    const std::vector<TrackPrior>* track_priors = nullptr,
+    const BackgroundFlowStats* bg_stats = nullptr
 ) {
     const TimeSurface* arr[2] = {&pts.on, &pts.off};
-    return detail::filter_clusters_from_surfaces(result, arr, 2, v_cam, intr, params);
+    return detail::filter_clusters_from_surfaces(result, arr, 2, v_cam, intr, params, track_priors, bg_stats);
 }
 
-// Wspólna naprzemienna estymacja FOE i segmentacja IMO (Joint Segmentation + Cauchy-IRLS, Hua CVPR 2025):
-// Przebieg 1 -> identyfikacja pewnych klastrów IMO -> maskowanie IMO na siatce 4x4 ->
-// Przebieg 2 (estymacja FOE na czystym tle) -> finalna filtracja klastrów.
+// Wspólna naprzemienna estymacja FOE i segmentacja IMO (Joint Segmentation + Cauchy-IRLS, Hua CVPR 2025)
+// z opcjonalnym czasowym wygładzaniem FOE na S^2 (IMU dR + SLERP) oraz Track-Assisted Epipolar Gating (M3 -> M2).
 inline FoeEstimate joint_foe_and_filter(
     DetectResult& result,
     const TimeSurface* const* surfaces,
@@ -766,7 +1240,15 @@ inline FoeEstimate joint_foe_and_filter(
     const FoeEstParams& foe_params = FoeEstParams(),
     const NormalFlowFilterParams& nf_params = NormalFlowFilterParams(),
     bool enable_joint_seg = true,
-    int joint_min_imo_cells = 120
+    int joint_min_imo_cells = 120,
+    FoeTemporalSmoother* foe_smoother = nullptr,
+    double tc = 0.0,
+    const double* cal_ts = nullptr,
+    const Vec3* cal_w = nullptr,
+    size_t n_imu = 0,
+    double lag_s = 0.0,
+    const std::vector<TrackPrior>* track_priors = nullptr,
+    const Mat3* dR_override = nullptr
 ) {
     int W = 0, H = 0;
     for (int s = 0; s < n_surfaces; ++s) {
@@ -776,24 +1258,47 @@ inline FoeEstimate joint_foe_and_filter(
             break;
         }
     }
-    if (W <= 0 || H <= 0) return FoeEstimate{};
+    if (W <= 0 || H <= 0) {
+        if (foe_smoother) foe_smoother->reset();
+        return FoeEstimate{};
+    }
 
-    // Przebieg 1: estymacja FOE z Cauchy-IRLS
-    FoeEstimate foe = detail::estimate_foe_from_surfaces(surfaces, n_surfaces, intr, foe_params, W, H);
-    if (!foe.valid || result.n_clusters == 0) {
+    FoePrediction pred;
+    const Vec3* v_prior_ptr = nullptr;
+    if (foe_smoother) {
+        pred = foe_smoother->predict(tc, cal_ts, cal_w, n_imu, lag_s, dR_override);
+        if (pred.has_pred) v_prior_ptr = &pred.v_pred;
+    }
+
+    // Przebieg 1: estymacja FOE z Cauchy-IRLS (+ seed v_prior)
+    FoeEstimate foe = detail::estimate_foe_from_surfaces(
+        surfaces, n_surfaces, intr, foe_params, W, H, nullptr, 0, 0, v_prior_ptr
+    );
+
+    // Podgląd wygładzonego/podtrzymanego kierunku FOE bez mutacji stanu przed JointSeg
+    FoeEstimate foe1_eff = foe_smoother ? foe_smoother->preview(foe, pred) : foe;
+
+    if (!foe1_eff.valid || result.n_clusters == 0) {
+        if (foe_smoother) {
+            foe_smoother->update(foe, tc, pred, false);
+        }
         return foe;
     }
 
     // Wstępna klasyfikacja klastrów (na kopii, aby móc powtórzyć filtrację na oryginalnych kandydatach M1)
     DetectResult pass1_res = result;
-    auto info1 = detail::filter_clusters_from_surfaces(pass1_res, surfaces, n_surfaces, foe.v_dir, intr, nf_params);
+    const BackgroundFlowStats* bg1_ptr = foe1_eff.bg_stats.valid ? &foe1_eff.bg_stats : nullptr;
+    auto info1 = detail::filter_clusters_from_surfaces(
+        pass1_res, surfaces, n_surfaces, foe1_eff.v_dir, intr, nf_params, track_priors, bg1_ptr
+    );
 
-    // Przebieg 2 (Joint Segmentation): wykluczenie pewnych klastrów IMO i ponowna estymacja FOE na tle
+    // Przebieg 2 (Joint Segmentation): wykluczenie pewnych, NIE-ratowanych klastrów IMO i ponowna estymacja FOE na tle
     if (enable_joint_seg && !result.cell_cluster.empty() && result.grid_w > 0 && result.grid_h > 0) {
         std::vector<uint8_t> conf_cid(result.clusters.size() + 1, 0);
         bool any_conf = false;
         for (const auto& ci : info1) {
-            if (ci.is_imo && ci.n_vectors >= 8 && (ci.viol_frac >= 0.25 || ci.mean_dot < 0.20)) {
+            if (ci.is_imo && !ci.track_rescued && ci.n_vectors >= 8 &&
+                (ci.viol_frac >= 0.25 || ci.mean_dot < 0.20)) {
                 if (ci.cluster_id > 0 && ci.cluster_id < static_cast<int>(conf_cid.size())) {
                     conf_cid[ci.cluster_id] = 1;
                     any_conf = true;
@@ -813,17 +1318,31 @@ inline FoeEstimate joint_foe_and_filter(
             if (excl_cells >= joint_min_imo_cells) {
                 FoeEstimate foe2 = detail::estimate_foe_from_surfaces(
                     surfaces, n_surfaces, intr, foe_params, W, H,
-                    excl_grid.data(), result.grid_w, result.grid_h
+                    excl_grid.data(), result.grid_w, result.grid_h, v_prior_ptr
                 );
                 if (foe2.valid) {
-                    foe = foe2;
-                    detail::filter_clusters_from_surfaces(result, surfaces, n_surfaces, foe.v_dir, intr, nf_params);
-                    return foe;
+                    if (foe_smoother) {
+                        foe_smoother->update(foe2, tc, pred, false);
+                    }
+                    const BackgroundFlowStats* bg2_ptr = foe2.bg_stats.valid ? &foe2.bg_stats : nullptr;
+                    auto info2 = detail::filter_clusters_from_surfaces(
+                        result, surfaces, n_surfaces, foe2.v_dir, intr, nf_params, track_priors, bg2_ptr
+                    );
+                    int n_resc = 0;
+                    for (const auto& ci : info2) if (ci.track_rescued) ++n_resc;
+                    foe2.n_track_rescued = n_resc;
+                    return foe2;
                 }
             }
         }
     }
 
+    if (foe_smoother) {
+        foe_smoother->update(foe, tc, pred, false);
+    }
+    int n_resc = 0;
+    for (const auto& ci : info1) if (ci.track_rescued) ++n_resc;
+    foe.n_track_rescued = n_resc;
     result = std::move(pass1_res);
     return foe;
 }
@@ -835,10 +1354,21 @@ inline FoeEstimate joint_foe_and_filter(
     const FoeEstParams& foe_params = FoeEstParams(),
     const NormalFlowFilterParams& nf_params = NormalFlowFilterParams(),
     bool enable_joint_seg = true,
-    int joint_min_imo_cells = 120
+    int joint_min_imo_cells = 120,
+    FoeTemporalSmoother* foe_smoother = nullptr,
+    double tc = 0.0,
+    const double* cal_ts = nullptr,
+    const Vec3* cal_w = nullptr,
+    size_t n_imu = 0,
+    double lag_s = 0.0,
+    const std::vector<TrackPrior>* track_priors = nullptr,
+    const Mat3* dR_override = nullptr
 ) {
     const TimeSurface* arr[2] = {&pts.on, &pts.off};
-    return joint_foe_and_filter(result, arr, 2, intr, foe_params, nf_params, enable_joint_seg, joint_min_imo_cells);
+    return joint_foe_and_filter(
+        result, arr, 2, intr, foe_params, nf_params, enable_joint_seg, joint_min_imo_cells,
+        foe_smoother, tc, cal_ts, cal_w, n_imu, lag_s, track_priors, dR_override
+    );
 }
 
 inline FoeEstimate joint_foe_and_filter(
@@ -848,10 +1378,21 @@ inline FoeEstimate joint_foe_and_filter(
     const FoeEstParams& foe_params = FoeEstParams(),
     const NormalFlowFilterParams& nf_params = NormalFlowFilterParams(),
     bool enable_joint_seg = true,
-    int joint_min_imo_cells = 120
+    int joint_min_imo_cells = 120,
+    FoeTemporalSmoother* foe_smoother = nullptr,
+    double tc = 0.0,
+    const double* cal_ts = nullptr,
+    const Vec3* cal_w = nullptr,
+    size_t n_imu = 0,
+    double lag_s = 0.0,
+    const std::vector<TrackPrior>* track_priors = nullptr,
+    const Mat3* dR_override = nullptr
 ) {
     const TimeSurface* arr[1] = {&ts};
-    return joint_foe_and_filter(result, arr, 1, intr, foe_params, nf_params, enable_joint_seg, joint_min_imo_cells);
+    return joint_foe_and_filter(
+        result, arr, 1, intr, foe_params, nf_params, enable_joint_seg, joint_min_imo_cells,
+        foe_smoother, tc, cal_ts, cal_w, n_imu, lag_s, track_priors, dR_override
+    );
 }
 
 } // namespace evimo2

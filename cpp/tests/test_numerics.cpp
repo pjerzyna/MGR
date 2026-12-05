@@ -314,7 +314,9 @@ void test_python_reference(const std::string& data_dir) {
         xs.data(), ys.data(), te.data(), ev_p.data(), n_ev, tc, wlen, 2
     );
     DetectResult det_pol_v2 = det_pol;
-    FoeEstimate foe_pol = joint_foe_and_filter(det_pol_v2, pts, intr);
+    NormalFlowFilterParams legacy_sota_nf;
+    legacy_sota_nf.adaptive_thresholds = false;
+    FoeEstimate foe_pol = joint_foe_and_filter(det_pol_v2, pts, intr, FoeEstParams(), legacy_sota_nf);
 
     NpyArray npy_pfoe_v(data_dir + "/pol_foe_v_dir_raw.npy");
     NpyArray npy_pfoe_st(data_dir + "/pol_foe_stats.npy");
@@ -881,6 +883,244 @@ void test_dvs_sort_tracker() {
               << ", vy=" << last_tr.vy << " px/s, cmc=OK (OK)\n";
 }
 
+void test_foe_temporal_smoother_s2() {
+    std::cout << "[18/19] Testowanie czasowego wygładzania FOE na sferze S^2 (IMU dR + SLERP)... ";
+
+    Vec3 v_mid = slerp_s2(Vec3{1.0, 0.0, 0.0}, Vec3{0.0, 1.0, 0.0}, 0.5);
+    assert(std::abs(v_mid.x - std::sqrt(0.5)) < 1e-9 && std::abs(v_mid.y - std::sqrt(0.5)) < 1e-9);
+
+    FoeSmootherParams sp;
+    sp.alpha_min = 0.35;
+    sp.alpha_max = 0.75;
+    sp.reset_angle_deg = 55.0;
+    FoeTemporalSmoother sm(sp);
+
+    FoeEstimate obs0;
+    obs0.valid = true;
+    obs0.v_dir = Vec3{0.0, 0.0, 1.0};
+    obs0.inlier_frac = 0.90;
+    obs0.tile_coverage = 0.80;
+    obs0.n_vectors = 500;
+    auto p0 = sm.predict(1.00);
+    assert(!p0.has_pred);
+    sm.update(obs0, 1.00, p0, false);
+    assert(!obs0.smoothed && sm.has_state());
+
+    std::vector<double> imu_ts(301);
+    std::vector<Vec3> imu_w(301);
+    for (int i = 0; i <= 300; ++i) {
+        imu_ts[i] = 0.9 + 0.3 * (i / 300.0);
+        imu_w[i] = Vec3{0.0, 2.5, 0.0};
+    }
+    auto p1 = sm.predict(1.04, imu_ts.data(), imu_w.data(), imu_ts.size(), 0.0);
+    assert(p1.has_pred);
+    assert(std::abs(p1.v_pred.x - (-std::sin(0.1))) < 1e-4 && std::abs(p1.v_pred.z - std::cos(0.1)) < 1e-4);
+
+    FoeEstimate obs1;
+    obs1.valid = true;
+    double rad15 = 15.0 * M_PI / 180.0;
+    Vec3 noisy_v{std::sin(rad15), 0.0, std::cos(rad15)};
+    obs1.v_dir = noisy_v;
+    obs1.inlier_frac = 0.74;
+    obs1.tile_coverage = 0.80;
+    obs1.n_vectors = 500;
+    sm.update(obs1, 1.04, p1, false);
+    assert(obs1.smoothed && !obs1.coasted);
+    double ang_raw = std::acos(std::clamp(p1.v_pred.dot(noisy_v), -1.0, 1.0)) * 180.0 / M_PI;
+    double ang_sm = std::acos(std::clamp(p1.v_pred.dot(obs1.v_dir), -1.0, 1.0)) * 180.0 / M_PI;
+    assert(ang_sm < 0.55 * ang_raw);
+
+    // Nagły zwrot (-Z, >55 deg) -> natychmiastowy reset kierunku bez rozmazywania
+    auto p2 = sm.predict(1.08, imu_ts.data(), imu_w.data(), imu_ts.size(), 0.0);
+    FoeEstimate obs2 = obs1;
+    obs2.v_dir = Vec3{0.0, 0.0, -1.0};
+    obs2.inlier_frac = 0.88;
+    sm.update(obs2, 1.08, p2, false);
+    assert(!obs2.smoothed && std::abs(obs2.v_dir.z - (-1.0)) < 1e-9);
+
+    // ZUPT (stacjonarna kamera) -> reset stanu
+    auto p3 = sm.predict(1.12, imu_ts.data(), imu_w.data(), imu_ts.size(), 0.0);
+    sm.update(obs2, 1.12, p3, true);
+    assert(!obs2.valid && !sm.has_state());
+
+    std::cout << "ang_raw=" << std::fixed << std::setprecision(1) << ang_raw
+              << "->" << ang_sm << " deg, rev_snap=OK, zupt=OK (OK)\n";
+}
+
+void test_track_assisted_epipolar_gating() {
+    std::cout << "[19/19] Testowanie pętli zwrotnej M3->M2 (Track-Assisted Epipolar Gating)... ";
+
+    CameraIntrinsics intr;
+    intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
+    Vec3 v_cam{0.0, -1.0, 0.0}; // u_epi = [0, +1]
+
+    TimeSurface ts;
+    ts.W = 640; ts.H = 480; ts.Ws = 320; ts.Hs = 240; ts.wlen = 0.040;
+    ts.T.assign(320 * 240, 0.0f);
+    ts.valid.assign(320 * 240, 0);
+
+    // Klaster 1 (ślepa plamka: cos(60 deg)=0.50, viol=0)
+    for (int y = 50; y < 90; ++y)
+        for (int x = 50; x < 90; ++x) {
+            ts.T[y * 320 + x] = 0.125f * (0.866f * x + 0.500f * y);
+            ts.valid[y * 320 + x] = 1;
+        }
+    // Klaster 2 (statyczne tło obok pokrytego tracka #2: dot=+1.0)
+    for (int y = 120; y < 160; ++y)
+        for (int x = 120; x < 160; ++x) {
+            ts.T[y * 320 + x] = 0.125f * y;
+            ts.valid[y * 320 + x] = 1;
+        }
+    // Klaster 3 (wyraźny IMO pokrywający track #2: dot=-1.0)
+    for (int y = 120; y < 160; ++y)
+        for (int x = 165; x < 205; ++x) {
+            ts.T[y * 320 + x] = -0.125f * y;
+            ts.valid[y * 320 + x] = 1;
+        }
+
+    TrackerParams tp;
+    tp.min_hits = 2; tp.max_age = 3;
+    DvsSortTracker tracker(tp);
+    for (int k = 0; k < 2; ++k) {
+        std::vector<ClusterDetection> dets = {
+            ClusterDetection{1, 140.0, 140.0, 100.0, 100.0, 80.0, 80.0, 600, false, true},
+            ClusterDetection{2, 370.0, 280.0, 330.0, 240.0, 80.0, 80.0, 600, false, true},
+        };
+        tracker.step(dets, 1.0 + k * 0.04);
+    }
+    auto priors = tracker.predict_confirmed_priors(1.08);
+    assert(priors.size() == 2 && priors[0].epipolar_hits == 2 && priors[1].epipolar_hits == 2);
+
+    auto make_det = [&]() {
+        DetectResult d;
+        d.n_clusters = 3;
+        d.clusters = {
+            ClusterInfo{1, 100, 100, 179, 179, 500, 100, false, false},
+            ClusterInfo{2, 240, 240, 319, 319, 500, 100, false, false},
+            ClusterInfo{3, 330, 240, 409, 319, 500, 100, false, false},
+        };
+        d.is_imo.assign(3, true);
+        d.event_cluster = {1, 2, 3};
+        return d;
+    };
+
+    NormalFlowFilterParams nfp;
+    nfp.use_cluster_mask = false;
+
+    DetectResult d_nogate = make_det();
+    auto info_ng = filter_clusters_normal_flow(d_nogate, ts, v_cam, intr, nfp, nullptr);
+    assert(d_nogate.n_clusters == 1 && !info_ng[0].is_imo && !info_ng[1].is_imo && info_ng[2].is_imo);
+
+    DetectResult d_gated = make_det();
+    auto info_g = filter_clusters_normal_flow(d_gated, ts, v_cam, intr, nfp, &priors);
+    assert(d_gated.n_clusters == 2);
+    assert(info_g[0].is_imo && info_g[0].track_rescued && info_g[0].matched_track_id == 1);
+    assert(!info_g[1].is_imo);
+    assert(info_g[2].is_imo && !info_g[2].track_rescued && info_g[2].strong_imo);
+
+    // Twardy limit consec_rescues=2 -> zero FP lock-in!
+    std::vector<TrackPrior> exhausted = {TrackPrior{1, 140.0, 140.0, 100.0, 100.0, 80.0, 80.0, 4, 2, 2}};
+    DetectResult d_exp = make_det();
+    auto info_exp = filter_clusters_normal_flow(d_exp, ts, v_cam, intr, nfp, &exhausted);
+    assert(!info_exp[0].is_imo);
+
+    std::cout << "rescued_blindspot=OK, excl_covered=OK, zero_lockin=OK (OK)\n";
+}
+
+void test_adaptive_thresholds_and_foe_zone() {
+    std::cout << "[20/20] Testowanie adaptacyjnych progów statystycznych i strefy niepewności FOE... ";
+
+    CameraIntrinsics intr;
+    intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
+
+    // 1. Adaptacja do liczności próby (n_eff) i szumu tła (czyste vs zaszumione okno)
+    Vec3 v_lat{0.0, -1.0, 0.0};
+    TimeSurface ts;
+    ts.W = 640; ts.H = 480; ts.Ws = 320; ts.Hs = 240; ts.wlen = 0.040;
+    ts.T.assign(320 * 240, 0.0f);
+    ts.valid.assign(320 * 240, 0);
+    for (int y = 20; y < 28; ++y)
+        for (int x = 20; x < 28; ++x) {
+            ts.T[y * 320 + x] = 0.125f * (0.866f * x + 0.500f * y);
+            ts.valid[y * 320 + x] = 1;
+        }
+    for (int y = 100; y < 140; ++y)
+        for (int x = 100; x < 140; ++x) {
+            ts.T[y * 320 + x] = 0.125f * (0.866f * x + 0.500f * y);
+            ts.valid[y * 320 + x] = 1;
+        }
+
+    auto make_two = [&]() {
+        DetectResult d;
+        d.n_clusters = 2;
+        d.clusters = {
+            ClusterInfo{1, 40, 40, 55, 55, 100, 16, false, false},
+            ClusterInfo{2, 200, 200, 279, 279, 2000, 400, false, false},
+        };
+        d.is_imo.assign(2, true);
+        d.event_cluster = {1, 2};
+        return d;
+    };
+
+    BackgroundFlowStats bg_clean{true, 0.75, 0.22, 0.03, 5.0};
+    BackgroundFlowStats bg_noisy{true, 0.52, 0.36, 0.14, 14.0};
+    NormalFlowFilterParams nfp;
+    nfp.use_cluster_mask = false;
+    nfp.adaptive_thresholds = true;
+
+    DetectResult d_c = make_two(), d_n = make_two();
+    auto ic = filter_clusters_normal_flow(d_c, ts, v_lat, intr, nfp, nullptr, &bg_clean);
+    auto in = filter_clusters_normal_flow(d_n, ts, v_lat, intr, nfp, nullptr, &bg_noisy);
+
+    assert(ic[0].tau_viol_used > ic[1].tau_viol_used + 0.04);
+    assert(ic[0].tau_dot_used < ic[1].tau_dot_used - 0.05);
+    assert(in[1].tau_viol_used > ic[1].tau_viol_used + 0.10);
+    assert(in[1].tau_dot_used < ic[1].tau_dot_used - 0.15);
+
+    // 2. Strefa niepewności kątowej wokół FOE (+Z, FOE w (320, 240))
+    Vec3 v_fwd{0.0, 0.0, 1.0};
+    TimeSurface ts2;
+    ts2.W = 640; ts2.H = 480; ts2.Ws = 320; ts2.Hs = 240; ts2.wlen = 0.040;
+    ts2.T.assign(320 * 240, 0.0f);
+    ts2.valid.assign(320 * 240, 0);
+    for (int y = 110; y < 130; ++y) {
+        for (int x = 205; x < 225; ++x) {
+            ts2.T[y * 320 + x] = 0.125f * (-0.25f * x + 0.968f * y);
+            ts2.valid[y * 320 + x] = 1;
+        }
+        for (int x = 270; x < 295; ++x) {
+            ts2.T[y * 320 + x] = 0.125f * (-0.80f * x + 0.600f * y);
+            ts2.valid[y * 320 + x] = 1;
+        }
+    }
+    auto make_foe_two = [&]() {
+        DetectResult d;
+        d.n_clusters = 2;
+        d.clusters = {
+            ClusterInfo{1, 410, 220, 449, 259, 400, 100, false, false},
+            ClusterInfo{2, 540, 220, 589, 259, 400, 100, false, false},
+        };
+        d.is_imo.assign(2, true);
+        d.event_cluster = {1, 2};
+        return d;
+    };
+
+    BackgroundFlowStats bg_foe{true, 0.68, 0.25, 0.05, 11.0};
+    NormalFlowFilterParams nfp_fix = nfp;
+    nfp_fix.adaptive_thresholds = false;
+    DetectResult df = make_foe_two(), dz = make_foe_two();
+    auto i_fix = filter_clusters_normal_flow(df, ts2, v_fwd, intr, nfp_fix);
+    auto i_zon = filter_clusters_normal_flow(dz, ts2, v_fwd, intr, nfp, nullptr, &bg_foe);
+
+    assert(i_fix[0].viol_frac > 0.90);
+    assert(i_zon[0].viol_frac < 0.20);
+    assert(i_zon[1].viol_frac > 0.95 && i_zon[1].is_imo);
+
+    std::cout << "tau_viol(small/big)=" << std::fixed << std::setprecision(2)
+              << ic[0].tau_viol_used << "/" << ic[1].tau_viol_used
+              << ", foe_zone_viol=" << i_fix[0].viol_frac << "->" << i_zon[0].viol_frac << " (OK)\n";
+}
+
 int main(int argc, char** argv) {
     std::cout << "============================================================\n";
     std::cout << "      TESTY JEDNOSTKOWE I WALIDACJA NUMERYCZNA C++ (EVIMO2) \n";
@@ -905,6 +1145,9 @@ int main(int argc, char** argv) {
     test_sobel_hessian_planarity_filter();
     test_auto_imu_lag_sync();
     test_dvs_sort_tracker();
+    test_foe_temporal_smoother_s2();
+    test_track_assisted_epipolar_gating();
+    test_adaptive_thresholds_and_foe_zone();
 
     std::cout << "============================================================\n";
     std::cout << "           WSZYSTKIE TESTY ZAKOŃCZONE SUKCESEM!             \n";

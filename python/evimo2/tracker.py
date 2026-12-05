@@ -12,12 +12,14 @@ Zaprojektowany specjalnie pod kamery zdarzeniowe DVS i fuzję z IMU (ZERO zależ
   * Histereza narodzin (`min_hits = 2`) z natychmiastowym potwierdzeniem dużych klastrów (`instant_confirm_events`)
     — wycina pojedyncze 1-klatkowe migotania FP bez gubienia nagłych impulsywnych IMO.
 """
+import copy
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
-from .geometry import rodrigues_batch
+from .epipolar import TrackPrior
+from .rotcomp import integrate_delta_rotation
 
 
 @dataclass
@@ -31,6 +33,8 @@ class ClusterDetection:
     w: float
     h: float
     n_events: int
+    epipolar_rescued: bool = False
+    epipolar_strong: bool = False
 
 
 @dataclass
@@ -59,6 +63,8 @@ class TrackedObject:
     age: int
     time_since_update: int
     confirmed: bool
+    epipolar_hits: int = 0
+    consec_rescues: int = 0
 
 
 def compute_iou(b1: Tuple[float, float, float, float], b2: Tuple[float, float, float, float]) -> float:
@@ -142,39 +148,21 @@ def hungarian_assignment(cost_matrix: np.ndarray) -> List[Tuple[int, int]]:
     return pairs
 
 
-def integrate_delta_rotation(
-    t_prev: float,
-    t_curr: float,
-    cal_ts: np.ndarray,
-    cal_w: np.ndarray,
-    lag_s: float = 0.0,
-) -> np.ndarray:
-    """Macierz obrotu dR = R_wc(t_curr)^T R_wc(t_prev) do kompensacji rotacji kamery (IMU-CMC)."""
-    dt = float(t_curr - t_prev)
-    if dt <= 1e-5 or dt > 0.5 or len(cal_ts) == 0:
-        return np.eye(3, dtype=np.float64)
-    n_steps = max(2, int(round(dt / 0.002)))
-    g = np.linspace(t_prev, t_curr, n_steps + 1)
-    mids = 0.5 * (g[:-1] + g[1:]) + lag_s
-    om = np.column_stack([np.interp(mids, cal_ts, cal_w[:, c]) for c in range(3)])
-    steps = rodrigues_batch(om * np.diff(g)[:, None])
-    R_prev_to_curr = np.eye(3, dtype=np.float64)
-    for k in range(n_steps):
-        R_prev_to_curr = R_prev_to_curr @ steps[k]
-    return R_prev_to_curr.T
-
-
 def extract_cluster_detections(
     xs: np.ndarray,
     ys: np.ndarray,
     pred_mask: np.ndarray,
     event_cluster: np.ndarray,
     min_events: int = 10,
+    rescued_cids: Optional[Set[int]] = None,
+    strong_cids: Optional[Set[int]] = None,
 ) -> List[ClusterDetection]:
     """Wyznacza detekcje klastrów (centroid ważony zdarzeniami + ciasny bbox) z wyniku Modułu I/II."""
     active_mask = np.asarray(pred_mask, dtype=bool) & (np.asarray(event_cluster) > 0)
     if not active_mask.any():
         return []
+    resc = rescued_cids if rescued_cids is not None else set()
+    strong = strong_cids if strong_cids is not None else set()
     cids = sorted(int(c) for c in np.unique(event_cluster[active_mask]))
     dets: List[ClusterDetection] = []
     for cid in cids:
@@ -189,7 +177,14 @@ def extract_cluster_detections(
         cx, cy = float(xk.mean()), float(yk.mean())
         w = max(x1 - x0, 4.0)
         h = max(y1 - y0, 4.0)
-        dets.append(ClusterDetection(cid=cid, cx=cx, cy=cy, x0=x0, y0=y0, w=w, h=h, n_events=nev))
+        dets.append(
+            ClusterDetection(
+                cid=cid, cx=cx, cy=cy, x0=x0, y0=y0, w=w, h=h,
+                n_events=nev,
+                epipolar_rescued=(cid in resc),
+                epipolar_strong=(cid in strong),
+            )
+        )
     return dets
 
 
@@ -219,6 +214,9 @@ class _KalmanTrack:
 
         self.age = 1
         self.hits = 1
+        self.intrinsic_hits = 0 if det.epipolar_rescued else 1
+        self.epipolar_hits = 1 if (not det.epipolar_rescued and det.epipolar_strong) else 0
+        self.consec_rescues = 1 if det.epipolar_rescued else 0
         self.time_since_update = 0
         self.last_events = int(det.n_events)
 
@@ -318,6 +316,13 @@ class _KalmanTrack:
         self.ph = (1.0 - kh) * (1.0 - kh) * self.ph + kh * kh * r_sz
 
         self.hits += 1
+        if det.epipolar_rescued:
+            self.consec_rescues += 1
+        else:
+            self.intrinsic_hits += 1
+            if det.epipolar_strong:
+                self.epipolar_hits += 1
+                self.consec_rescues = 0
         self.time_since_update = 0
         self.last_events = int(det.n_events)
         self.matched_cid = det.cid
@@ -338,10 +343,54 @@ class DvsSortTracker:
         self._last_t = None
 
     def _is_confirmed(self, tr: _KalmanTrack) -> bool:
+        if tr.intrinsic_hits <= 0:
+            return False
         p = self.params
         return (tr.hits >= p.min_hits) or (
             p.instant_confirm_events > 0 and tr.last_events >= p.instant_confirm_events
         )
+
+    def predict_confirmed_priors(
+        self,
+        t_curr: float,
+        intr: Optional[Dict[str, float]] = None,
+        cal_ts: Optional[np.ndarray] = None,
+        cal_w: Optional[np.ndarray] = None,
+        lag_s: float = 0.0,
+        dR_override: Optional[np.ndarray] = None,
+    ) -> List[TrackPrior]:
+        """Niemutująca predykcja potwierdzonych ścieżek do t_curr (pętla zwrotna M3 -> M2)."""
+        if self._last_t is None or not self._tracks:
+            return []
+        raw_dt = float(t_curr - self._last_t)
+        if raw_dt <= 0.0 or raw_dt > self.params.max_dt_s:
+            return []
+
+        dR = dR_override
+        if dR is None and cal_ts is not None and cal_w is not None and len(cal_ts) > 0:
+            dR = integrate_delta_rotation(self._last_t, t_curr, cal_ts, cal_w, lag_s)
+
+        priors: List[TrackPrior] = []
+        for tr in self._tracks:
+            if not self._is_confirmed(tr):
+                continue
+            tr_p = copy.copy(tr)
+            tr_p.predict(raw_dt, dR=dR, intr=intr)
+            priors.append(
+                TrackPrior(
+                    track_id=tr_p.id,
+                    cx=tr_p.cx,
+                    cy=tr_p.cy,
+                    x0=tr_p.cx - 0.5 * tr_p.w,
+                    y0=tr_p.cy - 0.5 * tr_p.h,
+                    w=tr_p.w,
+                    h=tr_p.h,
+                    hits=tr_p.hits,
+                    epipolar_hits=tr_p.epipolar_hits,
+                    consec_rescues=tr_p.consec_rescues,
+                )
+            )
+        return priors
 
     def step(
         self,
@@ -440,6 +489,8 @@ class DvsSortTracker:
                         age=tr.age,
                         time_since_update=tr.time_since_update,
                         confirmed=True,
+                        epipolar_hits=tr.epipolar_hits,
+                        consec_rescues=tr.consec_rescues,
                     )
                 )
 

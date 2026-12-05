@@ -55,6 +55,9 @@ struct AppArgs {
     double nf_max_mean_dot = 0.37;       // Max średni iloczyn n . u_epi dla IMO (tło ma E=2/pi ≈ 0.637)
     int irls_iters = 2;                  // Liczba iteracji Cauchy-IRLS w estymacji FOE (0 = 1-pass)
     bool use_joint_seg = true;           // Naprzemienny 2. przebieg Joint Segmentation (wykluczanie potwierdzonych IMO)
+    bool use_foe_smooth = true;          // Czasowe wygładzanie FOE na sferze S^2 (SLERP + IMU dR)
+    bool use_track_gate = true;          // Pętla zwrotna Moduł III -> Moduł II (Track-Assisted Epipolar Gating)
+    bool use_adaptive_nf = true;         // Statystycznie adaptacyjne progi + strefa niepewności wokół FOE
     bool has_vcam_override = false;
     Vec3 vcam_override{0.0, 0.0, 0.0};
 
@@ -103,6 +106,12 @@ static bool parse_args(int argc, char** argv, AppArgs& a) {
         else if (s == "--irls-iters" && need(1)) a.irls_iters = std::atoi(argv[++i]);
         else if (s == "--no-joint-seg") a.use_joint_seg = false;
         else if (s == "--joint-seg") a.use_joint_seg = true;
+        else if (s == "--foe-smooth") a.use_foe_smooth = true;
+        else if (s == "--no-foe-smooth") a.use_foe_smooth = false;
+        else if (s == "--track-gate") a.use_track_gate = true;
+        else if (s == "--no-track-gate") a.use_track_gate = false;
+        else if (s == "--adaptive-nf") a.use_adaptive_nf = true;
+        else if (s == "--no-adaptive-nf") a.use_adaptive_nf = false;
         else if (s == "--track") a.use_track = true;
         else if (s == "--no-track") a.use_track = false;
         else if (s == "--track-min-hits" && need(1)) a.track_min_hits = std::atoi(argv[++i]);
@@ -193,6 +202,9 @@ int main(int argc, char** argv) {
                   << "  --nf-max-dot F  Max średni rzut n.u_epi dla IMO (domyślnie 0.37)\n"
                   << "  --irls-iters N  Iteracje Cauchy-IRLS w estymacji FOE (domyślnie 2, 0=1-pass)\n"
                   << "  --no-joint-seg  Wyłącz 2. przebieg Joint Segmentation (wykluczanie potwierdzonych IMO)\n"
+                  << "  --no-foe-smooth Wyłącz czasowe wygładzanie FOE na sferze S^2 z kompensacją IMU\n"
+                  << "  --no-track-gate Wyłącz pętlę zwrotną Moduł III -> Moduł II (Track-Assisted Gating)\n"
+                  << "  --no-adaptive-nf Wyłącz adaptacyjne progi statystyczne + strefę FOE (sztywne 0.12/0.37)\n"
                   << "  --epipolar-min-speed V Min. prędkość kamery w trybie oracle (domyślnie 0.05)\n"
                   << "  --vcam VX VY VZ Wymuszenie wektora prędkości kamery w m/s\n"
                   << "  --out DIR       Katalog wyjściowy wyników numerycznych\n"
@@ -412,7 +424,12 @@ int main(int argc, char** argv) {
                   << ", mdot<" << a.nf_max_mean_dot;
         if (a.has_vcam_override) std::cout << " [v_cam override]";
         else if (a.foe_source == "oracle") std::cout << (has_cam_vel ? " [ORACLE GT v_cam]" : " [oracle: no data]");
-        else std::cout << " [SELF-CONTAINED IRLS=" << a.irls_iters << (a.use_joint_seg ? "+JointSeg" : "") << " bez GT!]";
+        else std::cout << " [SELF-CONTAINED IRLS=" << a.irls_iters
+                       << (a.use_joint_seg ? "+JointSeg" : "")
+                       << (a.use_foe_smooth ? "+S2Smooth" : "")
+                       << (a.use_adaptive_nf ? "+AdaptNF" : "")
+                       << ((a.use_track && a.use_track_gate) ? "+M3Gate" : "")
+                       << " bez GT!]";
     }
     std::cout << " | Polaryzacja: " << (a.use_polarity ? "ON/OFF Dual-Channel" : "Wyłączona (agnostyczna)");
     std::cout << " | LUT: " << (a.use_lut ? "Włączona (O(1))" : "Wyłączona (8 iters)");
@@ -455,12 +472,16 @@ int main(int argc, char** argv) {
     size_t processed_events = 0;
     int processed_windows = 0;
     int joint_refined_windows = 0;
+    int foe_smoothed_windows = 0;
+    int foe_coasted_windows = 0;
+    int total_track_rescued = 0;
 
     TrackerParams tr_params;
     tr_params.min_hits = a.track_min_hits;
     tr_params.max_age = a.track_max_age;
     tr_params.instant_confirm_events = a.track_instant_events;
     DvsSortTracker tracker(tr_params);
+    FoeTemporalSmoother foe_smoother;
 
     // Tablica LUT została zainicjalizowana przed opcjonalną synchronizacją Auto-Lag powyżej.
 
@@ -554,13 +575,32 @@ int main(int argc, char** argv) {
 
         double d_epi = 0.0;
         bool win_joint_refined = false;
+        bool win_foe_smoothed = false;
+        bool win_foe_coasted = false;
+        int win_track_rescued = 0;
         if (a.epipolar) {
             auto t_epi_0 = std::chrono::high_resolution_clock::now();
             NormalFlowFilterParams nf_params;
             nf_params.min_speed = a.epipolar_min_speed;
             nf_params.min_viol_frac = a.nf_min_viol_frac;
             nf_params.max_mean_dot = a.nf_max_mean_dot;
+            nf_params.adaptive_thresholds = a.use_adaptive_nf;
             nf_params.enabled = true;
+
+            // Pętla zwrotna Moduł III -> Moduł II: niemutująca predykcja potwierdzonych ścieżek
+            std::vector<TrackPrior> track_priors;
+            const std::vector<TrackPrior>* priors_ptr = nullptr;
+            if (a.use_track && a.use_track_gate) {
+                track_priors = tracker.predict_confirmed_priors(
+                    tc, &intr,
+                    a.no_comp ? nullptr : imu_ts.data(),
+                    a.no_comp ? nullptr : cal_w.data(),
+                    a.no_comp ? 0 : n_imu, lag_s
+                );
+                if (!track_priors.empty()) {
+                    priors_ptr = &track_priors;
+                }
+            }
 
             if (a.has_vcam_override || a.foe_source == "oracle") {
                 Vec3 v_cam{0.0, 0.0, 0.0};
@@ -581,36 +621,58 @@ int main(int argc, char** argv) {
                     foe_ready = (v_cam.norm() >= a.epipolar_min_speed);
                 }
                 if (foe_ready) {
+                    std::vector<ClusterCheiralityInfo> cinfo;
                     if (a.use_polarity) {
                         PolarityTimeSurface pts = build_polarity_time_surfaces(
                             xs.data(), ys.data(), te.data(), pol.data(), n, tc, win_wlen, 2
                         );
-                        filter_clusters_normal_flow(res, pts, v_cam, intr, nf_params);
+                        cinfo = filter_clusters_normal_flow(res, pts, v_cam, intr, nf_params, priors_ptr);
                     } else {
                         TimeSurface ts = build_time_surface(xs.data(), ys.data(), te.data(), n, tc, win_wlen, 2);
-                        filter_clusters_normal_flow(res, ts, v_cam, intr, nf_params);
+                        cinfo = filter_clusters_normal_flow(res, ts, v_cam, intr, nf_params, priors_ptr);
                     }
+                    for (const auto& ci : cinfo) if (ci.track_rescued) ++win_track_rescued;
                 }
             } else {
-                // DOMYŚLNY TRYB AUTONOMICZNY (SOTA: Dual-Channel ON/OFF + Cauchy-IRLS + Joint Segmentation + IMU ZUPT, ZERO GT!)
+                // DOMYŚLNY TRYB AUTONOMICZNY (SOTA: ON/OFF + Cauchy-IRLS + JointSeg + S^2 FOE Smooth + M3->M2 Gate + ZUPT, ZERO GT!)
                 if (!imu_is_stationary(imu_ts.data(), cal_w.data(), raw_acc.data(), n_imu, tc)) {
                     FoeEstParams foe_params;
                     foe_params.irls_iters = a.irls_iters;
                     FoeEstimate foe_est;
+                    FoeTemporalSmoother* sm_ptr = a.use_foe_smooth ? &foe_smoother : nullptr;
+                    const double* sm_imu_ts = a.no_comp ? nullptr : imu_ts.data();
+                    const Vec3* sm_cal_w = a.no_comp ? nullptr : cal_w.data();
+                    size_t sm_n_imu = a.no_comp ? 0 : n_imu;
+
                     if (a.use_polarity) {
                         PolarityTimeSurface pts = build_polarity_time_surfaces(
                             xs.data(), ys.data(), te.data(), pol.data(), n, tc, win_wlen, 2
                         );
                         if (!pts.empty()) {
-                            foe_est = joint_foe_and_filter(res, pts, intr, foe_params, nf_params, a.use_joint_seg);
+                            foe_est = joint_foe_and_filter(
+                                res, pts, intr, foe_params, nf_params, a.use_joint_seg, 120,
+                                sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s, priors_ptr
+                            );
+                        } else if (sm_ptr) {
+                            sm_ptr->reset();
                         }
                     } else {
                         TimeSurface ts = build_time_surface(xs.data(), ys.data(), te.data(), n, tc, win_wlen, 2);
                         if (!ts.empty()) {
-                            foe_est = joint_foe_and_filter(res, ts, intr, foe_params, nf_params, a.use_joint_seg);
+                            foe_est = joint_foe_and_filter(
+                                res, ts, intr, foe_params, nf_params, a.use_joint_seg, 120,
+                                sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s, priors_ptr
+                            );
+                        } else if (sm_ptr) {
+                            sm_ptr->reset();
                         }
                     }
                     win_joint_refined = foe_est.joint_refined;
+                    win_foe_smoothed = foe_est.smoothed;
+                    win_foe_coasted = foe_est.coasted;
+                    win_track_rescued = foe_est.n_track_rescued;
+                } else if (a.use_foe_smooth) {
+                    foe_smoother.reset();
                 }
             }
             auto t_epi_1 = std::chrono::high_resolution_clock::now();
@@ -657,6 +719,9 @@ int main(int argc, char** argv) {
             processed_events += n;
             ++processed_windows;
             if (win_joint_refined) ++joint_refined_windows;
+            if (win_foe_smoothed) ++foe_smoothed_windows;
+            if (win_foe_coasted) ++foe_coasted_windows;
+            total_track_rescued += win_track_rescued;
         }
 
         std::cout << std::setw(6)  << (is_warmup ? "warm" : std::to_string(processed_windows))
@@ -791,7 +856,12 @@ int main(int argc, char** argv) {
     std::cout << ")\n";
     if (a.use_track) {
         std::cout << "  Tracker DVS-SORT (M3)    : wycięto " << total_suppressed_flicker
-                  << " migotań 1-klatkowych, aktywnych ścieżek (suma): " << total_tracked_objects << "\n";
+                  << " migotań 1-klatkowych, aktywnych ścieżek (suma): " << total_tracked_objects
+                  << ", podtrzymań bramki M3->M2: " << total_track_rescued << "\n";
+    }
+    if (a.epipolar && a.use_foe_smooth) {
+        std::cout << "  Wygładzanie FOE (S^2)    : wygładzone okna: " << foe_smoothed_windows
+                  << " (w tym coasting: " << foe_coasted_windows << ")\n";
     }
 
     double total_simulated_s = 0.0;
@@ -852,6 +922,12 @@ int main(int argc, char** argv) {
                << "  \"irls_iters\": " << a.irls_iters << ",\n"
                << "  \"joint_seg\": " << (a.use_joint_seg ? "true" : "false") << ",\n"
                << "  \"joint_refined_windows\": " << joint_refined_windows << ",\n"
+               << "  \"foe_smooth\": " << (a.use_foe_smooth ? "true" : "false") << ",\n"
+               << "  \"foe_smoothed_windows\": " << foe_smoothed_windows << ",\n"
+               << "  \"foe_coasted_windows\": " << foe_coasted_windows << ",\n"
+               << "  \"track_gate\": " << (a.use_track_gate ? "true" : "false") << ",\n"
+               << "  \"adaptive_nf\": " << (a.use_adaptive_nf ? "true" : "false") << ",\n"
+               << "  \"track_rescued_clusters\": " << total_track_rescued << ",\n"
                << "  \"epipolar_min_speed\": " << a.epipolar_min_speed << ",\n"
                << "  \"processed_windows\": " << processed_windows << ",\n"
                << "  \"processed_events\": " << processed_events << ",\n"

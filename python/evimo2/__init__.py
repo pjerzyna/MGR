@@ -11,6 +11,11 @@ from .detector import (
     residual_map,
 )
 from .epipolar import (
+    BackgroundFlowStats,
+    FoePrediction,
+    FoeSmootherParams,
+    FoeTemporalSmoother,
+    TrackPrior,
     build_polarity_time_surfaces,
     build_time_surface,
     cluster_normal_flow_cheirality,
@@ -19,6 +24,7 @@ from .epipolar import (
     estimate_foe_normal_flow,
     filter_clusters_normal_flow,
     imu_is_stationary,
+    slerp_s2,
 )
 from .geometry import UndistortLUT, nlerp, rodrigues_batch, undistort
 from .kinematics import CLASSES, kinematics, world_pose, load_tracks, pose_series
@@ -87,6 +93,12 @@ __all__ = [
     "detect_imo_v2",
     "epipolar_direction",
     "estimate_foe_normal_flow",
+    "BackgroundFlowStats",
+    "FoePrediction",
+    "FoeSmootherParams",
+    "FoeTemporalSmoother",
+    "TrackPrior",
+    "slerp_s2",
     "imu_is_stationary",
     "filter_clusters_normal_flow",
     "ClusterDetection",

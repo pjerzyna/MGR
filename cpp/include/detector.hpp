@@ -30,6 +30,8 @@ struct ClusterInfo {
     int y_max = -1;
     int event_count = 0;
     int cell_count = 0;
+    bool epipolar_rescued = false;  // True = podtrzymany przez Track-Assisted Epipolar Gating (M3 -> M2)
+    bool epipolar_strong = false;   // True = silne naruszenie cheiralności (viol>=0.25 lub dot<0.20, jak JointSeg)
 };
 
 struct DetectResult {

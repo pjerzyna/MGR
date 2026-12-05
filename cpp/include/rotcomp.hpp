@@ -185,6 +185,25 @@ inline Vec3 interp_vec3(double t_query, const double* ts, const Vec3* vals, size
     return vals[idx0] * (1.0 - a) + vals[idx1] * a;
 }
 
+// Macierz obrotu dR = R_wc(t_curr)^T * R_wc(t_prev) do kompensacji rotacji między oknami (IMU-CMC / FOE).
+inline Mat3 integrate_delta_rotation(double t_prev, double t_curr,
+                                     const double* cal_ts, const Vec3* cal_w, size_t n_imu,
+                                     double lag_s = 0.0) {
+    double dt = t_curr - t_prev;
+    if (dt <= 1e-5 || dt > 0.5 || n_imu == 0 || !cal_ts || !cal_w) {
+        return Mat3::identity();
+    }
+    int n_steps = std::max(2, static_cast<int>(std::round(dt / 0.002)));
+    double step_dt = dt / static_cast<double>(n_steps);
+    Mat3 R_prev_to_curr = Mat3::identity();
+    for (int k = 0; k < n_steps; ++k) {
+        double t_mid = t_prev + (static_cast<double>(k) + 0.5) * step_dt + lag_s;
+        Vec3 om = interp_vec3(t_mid, cal_ts, cal_w, n_imu);
+        R_prev_to_curr = R_prev_to_curr * rodrigues(om * step_dt);
+    }
+    return R_prev_to_curr.transpose();
+}
+
 // Przygotowanie okna zdarzeń: wycięcie z bufora czasowego, odwrócenie dystorsji i budowa siatki całkowania
 template <typename TimeIterator, typename XIterator, typename YIterator, typename PolIterator>
 inline EventWindow prep_window(double tc, double wlen,

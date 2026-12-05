@@ -11,18 +11,21 @@
 #include "camera.hpp"
 #include "rotcomp.hpp"
 #include "detector.hpp"
+#include "epipolar.hpp"
 
 namespace evimo2 {
 
 struct ClusterDetection {
     int cid = 0;
-    double cx = 0.0;        // Centroid ważony zdarzeniami klastra [px]
+    double cx = 0.0;              // Centroid ważony zdarzeniami klastra [px]
     double cy = 0.0;
-    double x0 = 0.0;        // Ciasny bbox zdarzeń [x0, y0, w, h]
+    double x0 = 0.0;              // Ciasny bbox zdarzeń [x0, y0, w, h]
     double y0 = 0.0;
     double w = 4.0;
     double h = 4.0;
     int n_events = 0;
+    bool epipolar_rescued = false; // True = podtrzymany przez Track-Assisted Epipolar Gating (M3 -> M2)
+    bool epipolar_strong = false;  // True = silne naruszenie cheiralności (viol>=0.25 lub dot<0.20)
 };
 
 struct TrackerParams {
@@ -47,6 +50,8 @@ struct TrackedObject {
     int age = 0;
     int time_since_update = 0;
     bool confirmed = false;
+    int epipolar_hits = 0;
+    int consec_rescues = 0;
 };
 
 struct TrackStepResult {
@@ -151,25 +156,6 @@ inline std::vector<std::pair<int, int>> hungarian_assignment(
     return pairs;
 }
 
-// Macierz obrotu dR = R_wc(t_curr)^T * R_wc(t_prev) do kompensacji rotacji kamery (IMU-CMC).
-inline Mat3 integrate_delta_rotation(double t_prev, double t_curr,
-                                     const double* cal_ts, const Vec3* cal_w, size_t n_imu,
-                                     double lag_s = 0.0) {
-    double dt = t_curr - t_prev;
-    if (dt <= 1e-5 || dt > 0.5 || n_imu == 0 || !cal_ts || !cal_w) {
-        return Mat3::identity();
-    }
-    int n_steps = std::max(2, static_cast<int>(std::round(dt / 0.002)));
-    double step_dt = dt / static_cast<double>(n_steps);
-    Mat3 R_prev_to_curr = Mat3::identity();
-    for (int k = 0; k < n_steps; ++k) {
-        double t_mid = t_prev + (static_cast<double>(k) + 0.5) * step_dt + lag_s;
-        Vec3 om = interp_vec3(t_mid, cal_ts, cal_w, n_imu);
-        R_prev_to_curr = R_prev_to_curr * rodrigues(om * step_dt);
-    }
-    return R_prev_to_curr.transpose();
-}
-
 // Ekstrakcja detekcji klastrów (centroid ważony zdarzeniami + ciasny bbox) w 1 przebiegu O(N) bez hashowania.
 inline std::vector<ClusterDetection> extract_cluster_detections(
     const float* xs, const float* ys, size_t n,
@@ -188,6 +174,15 @@ inline std::vector<ClusterDetection> extract_cluster_detections(
         }
     }
     if (max_cid <= 0) return {};
+
+    std::vector<uint8_t> rescued_by_cid(static_cast<size_t>(max_cid) + 1, 0);
+    std::vector<uint8_t> strong_by_cid(static_cast<size_t>(max_cid) + 1, 0);
+    for (const auto& cl : res.clusters) {
+        if (cl.id > 0 && cl.id <= max_cid) {
+            if (cl.epipolar_rescued) rescued_by_cid[static_cast<size_t>(cl.id)] = 1;
+            if (cl.epipolar_strong)  strong_by_cid[static_cast<size_t>(cl.id)] = 1;
+        }
+    }
 
     struct Accum {
         double sx = 0.0, sy = 0.0;
@@ -225,6 +220,8 @@ inline std::vector<ClusterDetection> extract_cluster_detections(
         d.w = std::max(static_cast<double>(a.x1 - a.x0), 4.0);
         d.h = std::max(static_cast<double>(a.y1 - a.y0), 4.0);
         d.n_events = a.cnt;
+        d.epipolar_rescued = (rescued_by_cid[static_cast<size_t>(cid)] != 0);
+        d.epipolar_strong = (strong_by_cid[static_cast<size_t>(cid)] != 0);
         dets.push_back(d);
     }
     return dets;
@@ -239,6 +236,52 @@ public:
         next_id_ = 1;
         has_last_t_ = false;
         last_t_ = 0.0;
+    }
+
+    // Niemutująca predykcja potwierdzonych ścieżek do chwili t_curr (pętla zwrotna M3 -> M2: Track-Assisted Gating)
+    std::vector<TrackPrior> predict_confirmed_priors(
+        double t_curr,
+        const CameraIntrinsics* intr = nullptr,
+        const double* cal_ts = nullptr,
+        const Vec3* cal_w = nullptr,
+        size_t n_imu = 0,
+        double lag_s = 0.0,
+        const Mat3* dR_override = nullptr) const
+    {
+        std::vector<TrackPrior> priors;
+        if (!has_last_t_ || tracks_.empty()) return priors;
+
+        double raw_dt = t_curr - last_t_;
+        if (raw_dt <= 0.0 || raw_dt > params_.max_dt_s) {
+            return priors;
+        }
+
+        bool has_dR = (dR_override != nullptr);
+        Mat3 dR = has_dR ? (*dR_override) : Mat3::identity();
+        if (!has_dR && cal_ts && cal_w && n_imu > 0) {
+            dR = integrate_delta_rotation(last_t_, t_curr, cal_ts, cal_w, n_imu, lag_s);
+            has_dR = true;
+        }
+
+        priors.reserve(tracks_.size());
+        for (const auto& tr : tracks_) {
+            if (!is_confirmed(tr)) continue;
+            KalmanTrack tr_p = tr;
+            tr_p.predict(raw_dt, has_dR ? &dR : nullptr, intr);
+            TrackPrior tp;
+            tp.track_id = tr_p.id;
+            tp.cx = tr_p.cx;
+            tp.cy = tr_p.cy;
+            tp.x0 = tr_p.cx - 0.5 * tr_p.w;
+            tp.y0 = tr_p.cy - 0.5 * tr_p.h;
+            tp.w = tr_p.w;
+            tp.h = tr_p.h;
+            tp.hits = tr_p.hits;
+            tp.epipolar_hits = tr_p.epipolar_hits;
+            tp.consec_rescues = tr_p.consec_rescues;
+            priors.push_back(tp);
+        }
+        return priors;
     }
 
     TrackStepResult step(const std::vector<ClusterDetection>& raw_dets,
@@ -363,6 +406,8 @@ public:
             obj.age = tr.age;
             obj.time_since_update = tr.time_since_update;
             obj.confirmed = true;
+            obj.epipolar_hits = tr.epipolar_hits;
+            obj.consec_rescues = tr.consec_rescues;
             out.tracks.push_back(obj);
         }
         return out;
@@ -429,6 +474,9 @@ private:
         double h = 4.0, ph = 25.0;
         int age = 1;
         int hits = 1;
+        int intrinsic_hits = 1;
+        int epipolar_hits = 0;
+        int consec_rescues = 0;
         int time_since_update = 0;
         int last_events = 0;
 
@@ -436,6 +484,9 @@ private:
             : id(track_id), matched_cid(det.cid),
               cx(det.cx), cy(det.cy),
               w(std::max(det.w, 4.0)), h(std::max(det.h, 4.0)),
+              intrinsic_hits(det.epipolar_rescued ? 0 : 1),
+              epipolar_hits((!det.epipolar_rescued && det.epipolar_strong) ? 1 : 0),
+              consec_rescues(det.epipolar_rescued ? 1 : 0),
               last_events(det.n_events) {}
 
         void predict(double dt, const Mat3* dR, const CameraIntrinsics* intr) {
@@ -517,6 +568,15 @@ private:
             ph = (1.0 - kh) * (1.0 - kh) * ph + kh * kh * r_sz;
 
             hits += 1;
+            if (det.epipolar_rescued) {
+                consec_rescues += 1;
+            } else {
+                intrinsic_hits += 1;
+                if (det.epipolar_strong) {
+                    epipolar_hits += 1;
+                    consec_rescues = 0;
+                }
+            }
             time_since_update = 0;
             last_events = det.n_events;
             matched_cid = det.cid;
@@ -524,6 +584,7 @@ private:
     };
 
     bool is_confirmed(const KalmanTrack& tr) const {
+        if (tr.intrinsic_hits <= 0) return false;
         return (tr.hits >= params_.min_hits) ||
                (params_.instant_confirm_events > 0 && tr.last_events >= params_.instant_confirm_events);
     }

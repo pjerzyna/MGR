@@ -102,6 +102,28 @@ def generate_adaptive_windows(
     return windows
 
 
+def integrate_delta_rotation(
+    t_prev: float,
+    t_curr: float,
+    cal_ts: np.ndarray,
+    cal_w: np.ndarray,
+    lag_s: float = 0.0,
+) -> np.ndarray:
+    """Macierz obrotu dR = R_wc(t_curr)^T R_wc(t_prev) do kompensacji rotacji między oknami (IMU-CMC / FOE)."""
+    dt = float(t_curr - t_prev)
+    if dt <= 1e-5 or dt > 0.5 or len(cal_ts) == 0:
+        return np.eye(3, dtype=np.float64)
+    n_steps = max(2, int(round(dt / 0.002)))
+    g = np.linspace(t_prev, t_curr, n_steps + 1)
+    mids = 0.5 * (g[:-1] + g[1:]) + lag_s
+    om = np.column_stack([np.interp(mids, cal_ts, cal_w[:, c]) for c in range(3)])
+    steps = rodrigues_batch(om * np.diff(g)[:, None])
+    R_prev_to_curr = np.eye(3, dtype=np.float64)
+    for k in range(n_steps):
+        R_prev_to_curr = R_prev_to_curr @ steps[k]
+    return R_prev_to_curr.T
+
+
 def generate_fixed_windows(
     t: np.ndarray,
     t_start_limit: float,

@@ -2,6 +2,10 @@
 import numpy as np
 
 from evimo2.epipolar import (
+    BackgroundFlowStats,
+    FoeSmootherParams,
+    FoeTemporalSmoother,
+    TrackPrior,
     build_polarity_time_surfaces,
     build_time_surface,
     detect_imo_v2,
@@ -9,7 +13,9 @@ from evimo2.epipolar import (
     estimate_foe_normal_flow,
     filter_clusters_normal_flow,
     imu_is_stationary,
+    slerp_s2,
 )
+from evimo2.tracker import ClusterDetection, DvsSortTracker, TrackerParams
 
 
 def test_epipolar_direction_pure_y_translation():
@@ -293,3 +299,183 @@ def test_sobel_hessian_planarity_rejects_saddles_and_ridges():
     assert clusters[0]["nf_vectors"] > 500 and clusters[0]["nf_mean_dot"] > 0.99 and clusters[0]["is_imo"] is False
     assert cl_nocurv[1]["nf_vectors"] > 0  # bez filtra Hesjanu punkt siodłowy przechodzi
     assert clusters[1]["nf_vectors"] == 0  # z filtrem Hesjanu punkt siodłowy jest odrzucany!
+
+
+def test_foe_temporal_smoother_imu_slerp_and_reversal():
+    """Wygładzanie FOE na sferze S^2 z kompensacją obrotu IMU (dR), SLERP, resetem zwrotu i ZUPT."""
+    # 1. Geodezyjna interpolacja SLERP na S^2
+    v_mid = slerp_s2(np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), 0.5)
+    assert np.allclose(v_mid, [np.sqrt(0.5), np.sqrt(0.5), 0.0], atol=1e-9)
+
+    sm = FoeTemporalSmoother(FoeSmootherParams(alpha_min=0.35, alpha_max=0.75, reset_angle_deg=55.0))
+
+    # Klatka 0 (t=1.00s): inicjalizacja kierunkiem +Z
+    obs0 = {"valid": True, "v_dir": np.array([0.0, 0.0, 1.0]), "inlier_frac": 0.90, "tile_coverage": 0.8, "n_vectors": 500}
+    p0 = sm.predict(1.00)
+    assert p0.has_pred is False
+    out0 = sm.update(obs0, 1.00, p0, is_stationary=False)
+    assert out0["smoothed"] is False
+    assert np.allclose(out0["v_dir"], [0.0, 0.0, 1.0], atol=1e-9)
+
+    # Klatka 1 (t=1.04s): obrót kamery wokół osi Y o +2.5 rad/s (0.1 rad = 5.73 deg)
+    cal_ts = np.linspace(0.9, 1.2, 301)
+    cal_w = np.zeros((len(cal_ts), 3), dtype=np.float64)
+    cal_w[:, 1] = 2.5
+    p1 = sm.predict(1.04, cal_ts=cal_ts, cal_w=cal_w, lag_s=0.0)
+    assert p1.has_pred is True
+    # dR = R_y(-0.1): v_pred = (-sin(0.1), 0, cos(0.1))
+    expected_vp = np.array([-np.sin(0.1), 0.0, np.cos(0.1)])
+    assert np.allclose(p1.v_pred, expected_vp, atol=1e-4)
+
+    # Zaszumiona obserwacja (+20 deg od v_pred) przy granicznym inlier_frac=0.74 -> SLERP mocno tłumi szum!
+    noisy_v = np.array([np.sin(np.radians(15.0)), 0.0, np.cos(np.radians(15.0))])
+    obs1 = {"valid": True, "v_dir": noisy_v, "inlier_frac": 0.74, "tile_coverage": 0.8, "n_vectors": 500}
+    out1 = sm.update(obs1, 1.04, p1, is_stationary=False)
+    assert out1["smoothed"] is True and out1["coasted"] is False
+    ang_raw = np.degrees(np.arccos(np.clip(np.dot(p1.v_pred, noisy_v), -1.0, 1.0)))
+    ang_sm = np.degrees(np.arccos(np.clip(np.dot(p1.v_pred, out1["v_dir"]), -1.0, 1.0)))
+    assert ang_sm < 0.55 * ang_raw
+
+    # Klatka 2 (t=1.08s): nagły zwrot kamery (-Z, >55 deg) -> natychmiastowy snap bez rozmazywania!
+    p2 = sm.predict(1.08, cal_ts=cal_ts, cal_w=cal_w, lag_s=0.0)
+    obs2 = {"valid": True, "v_dir": np.array([0.0, 0.0, -1.0]), "inlier_frac": 0.88, "tile_coverage": 0.8, "n_vectors": 500}
+    out2 = sm.update(obs2, 1.08, p2, is_stationary=False)
+    assert out2["smoothed"] is False
+    assert np.allclose(out2["v_dir"], [0.0, 0.0, -1.0], atol=1e-9)
+
+    # Klatka 3 (t=1.12s): ZUPT (stacjonarna kamera) -> czysty reset stanu!
+    p3 = sm.predict(1.12, cal_ts=cal_ts, cal_w=cal_w, lag_s=0.0)
+    out3 = sm.update(obs2, 1.12, p3, is_stationary=True)
+    assert out3["valid"] is False and sm.has_state is False
+
+
+def test_track_assisted_epipolar_gating_blind_spot_exclusivity_and_bounds():
+    """Pętla M3->M2 ratuje zaginiony silny track w ślepej plamce, ale blokuje sąsiednie tło, ściany i FP lock-in."""
+    intr = {"fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0}
+    v_cam = np.array([0.0, -1.0, 0.0])  # u_epi = [0, +1]
+    Hs, Ws = 240, 320
+    T = np.zeros((Hs, Ws), dtype=np.float32)
+    valid = np.zeros((Hs, Ws), dtype=bool)
+    yy, xx = np.meshgrid(np.arange(Hs, dtype=np.float32), np.arange(Ws, dtype=np.float32), indexing="ij")
+
+    # Klaster 1 (IMO w ślepej plamce epipolarnej: ukośny ruch zgodny z u_epi, mean_dot ≈ 0.50, viol = 0.0)
+    # Kąt 60 deg od [0, 1] -> cos(60) = 0.50 (< 0.55, ale > 0.37 => bez bramki byłby odrzucony!)
+    T[50:90, 50:90] = 0.125 * (0.866 * xx[50:90, 50:90] + 0.500 * yy[50:90, 50:90])
+    valid[50:90, 50:90] = True
+
+    # Klaster 2 (statyczne tło tuż obok innego, JUŻ POKRYTEGO tracka; dot = +1.0)
+    T[120:160, 120:160] = 0.125 * yy[120:160, 120:160]
+    valid[120:160, 120:160] = True
+
+    # Klaster 3 (prawdziwy, wyraźny IMO pokrywający track #2; dot = -1.0)
+    T[120:160, 165:205] = -0.125 * yy[120:160, 165:205]
+    valid[120:160, 165:205] = True
+
+    # Klaster 4 (gigantyczna ściana tła >50% kadru — zawsze blokowana przez gate_max_bbox_frac!)
+    T[10:230, 10:260] = np.where(valid[10:230, 10:260], T[10:230, 10:260], 0.125 * yy[10:230, 10:260])
+
+    # Zbuduj tracker z silnym trackiem #1 nad klastrem 1 (epipolar_hits=2) oraz trackiem #2 nad klastrem 3
+    tr = DvsSortTracker(TrackerParams(min_hits=2, max_age=3))
+    for k in range(2):
+        dets = [
+            ClusterDetection(cid=1, cx=140.0, cy=140.0, x0=100.0, y0=100.0, w=80.0, h=80.0,
+                             n_events=600, epipolar_rescued=False, epipolar_strong=True),
+            ClusterDetection(cid=2, cx=370.0, cy=280.0, x0=330.0, y0=240.0, w=80.0, h=80.0,
+                             n_events=600, epipolar_rescued=False, epipolar_strong=True),
+        ]
+        tr.step(dets, t_curr=1.0 + k * 0.04)
+
+    priors = tr.predict_confirmed_priors(1.08)
+    assert len(priors) == 2 and all(p.epipolar_hits == 2 for p in priors)
+
+    cl_base = [
+        {"cid": 1, "bbox": (100, 180, 100, 180), "cell_bbox": (100, 180, 100, 180)},
+        {"cid": 2, "bbox": (240, 320, 240, 320), "cell_bbox": (240, 320, 240, 320)},
+        {"cid": 3, "bbox": (330, 410, 240, 320), "cell_bbox": (330, 410, 240, 320)},
+    ]
+    # Bez bramki: klaster 1 (ślepa plamka, mean_dot=0.50) odpada, przechodzi tylko klaster 3
+    kept_no_gate = filter_clusters_normal_flow([dict(c) for c in cl_base], T, valid, v_cam, intr)
+    assert [c["cid"] for c in kept_no_gate] == [3]
+
+    # Z bramką M3->M2: klaster 1 zostaje URATOWANY (track #1 był niepokryty!), klaster 2 NIE zostaje uratowany (track #2 pokryty!)
+    cl_gated = [dict(c) for c in cl_base]
+    kept_gated = filter_clusters_normal_flow(cl_gated, T, valid, v_cam, intr, track_priors=priors)
+    assert [c["cid"] for c in kept_gated] == [1, 3]
+    assert cl_gated[0]["track_rescued"] is True and cl_gated[0]["matched_track_id"] == 1
+    assert cl_gated[1]["is_imo"] is False
+    assert cl_gated[2]["track_rescued"] is False and cl_gated[2]["strong_imo"] is True
+
+    # Twardy limit consec_rescues=2 (zero FP lock-in!): po 2 kolejnych ratunkach bramka przestaje ratować
+    priors_exhausted = [
+        TrackPrior(track_id=1, cx=140.0, cy=140.0, x0=100.0, y0=100.0, w=80.0, h=80.0,
+                   hits=4, epipolar_hits=2, consec_rescues=2)
+    ]
+    kept_exp = filter_clusters_normal_flow([dict(cl_base[0])], T, valid, v_cam, intr, track_priors=priors_exhausted)
+    assert kept_exp == []
+
+    # Słaby przeciek tła (epipolar_hits=0) NIGDY nie dostaje prawa do ratunku
+    priors_weak = [
+        TrackPrior(track_id=1, cx=140.0, cy=140.0, x0=100.0, y0=100.0, w=80.0, h=80.0,
+                   hits=5, epipolar_hits=0, consec_rescues=0)
+    ]
+    kept_weak = filter_clusters_normal_flow([dict(cl_base[0])], T, valid, v_cam, intr, track_priors=priors_weak)
+    assert kept_weak == []
+
+
+def test_adaptive_thresholds_and_foe_uncertainty_zone():
+    """Adaptacyjne progi statystyczne (n_eff + rozkład tła) oraz strefa niepewności wokół FOE."""
+    intr = {"fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0}
+    Hs, Ws = 240, 320
+    yy, xx = np.meshgrid(np.arange(Hs, dtype=np.float32), np.arange(Ws, dtype=np.float32), indexing="ij")
+
+    # 1. Adaptacja do liczności próby (mały vs duży klaster) oraz szumu tła (czyste vs zaszumione okno)
+    v_lat = np.array([0.0, -1.0, 0.0])  # u_epi = [0, +1], daleko od FOE (sin_psi ≈ 1)
+    T = np.zeros((Hs, Ws), dtype=np.float32)
+    valid = np.zeros((Hs, Ws), dtype=bool)
+    # Mały klaster (ok. 16 wektorów) i duży klaster (ok. 900 wektorów) — oba o dot = +0.50 (kąt 60 deg)
+    T[20:28, 20:28] = 0.125 * (0.866 * xx[20:28, 20:28] + 0.500 * yy[20:28, 20:28])
+    valid[20:28, 20:28] = True
+    T[100:140, 100:140] = 0.125 * (0.866 * xx[100:140, 100:140] + 0.500 * yy[100:140, 100:140])
+    valid[100:140, 100:140] = True
+
+    bg_clean = BackgroundFlowStats(valid=True, mu_dot=0.75, sigma_dot=0.22, p_viol=0.03, foe_unc_deg=5.0)
+    bg_noisy = BackgroundFlowStats(valid=True, mu_dot=0.52, sigma_dot=0.36, p_viol=0.14, foe_unc_deg=14.0)
+
+    cl_clean = [
+        {"cid": 1, "bbox": (40, 56, 40, 56)},
+        {"cid": 2, "bbox": (200, 280, 200, 280)},
+    ]
+    cl_noisy = [dict(c) for c in cl_clean]
+    filter_clusters_normal_flow(cl_clean, T, valid, v_lat, intr, bg_stats=bg_clean, adaptive_thresholds=True)
+    filter_clusters_normal_flow(cl_noisy, T, valid, v_lat, intr, bg_stats=bg_noisy, adaptive_thresholds=True)
+
+    # Mały klaster ma bardziej konserwatywne progi (wyższe tau_viol, niższe tau_dot) niż duży klaster
+    assert cl_clean[0]["tau_viol_used"] > cl_clean[1]["tau_viol_used"] + 0.04
+    assert cl_clean[0]["tau_dot_used"] < cl_clean[1]["tau_dot_used"] - 0.05
+    # W zaszumionym oknie progi automatycznie się zaostrzają (wyższe tau_viol, niższe tau_dot)
+    assert cl_noisy[1]["tau_viol_used"] > cl_clean[1]["tau_viol_used"] + 0.10
+    assert cl_noisy[1]["tau_dot_used"] < cl_clean[1]["tau_dot_used"] - 0.15
+
+    # 2. Strefa niepewności kątowej wokół FOE (ruch wprzód +Z -> FOE w środku (320, 240))
+    v_fwd = np.array([0.0, 0.0, 1.0])
+    T2 = np.zeros((Hs, Ws), dtype=np.float32)
+    valid2 = np.zeros((Hs, Ws), dtype=bool)
+    # Klaster A: blisko FOE (~100 px w prawo od (320,240) -> sin_psi ≈ 0.20), z lekkim przekoszeniem kąta (dot ≈ -0.25)
+    # Klaster B: daleko od FOE (~240 px w prawo -> sin_psi ≈ 0.45), silne naruszenie (dot ≈ -0.80)
+    T2[110:130, 205:225] = 0.125 * (-0.25 * xx[110:130, 205:225] + 0.968 * yy[110:130, 205:225])
+    valid2[110:130, 205:225] = True
+    T2[110:130, 270:295] = 0.125 * (-0.80 * xx[110:130, 270:295] + 0.600 * yy[110:130, 270:295])
+    valid2[110:130, 270:295] = True
+
+    bg_foe = BackgroundFlowStats(valid=True, mu_dot=0.68, sigma_dot=0.25, p_viol=0.05, foe_unc_deg=11.0)
+    cl_fixed = [{"cid": 1, "bbox": (410, 450, 220, 260)}, {"cid": 2, "bbox": (540, 590, 220, 260)}]
+    cl_zone = [dict(c) for c in cl_fixed]
+    filter_clusters_normal_flow(cl_fixed, T2, valid2, v_fwd, intr, adaptive_thresholds=False)
+    filter_clusters_normal_flow(cl_zone, T2, valid2, v_fwd, intr, bg_stats=bg_foe, adaptive_thresholds=True)
+
+    # Przy sztywnym marginesie -0.05 przekoszenie -0.25 blisko FOE daje viol_frac ~ 1.0;
+    # Ze strefą niepewności FOE lokalny margines się poszerza i viol_frac spada wyraźnie poniżej 0.2,
+    # podczas gdy prawdziwe silne naruszenie daleko od FOE (klaster B) zachowuje viol_frac > 0.95!
+    assert cl_fixed[0]["nf_viol_frac"] > 0.90
+    assert cl_zone[0]["nf_viol_frac"] < 0.20
+    assert cl_zone[1]["nf_viol_frac"] > 0.95 and cl_zone[1]["is_imo"] is True

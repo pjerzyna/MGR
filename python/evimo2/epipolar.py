@@ -8,11 +8,227 @@ W pełni autonomiczna implementacja SOTA bez udziału Ground Truth / Vicon (Ren 
      w 48 makrokafelkach głosowania cheiralnego po wektorach przepływu normalnego grad(T_norm).
   4. Filtracja klastrów kandydatów prawem cheiralności przepływu normalnego (odporna na Problem Apertury).
 """
-from typing import Any, Dict, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+import math
 import numpy as np
 
 from .detector import CELL, box_blur, label_cc, residual_map
 from .kinematics import dilate
+from .rotcomp import integrate_delta_rotation
+
+
+@dataclass
+class BackgroundFlowStats:
+    """Zmierzony rozkład statystyczny przepływu normalnego tła w bieżącym oknie (adaptacyjne progi + strefa FOE)."""
+    valid: bool = False
+    mu_dot: float = 0.6366
+    sigma_dot: float = 0.3077
+    p_viol: float = 0.05
+    foe_unc_deg: float = 8.0
+
+
+@dataclass
+class FoeSmootherParams:
+    """Parametry czasowego wygładzania FOE na sferze S^2 z kompensacją obrotu IMU (dR = R_curr^T R_prev)."""
+    alpha_min: float = 0.35
+    alpha_max: float = 0.75
+    inlier_low: float = 0.72
+    inlier_high: float = 0.95
+    ref_dt_s: float = 0.040
+    max_dt_s: float = 0.25
+    reset_angle_deg: float = 55.0
+    max_coast_windows: int = 0
+    coast_min_inlier_frac: float = 0.68
+    coast_min_tile_coverage: float = 0.50
+
+
+@dataclass
+class FoePrediction:
+    """Predykcja FOE obróconego macierzą dR z IMU do bieżącego układu kamery."""
+    has_pred: bool = False
+    v_pred: Optional[np.ndarray] = None
+    dt: float = 0.0
+
+
+@dataclass
+class TrackPrior:
+    """Predykcja potwierdzonego tracka z Modułu III (DVS-SORT) przekazywana do Modułu II (pętla M3 -> M2)."""
+    track_id: int
+    cx: float
+    cy: float
+    x0: float
+    y0: float
+    w: float
+    h: float
+    hits: int = 0
+    epipolar_hits: int = 0
+    consec_rescues: int = 0
+
+
+def slerp_s2(v0: np.ndarray, v1: np.ndarray, alpha: float) -> np.ndarray:
+    """Geodezyjna interpolacja sferyczna (SLERP) dwóch wektorów jednostkowych na sferze S^2."""
+    u0 = np.asarray(v0, dtype=np.float64)
+    u1 = np.asarray(v1, dtype=np.float64)
+    c = max(-1.0, min(1.0, float(np.dot(u0, u1))))
+    omega = math.acos(c)
+    if omega < 1e-6:
+        v = u0 * (1.0 - alpha) + u1 * alpha
+        n = float(np.linalg.norm(v))
+        return (v / n) if n > 1e-12 else u1.copy()
+    sin_o = math.sin(omega)
+    s0 = math.sin((1.0 - alpha) * omega) / sin_o
+    s1 = math.sin(alpha * omega) / sin_o
+    v = u0 * s0 + u1 * s1
+    n = float(np.linalg.norm(v))
+    return (v / n) if n > 1e-12 else u1.copy()
+
+
+def _epipolar_bbox_iou(
+    x1: float, y1: float, w1: float, h1: float,
+    x2: float, y2: float, w2: float, h2: float,
+) -> float:
+    xA = max(x1, x2)
+    yA = max(y1, y2)
+    xB = min(x1 + w1, x2 + w2)
+    yB = min(y1 + h1, y2 + h2)
+    iw = max(0.0, xB - xA)
+    ih = max(0.0, yB - yA)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    uni = w1 * h1 + w2 * h2 - inter
+    return inter / max(uni, 1e-9)
+
+
+class FoeTemporalSmoother:
+    """Stanowy filtr czasowy kierunku FOE na sferze S^2 z kompensacją rotacji IMU między oknami.
+
+    100% zgodności numerycznej z `evimo2::FoeTemporalSmoother` w `cpp/include/epipolar.hpp`.
+    """
+
+    def __init__(self, params: Optional[FoeSmootherParams] = None):
+        self.params = params if params is not None else FoeSmootherParams()
+        self._has_state: bool = False
+        self._v_smooth: np.ndarray = np.zeros(3, dtype=np.float64)
+        self._last_t: float = 0.0
+        self._coast_count: int = 0
+
+    def reset(self) -> None:
+        self._has_state = False
+        self._v_smooth = np.zeros(3, dtype=np.float64)
+        self._last_t = 0.0
+        self._coast_count = 0
+
+    @property
+    def has_state(self) -> bool:
+        return self._has_state
+
+    @property
+    def v_smooth(self) -> np.ndarray:
+        return self._v_smooth.copy()
+
+    @property
+    def coast_count(self) -> int:
+        return self._coast_count
+
+    def predict(
+        self,
+        t_curr: float,
+        cal_ts: Optional[np.ndarray] = None,
+        cal_w: Optional[np.ndarray] = None,
+        lag_s: float = 0.0,
+        dR_override: Optional[np.ndarray] = None,
+    ) -> FoePrediction:
+        """Przewiduje kierunek FOE w bieżącym układzie kamery: v_pred = normalize(dR * v_prev) (niemutujące)."""
+        if not self._has_state:
+            return FoePrediction(has_pred=False, v_pred=None, dt=0.0)
+        raw_dt = float(t_curr - self._last_t)
+        if raw_dt <= 0.0 or raw_dt > self.params.max_dt_s:
+            return FoePrediction(has_pred=False, v_pred=None, dt=raw_dt)
+        if dR_override is not None:
+            dR = np.asarray(dR_override, dtype=np.float64)
+        elif cal_ts is not None and cal_w is not None and len(cal_ts) > 0:
+            dR = integrate_delta_rotation(self._last_t, t_curr, cal_ts, cal_w, lag_s)
+        else:
+            dR = np.eye(3, dtype=np.float64)
+        vp = dR @ self._v_smooth
+        n = float(np.linalg.norm(vp))
+        if n <= 1e-12:
+            return FoePrediction(has_pred=False, v_pred=None, dt=raw_dt)
+        return FoePrediction(has_pred=True, v_pred=vp / n, dt=raw_dt)
+
+    def preview(self, obs: Dict[str, Any], pred: FoePrediction) -> Dict[str, Any]:
+        """Podgląd wygładzonego/podtrzymanego FOE bez mutacji stanu (przed 2. przebiegiem JointSeg)."""
+        p = self.params
+        out = dict(obs)
+        out["v_dir"] = np.asarray(obs["v_dir"], dtype=np.float64).copy()
+        out["smoothed"] = False
+        out["coasted"] = False
+
+        if obs["valid"]:
+            if pred.has_pred and pred.v_pred is not None:
+                c = max(-1.0, min(1.0, float(np.dot(pred.v_pred, out["v_dir"]))))
+                ang_deg = math.acos(c) * (180.0 / math.pi)
+                if ang_deg <= p.reset_angle_deg:
+                    denom = max(p.inlier_high - p.inlier_low, 1e-6)
+                    conf = max(0.0, min(1.0, (float(obs["inlier_frac"]) - p.inlier_low) / denom))
+                    alpha_base = p.alpha_min + (p.alpha_max - p.alpha_min) * conf
+                    dt_ratio = max(0.1, min(4.0, pred.dt / max(p.ref_dt_s, 1e-4)))
+                    alpha = 1.0 - math.pow(1.0 - alpha_base, dt_ratio)
+                    out["v_dir"] = slerp_s2(pred.v_pred, out["v_dir"], alpha)
+                    out["smoothed"] = True
+            return out
+
+        if (
+            pred.has_pred
+            and pred.v_pred is not None
+            and self._coast_count < p.max_coast_windows
+            and int(obs.get("n_vectors", 0)) >= 30
+            and float(obs.get("tile_coverage", 0.0)) >= p.coast_min_tile_coverage
+            and float(obs.get("prior_inlier_frac", 0.0)) >= p.coast_min_inlier_frac
+        ):
+            out["v_dir"] = pred.v_pred.copy()
+            out["valid"] = True
+            out["smoothed"] = True
+            out["coasted"] = True
+            return out
+
+        out["v_dir"] = np.zeros(3, dtype=np.float64)
+        out["valid"] = False
+        return out
+
+    def update(
+        self,
+        est: Dict[str, Any],
+        t_curr: float,
+        pred: FoePrediction,
+        is_stationary: bool = False,
+    ) -> Dict[str, Any]:
+        """Zatwierdza pojedynczą aktualizację stanu na okno czasowe i zwraca zaktualizowany słownik FOE."""
+        if is_stationary:
+            self.reset()
+            out = dict(est)
+            out["valid"] = False
+            out["v_dir"] = np.zeros(3, dtype=np.float64)
+            out["smoothed"] = False
+            out["coasted"] = False
+            return out
+
+        out = self.preview(est, pred)
+        if est["valid"]:
+            self._v_smooth = out["v_dir"].copy()
+            self._has_state = True
+            self._last_t = float(t_curr)
+            self._coast_count = 0
+        elif out["coasted"]:
+            self._v_smooth = out["v_dir"].copy()
+            self._has_state = True
+            self._last_t = float(t_curr)
+            self._coast_count += 1
+        else:
+            self.reset()
+        return out
 
 
 def _build_fibonacci_sphere(n_dirs: int = 320) -> np.ndarray:
@@ -247,6 +463,7 @@ def estimate_foe_normal_flow(
     exclude_grid: Optional[np.ndarray] = None,
     use_sobel_planarity: bool = True,
     max_curv_ratio: float = 0.5,
+    v_prior: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Autonomiczna estymacja kierunku translacji kamery v_hat in S^2 (FOE) ze zdarzeń po SO(3).
 
@@ -256,16 +473,22 @@ def estimate_foe_normal_flow(
       - Iteracyjne tłumienie outlierów metodą Cauchy-IRLS ze strefą martwą chroniącą brzeg stożka
         cheiralności (`irls_iters`, `irls_deadzone`, `irls_scale`).
       - Opcjonalna maska wykluczenia `exclude_grid` (H//CELL x W//CELL) dla 2. przebiegu Joint Segmentation.
+      - Opcjonalny prior czasowy `v_prior` (kandydat #321 w przeszukiwaniu globalnym + ocena coastingu).
     """
     empty = {
         "v_dir": np.zeros(3, dtype=np.float64),
         "v_dir_raw": np.zeros(3, dtype=np.float64),
         "valid": False,
         "inlier_frac": 0.0,
+        "prior_inlier_frac": 0.0,
         "tile_coverage": 0.0,
         "n_vectors": 0,
         "irls_steps_done": 0,
         "joint_refined": False,
+        "smoothed": False,
+        "coasted": False,
+        "n_track_rescued": 0,
+        "bg_stats": BackgroundFlowStats(),
         "time_surface": time_surface,
         "polarity_time_surfaces": polarity_time_surfaces,
     }
@@ -374,8 +597,21 @@ def estimate_foe_normal_flow(
             step *= 0.45
         return vb
 
-    # Przebieg 0: globalna siatka Fibonacciego 320 pkt + 3-etapowe dostrojenie styczne
-    v_best = _SPHERE_CANDS[int(np.argmax(eval_cands(_SPHERE_CANDS, w_base)))].copy()
+    # Przebieg 0: globalna siatka Fibonacciego 320 pkt (+ opcjonalny prior czasowy v_prior) + 3-etapowe dostrojenie styczne
+    scores0 = eval_cands(_SPHERE_CANDS, w_base)
+    best_i = int(np.argmax(scores0))
+    best_sc = float(scores0[best_i])
+    v_best = _SPHERE_CANDS[best_i].copy()
+    vp_unit: Optional[np.ndarray] = None
+    if v_prior is not None:
+        vp_raw = np.asarray(v_prior, dtype=np.float64)
+        vp_norm = float(np.linalg.norm(vp_raw))
+        if vp_norm > 0.5:
+            vp_unit = vp_raw / vp_norm
+            sc_p = float(eval_cands(vp_unit[None, :], w_base)[0])
+            if sc_p > best_sc:
+                best_sc = sc_p
+                v_best = vp_unit.copy()
     v_best = refine_tangent(v_best, w_base, 0.12, 3)
 
     # Przebieg IRLS (Hua CVPR 2025): tłumienie silnych outlierów cheiralności wagą Cauchy'ego ze strefą martwą
@@ -398,22 +634,79 @@ def estimate_foe_normal_flow(
             break
 
     # Ocena wiarygodności ZAWSZE na pierwotnych wagach kafelkowych w_base (brak sztucznego zawyżania)
+    total_w = float(np.sum(w_base))
     ud = fx * (-v_best[0] + xn * v_best[2])
     vd = fy * (-v_best[1] + yn * v_best[2])
     en = np.hypot(ud, vd) + 1e-9
     dots = (ud / en) * nx + (vd / en) * ny
-    inlier_frac = float(np.sum(w_base * (dots > 0.0)) / np.sum(w_base))
+    inlier_frac = float(np.sum(w_base * (dots > 0.0)) / total_w) if total_w > 1e-12 else 0.0
+
+    # Bezstronna ocena zgodności priora czasowego (do bezpiecznego coastingu)
+    prior_inlier_frac = 0.0
+    if vp_unit is not None and total_w > 1e-12:
+        udp = fx * (-vp_unit[0] + xn * vp_unit[2])
+        vdp = fy * (-vp_unit[1] + yn * vp_unit[2])
+        enp = np.hypot(udp, vdp) + 1e-9
+        dotsp = (udp / enp) * nx + (vdp / enp) * ny
+        prior_inlier_frac = float(np.sum(w_base * (dotsp > 0.0)) / total_w)
 
     is_valid = (tile_coverage >= min_tile_coverage) and (inlier_frac >= min_inlier_frac)
+
+    # Statystyka rozkładu tła w bieżącym oknie (adaptacyjne progi + strefa niepewności wokół FOE)
+    bg_stats = BackgroundFlowStats()
+    if is_valid and n_vec > 0:
+        conf = max(0.0, min(1.0, (inlier_frac - 0.72) / 0.23))
+        foe_unc_deg = 5.0 + (15.0 - 5.0) * (1.0 - conf)
+        sin_dfoe = math.sin(math.radians(foe_unc_deg))
+
+        r_inv = 1.0 / np.sqrt(xn * xn + yn * yn + 1.0)
+        rx, ry, rz = xn * r_inv, yn * r_inv, r_inv
+        cx_v = ry * v_best[2] - rz * v_best[1]
+        cy_v = rz * v_best[0] - rx * v_best[2]
+        cz_v = rx * v_best[1] - ry * v_best[0]
+        sin_psi = np.sqrt(cx_v * cx_v + cy_v * cy_v + cz_v * cz_v)
+
+        sin_dphi = np.minimum(1.0, sin_dfoe / np.maximum(sin_psi, 1e-6))
+        rel = np.sqrt(np.maximum(0.0, 1.0 - sin_dphi * sin_dphi))
+
+        exc_b = np.maximum(0.0, -dots - irls_deadzone)
+        rw_b = 1.0 / (1.0 + (exc_b * inv_scale) ** 2)
+        w_eff = w_base * rw_b * rel
+        w_sum = float(np.sum(w_eff))
+        if w_sum > 1e-9:
+            neg_m_b = -np.maximum(0.05, 0.6 * sin_dphi)
+            viol_w = float(np.sum(w_eff * (dots < neg_m_b)))
+            bg_m = dots >= -0.25
+            wm = w_eff * bg_m
+            wm_sum = float(np.sum(wm))
+            mu_bg = 0.6366
+            sig_bg = 0.3077
+            if wm_sum > 1e-9:
+                mu_bg = float(np.sum(wm * dots) / wm_sum)
+                var_bg = float(np.sum(wm * (dots - mu_bg) ** 2) / wm_sum)
+                sig_bg = math.sqrt(max(var_bg, 1e-4))
+            bg_stats = BackgroundFlowStats(
+                valid=True,
+                mu_dot=max(0.45, min(0.78, mu_bg)),
+                sigma_dot=max(0.18, min(0.42, sig_bg)),
+                p_viol=max(0.02, min(0.22, viol_w / w_sum)),
+                foe_unc_deg=foe_unc_deg,
+            )
+
     return {
         "v_dir": v_best if is_valid else np.zeros(3, dtype=np.float64),
         "v_dir_raw": v_best,
         "valid": is_valid,
         "inlier_frac": inlier_frac,
+        "prior_inlier_frac": prior_inlier_frac,
         "tile_coverage": tile_coverage,
         "n_vectors": n_vec,
         "irls_steps_done": irls_done,
         "joint_refined": exclude_grid is not None and is_valid,
+        "smoothed": False,
+        "coasted": False,
+        "n_track_rescued": 0,
+        "bg_stats": bg_stats,
         "time_surface": empty["time_surface"],
         "polarity_time_surfaces": empty["polarity_time_surfaces"],
     }
@@ -433,15 +726,18 @@ def _cluster_cheirality_accum(
     half_mask: Optional[np.ndarray] = None,
     use_sobel_planarity: bool = True,
     max_curv_ratio: float = 1.0,
-) -> Tuple[float, int, int]:
-    """Akumuluje (sum_dot, viol_cnt, n_vec) wewnątrz klastra (maski pikseli lub bboxa) dla jednej powierzchni czasu."""
+    sin_dfoe: float = 0.0,
+    foe_margin_scale: float = 0.6,
+    use_foe_zone: bool = False,
+) -> Tuple[float, float, float, int]:
+    """Akumuluje (sum_dot, sum_viol, sum_w, n_vec) wewnątrz klastra z opcjonalną strefą niepewności FOE."""
     Hs, Ws = T.shape
     hx0 = max(1, x0 // 2)
     hx1 = min(Ws - 1, (x1 + 1) // 2)
     hy0 = max(1, y0 // 2)
     hy1 = min(Hs - 1, (y1 + 1) // 2)
     if hx1 <= hx0 + 1 or hy1 <= hy0 + 1:
-        return 0.0, 0, 0
+        return 0.0, 0.0, 0.0, 0
 
     if not use_sobel_planarity:
         sub_v = (
@@ -454,7 +750,7 @@ def _cluster_cheirality_accum(
         if half_mask is not None:
             sub_v = sub_v & half_mask[hy0:hy1, hx0:hx1]
         if not sub_v.any():
-            return 0.0, 0, 0
+            return 0.0, 0.0, 0.0, 0
         dTx = 0.5 * (T[hy0:hy1, hx0 + 1 : hx1 + 1] - T[hy0:hy1, hx0 - 1 : hx1 - 1])
         dTy = 0.5 * (T[hy0 + 1 : hy1 + 1, hx0:hx1] - T[hy0 - 1 : hy1 - 1, hx0:hx1])
         gn = np.hypot(dTx, dTy)
@@ -474,7 +770,7 @@ def _cluster_cheirality_accum(
         if half_mask is not None:
             sub_v = sub_v & half_mask[hy0:hy1, hx0:hx1]
         if not sub_v.any():
-            return 0.0, 0, 0
+            return 0.0, 0.0, 0.0, 0
 
         t_tl = T[hy0 - 1 : hy1 - 1, hx0 - 1 : hx1 - 1]
         t_tc = T[hy0 - 1 : hy1 - 1, hx0:hx1]
@@ -499,7 +795,7 @@ def _cluster_cheirality_accum(
 
     n_vec = int(m.sum())
     if n_vec == 0:
-        return 0.0, 0, 0
+        return 0.0, 0.0, 0.0, 0
 
     ys_i, xs_i = np.where(m)
     uf = (xs_i.astype(np.float64) + hx0 + 0.5) * 2.0
@@ -511,11 +807,29 @@ def _cluster_cheirality_accum(
     fy = float(intr["fy"])
     cx = float(intr["cx"])
     cy = float(intr["cy"])
-    ud = fx * (-float(v_cam[0]) + ((uf - cx) / fx) * float(v_cam[2]))
-    vd = fy * (-float(v_cam[1]) + ((vf - cy) / fy) * float(v_cam[2]))
+    xn = (uf - cx) / fx
+    yn = (vf - cy) / fy
+    vx_c, vy_c, vz_c = float(v_cam[0]), float(v_cam[1]), float(v_cam[2])
+    ud = fx * (-vx_c + xn * vz_c)
+    vd = fy * (-vy_c + yn * vz_c)
     en = np.hypot(ud, vd) + 1e-9
     dots = (ud / en) * nx + (vd / en) * ny
-    return float(np.sum(dots)), int(np.sum(dots < neg_margin)), n_vec
+
+    if use_foe_zone:
+        spd = max(float(np.linalg.norm(v_cam)), 1e-12)
+        vux, vuy, vuz = vx_c / spd, vy_c / spd, vz_c / spd
+        r_inv = 1.0 / np.sqrt(xn * xn + yn * yn + 1.0)
+        rx, ry, rz = xn * r_inv, yn * r_inv, r_inv
+        cx_v = ry * vuz - rz * vuy
+        cy_v = rz * vux - rx * vuz
+        cz_v = rx * vuy - ry * vux
+        sin_psi = np.sqrt(cx_v * cx_v + cy_v * cy_v + cz_v * cz_v)
+        sin_dphi = np.minimum(1.0, sin_dfoe / np.maximum(sin_psi, 1e-6))
+        rel = np.sqrt(np.maximum(0.0, 1.0 - sin_dphi * sin_dphi))
+        neg_m = -np.maximum(abs(neg_margin), foe_margin_scale * sin_dphi)
+        return float(np.sum(rel * dots)), float(np.sum(rel * (dots < neg_m))), float(np.sum(rel)), n_vec
+
+    return float(np.sum(dots)), float(np.sum(dots < neg_margin)), float(n_vec), n_vec
 
 
 def cluster_normal_flow_cheirality(
@@ -536,12 +850,12 @@ def cluster_normal_flow_cheirality(
     spełniać nierówność cheiralną (odporną na Problem Apertury na prostych krawędziach):
         n_i . u_epi(u_i, v_i) >= 0,  gdzie E[n_i . u_epi] = 2/pi ≈ 0.637.
     """
-    sum_dot, viol_cnt, n_vec = _cluster_cheirality_accum(
+    sum_dot, sum_viol, sum_w, n_vec = _cluster_cheirality_accum(
         T, valid, x0, x1, y0, y1, v_cam, intr, min_grad_t=min_grad_t, neg_margin=neg_margin
     )
-    if n_vec == 0:
+    if n_vec == 0 or sum_w <= 0.0:
         return 0.0, 0.0, 0
-    return sum_dot / n_vec, viol_cnt / n_vec, n_vec
+    return sum_dot / sum_w, sum_viol / sum_w, n_vec
 
 
 def filter_clusters_normal_flow(
@@ -561,6 +875,25 @@ def filter_clusters_normal_flow(
     mask_dilate_cells: int = 1,
     use_sobel_planarity: bool = True,
     max_curv_ratio: float = 1.0,
+    track_priors: Optional[List[TrackPrior]] = None,
+    gate_iou_threshold: float = 0.20,
+    gate_radial_iou_threshold: float = 0.35,
+    gate_max_dist_px: float = 36.0,
+    gate_max_area_ratio: float = 2.5,
+    gate_max_bbox_frac: float = 0.25,
+    gate_min_viol_frac: float = 0.08,
+    gate_max_mean_dot: float = 0.55,
+    gate_min_epipolar_hits: int = 2,
+    gate_radial_min_epipolar_hits: int = 3,
+    gate_max_consec_rescues: int = 2,
+    bg_stats: Optional[BackgroundFlowStats] = None,
+    adaptive_thresholds: bool = True,
+    foe_margin_scale: float = 0.6,
+    corr_cell_size: float = 8.0,
+    adapt_delta_dot: float = 0.26,
+    adapt_z_dot: float = 1.5,
+    adapt_delta_viol: float = 0.08,
+    adapt_z_viol: float = 2.0,
 ) -> list:
     """SOTA filtr epipolarny oparty bezpośrednio o prawo cheiralności przepływu normalnego (Hua CVPR 2025).
 
@@ -568,9 +901,10 @@ def filter_clusters_normal_flow(
     (T_off, valid_off). Gdy podano siatkę etykiet komórek `cell_labels`, ocenia cheiralność wyłącznie
     na dokładnym kształcie klastra (z dylatacją `mask_dilate_cells` = 1 komórka / 4 px) zamiast na
     prostokątnym bounding boxie, eliminując zanieczyszczenie statycznym tłem w narożnikach bboxa.
+    Opcjonalne `bg_stats` (z `estimate_foe_normal_flow`) aktywuje statystycznie adaptacyjne progi
+    oraz strefę niepewności kątowej wokół FOE; opcjonalne `track_priors` uruchamia pętlę M3 -> M2.
     """
     speed = float(np.linalg.norm(v_cam))
-    kept_clusters = []
 
     surfaces = []
     if T is not None and valid is not None:
@@ -578,14 +912,22 @@ def filter_clusters_normal_flow(
     if T_off is not None and valid_off is not None:
         surfaces.append((T_off, valid_off))
 
+    use_adapt = bool(adaptive_thresholds and bg_stats is not None and bg_stats.valid)
+    sin_dfoe = math.sin(math.radians(bg_stats.foe_unc_deg)) if use_adapt else 0.0
+
     for c in clusters:
         x0, x1, y0, y1 = c["bbox"]
+        c["track_rescued"] = False
+        c["strong_imo"] = False
+        c["matched_track_id"] = -1
+        c["tau_dot_used"] = max_mean_dot
+        c["tau_viol_used"] = min_viol_frac
         if speed < min_speed or not surfaces:
             c["nf_mean_dot"] = 0.0
             c["nf_viol_frac"] = 0.0
             c["nf_vectors"] = 0
+            c["nf_eff_vectors"] = 0.0
             c["is_imo"] = True
-            kept_clusters.append(c)
             continue
 
         half_mask = None
@@ -596,34 +938,152 @@ def filter_clusters_normal_flow(
             half_mask = np.repeat(np.repeat(cm, 2, axis=0), 2, axis=1)
 
         sum_dot = 0.0
-        viol_cnt = 0
+        sum_viol = 0.0
+        sum_w = 0.0
         n_vec = 0
         for Ts, vs in surfaces:
-            sd, vc, nv = _cluster_cheirality_accum(
+            sd, sv, sw, nv = _cluster_cheirality_accum(
                 Ts, vs, x0, x1, y0, y1, v_cam, intr,
                 min_grad_t=min_grad_t, half_mask=half_mask,
                 use_sobel_planarity=use_sobel_planarity, max_curv_ratio=max_curv_ratio,
+                sin_dfoe=sin_dfoe, foe_margin_scale=foe_margin_scale, use_foe_zone=use_adapt,
             )
             sum_dot += sd
-            viol_cnt += vc
+            sum_viol += sv
+            sum_w += sw
             n_vec += nv
 
         c["nf_vectors"] = n_vec
-        if n_vec < min_vectors:
+        c["nf_eff_vectors"] = sum_w
+        if n_vec < min_vectors or sum_w < float(min_vectors):
             c["nf_mean_dot"] = 0.0
             c["nf_viol_frac"] = 0.0
-            is_imo = True
+            c["is_imo"] = True
+            c["strong_imo"] = False
         else:
-            mdot = sum_dot / n_vec
-            vfrac = viol_cnt / n_vec
+            mdot = sum_dot / sum_w
+            vfrac = sum_viol / sum_w
             c["nf_mean_dot"] = mdot
             c["nf_viol_frac"] = vfrac
-            is_imo = (vfrac >= min_viol_frac) or (mdot < max_mean_dot)
+            if use_adapt:
+                n_ind = max(1.0, sum_w / max(corr_cell_size, 1.0))
+                tau_dot = bg_stats.mu_dot - adapt_delta_dot - adapt_z_dot * (bg_stats.sigma_dot / math.sqrt(n_ind))
+                tau_dot = max(0.15, min(0.48, tau_dot))
+                p_bg = bg_stats.p_viol
+                tau_viol = p_bg + adapt_delta_viol + adapt_z_viol * math.sqrt(p_bg * (1.0 - p_bg) / n_ind)
+                tau_viol = max(0.08, min(0.45, tau_viol))
+                c["tau_dot_used"] = tau_dot
+                c["tau_viol_used"] = tau_viol
+                c["is_imo"] = (vfrac >= tau_viol) or (mdot < tau_dot)
+                c["strong_imo"] = (
+                    c["is_imo"]
+                    and (sum_w >= 8.0)
+                    and (vfrac >= max(0.25, tau_viol + 0.08) or mdot < min(0.20, tau_dot - 0.10))
+                )
+            else:
+                c["is_imo"] = (vfrac >= min_viol_frac) or (mdot < max_mean_dot)
+                c["strong_imo"] = c["is_imo"] and (n_vec >= 8) and (vfrac >= 0.25 or mdot < 0.20)
 
-        c["is_imo"] = is_imo
-        if is_imo:
-            kept_clusters.append(c)
+    # Pętla zwrotna Moduł III -> Moduł II: Ekskluzywny 1-do-1 Track-Assisted Epipolar Gating
+    if speed >= min_speed and surfaces and track_priors:
+        n_p = len(track_priors)
+        n_c = len(clusters)
+        prior_covered = [False] * n_p
 
+        def _cl_box(cl: Dict[str, Any]) -> Tuple[float, float, float, float, float, float]:
+            cb = cl.get("cell_bbox", cl["bbox"])
+            bx0 = float(cb[0])
+            bx1 = float(cb[1])
+            by0 = float(cb[2])
+            by1 = float(cb[3])
+            bw = max(bx1 - bx0, 4.0)
+            bh = max(by1 - by0, 4.0)
+            return bx0, by0, bw, bh, bx0 + 0.5 * bw, by0 + 0.5 * bh
+
+        # Krok 1: Oznacz ścieżki już pokryte przez klastry intrinsic_imo
+        for k in range(n_c):
+            if not clusters[k]["is_imo"]:
+                continue
+            bx0, by0, bw, bh, bcx, bcy = _cl_box(clusters[k])
+            for p in range(n_p):
+                if prior_covered[p]:
+                    continue
+                tp = track_priors[p]
+                iou = _epipolar_bbox_iou(tp.x0, tp.y0, tp.w, tp.h, bx0, by0, bw, bh)
+                dist = math.hypot(tp.cx - bcx, tp.cy - bcy)
+                if iou >= 0.15 or dist <= 48.0:
+                    prior_covered[p] = True
+
+        # Krok 2: Zbierz dopuszczalne pary (niepokryty track <-> odrzucony klaster) i przydziel ściśle 1-do-1
+        cands: List[Tuple[float, int, int]] = []
+        max_d_norm = max(gate_max_dist_px, 1e-6)
+        max_ar = max(gate_max_area_ratio, 1.0)
+        img_h_full = surfaces[0][0].shape[0] * 2
+        img_w_full = surfaces[0][0].shape[1] * 2
+        max_cl_area = gate_max_bbox_frac * float(img_w_full * img_h_full)
+        for p in range(n_p):
+            if prior_covered[p]:
+                continue
+            tp = track_priors[p]
+            if tp.epipolar_hits < gate_min_epipolar_hits:
+                continue
+            if tp.consec_rescues >= gate_max_consec_rescues:
+                continue
+            tp_area = max(tp.w * tp.h, 16.0)
+            for k in range(n_c):
+                if clusters[k]["is_imo"]:
+                    continue
+                bx0, by0, bw, bh, bcx, bcy = _cl_box(clusters[k])
+                cl_area = max(bw * bh, 16.0)
+                if max_cl_area > 0.0 and cl_area > max_cl_area:
+                    continue
+                area_ratio = max(cl_area / tp_area, tp_area / cl_area)
+                if area_ratio > max_ar:
+                    continue
+                iou = _epipolar_bbox_iou(tp.x0, tp.y0, tp.w, tp.h, bx0, by0, bw, bh)
+                dist = math.hypot(tp.cx - bcx, tp.cy - bcy)
+                near_epipolar = (
+                    clusters[k]["nf_mean_dot"] < gate_max_mean_dot
+                    or (
+                        clusters[k]["nf_mean_dot"] < 0.68
+                        and clusters[k]["nf_viol_frac"] >= gate_min_viol_frac
+                    )
+                )
+                if near_epipolar:
+                    eligible = (iou >= gate_iou_threshold) or (dist <= gate_max_dist_px)
+                elif tp.epipolar_hits >= gate_radial_min_epipolar_hits:
+                    eligible = iou >= gate_radial_iou_threshold
+                else:
+                    eligible = False
+                if eligible:
+                    cost = 0.7 * (1.0 - iou) + 0.3 * min(dist / max_d_norm, 1.0)
+                    cands.append((cost, p, k))
+
+        # Deterministyczne sortowanie zgodne z C++ (tolerancja kosztu 1e-12)
+        from functools import cmp_to_key
+
+        def _cmp_cand(a: Tuple[float, int, int], b: Tuple[float, int, int]) -> int:
+            if abs(a[0] - b[0]) > 1e-12:
+                return -1 if a[0] < b[0] else 1
+            if a[1] != b[1]:
+                return -1 if a[1] < b[1] else 1
+            if a[2] != b[2]:
+                return -1 if a[2] < b[2] else 1
+            return 0
+
+        cands.sort(key=cmp_to_key(_cmp_cand))
+        used_p = [False] * n_p
+        used_k = [False] * n_c
+        for _, p, k in cands:
+            if used_p[p] or used_k[k]:
+                continue
+            used_p[p] = True
+            used_k[k] = True
+            clusters[k]["is_imo"] = True
+            clusters[k]["track_rescued"] = True
+            clusters[k]["matched_track_id"] = track_priors[p].track_id
+
+    kept_clusters = [c for c in clusters if c["is_imo"]]
     return kept_clusters
 
 
@@ -651,6 +1111,11 @@ def detect_imo_v2(
     irls_iters: int = 2,
     joint_seg: bool = True,
     joint_min_imo_cells: int = 120,
+    foe_smoother: Optional[FoeTemporalSmoother] = None,
+    lag_s: float = 0.0,
+    dR_override: Optional[np.ndarray] = None,
+    track_priors: Optional[List[TrackPrior]] = None,
+    adaptive_thresholds: bool = True,
 ) -> Dict[str, Any]:
     """Kompletny, w pełni autonomiczny potok Modułu II (1:1 odpowiednik silnika C++ `imo_detect --epipolar`).
 
@@ -658,10 +1123,10 @@ def detect_imo_v2(
       1. Detekcja kandydatów Modułu I (dwukanałowa mapa D_pol gdy podano `pe`).
       2. Bramka stacjonarności ZUPT z wbudowanego IMU (gdy podano imu_ts/cal_w/raw_acc).
       3. Budowa znormalizowanych powierzchni czasu T_norm = (t - t_c) / wlen (Dual-Channel ON/OFF).
-      4. Przebieg 1: Autonomiczna estymacja FOE v_hat in S^2 z iteracyjnym tłumieniem outlierów Cauchy-IRLS.
-      5. Filtracja klastrów prawem cheiralności Normal Flow.
+      4. Przebieg 1: Autonomiczna estymacja FOE v_hat in S^2 z Cauchy-IRLS (+ opcjonalne wygładzanie na S^2 z IMU dR).
+      5. Filtracja klastrów prawem cheiralności Normal Flow (+ opcjonalny Track-Assisted Epipolar Gating M3 -> M2).
       6. Przebieg 2 (Joint Segmentation, gdy `joint_seg=True` i wykryto istotne IMO >= `joint_min_imo_cells`):
-         maskowanie potwierdzonych obiektów IMO, ponowna estymacja FOE wyłącznie na czystym tle
+         maskowanie pewnych (nie-ratowanych) obiektów IMO, ponowna estymacja FOE wyłącznie na czystym tle
          oraz finalna segmentacja klastrów względem odszumionego pola FOE.
     """
     n = len(xs)
@@ -670,16 +1135,23 @@ def detect_imo_v2(
 
     rm = residual_map(xs, ys, te, tc, blur, pe=pe)
     if rm is None:
+        if foe_smoother is not None:
+            foe_smoother.reset()
         return {
             "pred_v1": pred_v1,
             "pred_v2": pred_v2,
+            "event_cluster": np.zeros(n, dtype=np.int32),
+            "rescued_cids": set(),
+            "strong_cids": set(),
+            "n_track_rescued": 0,
             "n_clusters_v1": 0,
             "n_clusters_v2": 0,
             "clusters": [],
             "foe": {
                 "valid": False, "v_dir": np.zeros(3), "v_dir_raw": np.zeros(3),
-                "inlier_frac": 0.0, "tile_coverage": 0.0, "n_vectors": 0,
-                "irls_steps_done": 0, "joint_refined": False,
+                "inlier_frac": 0.0, "prior_inlier_frac": 0.0, "tile_coverage": 0.0,
+                "n_vectors": 0, "irls_steps_done": 0, "joint_refined": False,
+                "smoothed": False, "coasted": False, "n_track_rescued": 0,
             },
             "time_surface": None,
             "polarity_time_surfaces": None,
@@ -696,11 +1168,20 @@ def detect_imo_v2(
         if areas[cid] < min_cells:
             continue
         cy_i, cx_i = np.where(lab == cid)
-        x0 = max(0, int(cx_i.min()) * CELL - margin)
-        x1 = min(W, (int(cx_i.max()) + 1) * CELL + margin)
-        y0 = max(0, int(cy_i.min()) * CELL - margin)
-        y1 = min(H, (int(cy_i.max()) + 1) * CELL + margin)
-        clusters.append({"cid": cid, "bbox": (x0, x1, y0, y1), "area": int(areas[cid])})
+        cx0_raw = int(cx_i.min()) * CELL
+        cx1_raw = min(W, (int(cx_i.max()) + 1) * CELL)
+        cy0_raw = int(cy_i.min()) * CELL
+        cy1_raw = min(H, (int(cy_i.max()) + 1) * CELL)
+        x0 = max(0, cx0_raw - margin)
+        x1 = min(W, cx1_raw + margin)
+        y0 = max(0, cy0_raw - margin)
+        y1 = min(H, cy1_raw + margin)
+        clusters.append({
+            "cid": cid,
+            "bbox": (x0, x1, y0, y1),
+            "cell_bbox": (cx0_raw, cx1_raw, cy0_raw, cy1_raw),
+            "area": int(areas[cid]),
+        })
 
     cx = np.floor(xs / CELL).astype(int)
     cy = np.floor(ys / CELL).astype(int)
@@ -724,18 +1205,22 @@ def detect_imo_v2(
         ts_res = build_time_surface(xs, ys, te, tc, wlen=wlen, W=W, H=H, blur_r=2)
         has_ts = ts_res is not None
 
-    def _run_foe(excl_grid: Optional[np.ndarray] = None) -> Dict[str, Any]:
+    def _run_foe(excl_grid: Optional[np.ndarray] = None, v_prior: Optional[np.ndarray] = None) -> Dict[str, Any]:
         if pts is not None:
             return estimate_foe_normal_flow(
                 xs, ys, te, tc, intr, wlen=wlen, W=W, H=H,
-                polarity_time_surfaces=pts, irls_iters=irls_iters, exclude_grid=excl_grid,
+                polarity_time_surfaces=pts, irls_iters=irls_iters,
+                exclude_grid=excl_grid, v_prior=v_prior,
             )
         return estimate_foe_normal_flow(
             xs, ys, te, tc, intr, wlen=wlen, W=W, H=H,
-            time_surface=ts_res, irls_iters=irls_iters, exclude_grid=excl_grid,
+            time_surface=ts_res, irls_iters=irls_iters,
+            exclude_grid=excl_grid, v_prior=v_prior,
         )
 
-    def _run_filter(cl_list: list, v_dir: np.ndarray) -> list:
+    def _run_filter(
+        cl_list: list, v_dir: np.ndarray, bg_st: Optional[BackgroundFlowStats] = None
+    ) -> list:
         if pts is not None:
             T_on, V_on = pts[0] if pts[0] is not None else (None, None)
             T_off, V_off = pts[1] if pts[1] is not None else (None, None)
@@ -743,13 +1228,17 @@ def detect_imo_v2(
                 cl_list, T_on, V_on, v_dir, intr,
                 min_viol_frac=min_viol_frac, max_mean_dot=max_mean_dot,
                 T_off=T_off, valid_off=V_off, cell_labels=lab,
+                track_priors=track_priors, bg_stats=bg_st,
+                adaptive_thresholds=adaptive_thresholds,
             )
         return filter_clusters_normal_flow(
             cl_list, ts_res[0], ts_res[1], v_dir, intr,
             min_viol_frac=min_viol_frac, max_mean_dot=max_mean_dot,
-            cell_labels=lab,
+            cell_labels=lab, track_priors=track_priors, bg_stats=bg_st,
+            adaptive_thresholds=adaptive_thresholds,
         )
 
+    foe_pred = FoePrediction()
     if v_cam_override is not None:
         v_dir = np.asarray(v_cam_override, dtype=np.float64)
         foe = {
@@ -757,52 +1246,91 @@ def detect_imo_v2(
             "v_dir_raw": v_dir,
             "valid": float(np.linalg.norm(v_dir)) >= 0.05,
             "inlier_frac": 1.0,
+            "prior_inlier_frac": 0.0,
             "tile_coverage": 1.0,
             "n_vectors": 0,
             "irls_steps_done": 0,
             "joint_refined": False,
+            "smoothed": False,
+            "coasted": False,
+            "n_track_rescued": 0,
             "time_surface": ts_res,
             "polarity_time_surfaces": pts,
         }
+        foe1_eff = foe
     elif stationary or not has_ts:
+        if foe_smoother is not None:
+            foe_smoother.reset()
         foe = {
             "v_dir": np.zeros(3, dtype=np.float64),
             "v_dir_raw": np.zeros(3, dtype=np.float64),
             "valid": False,
             "inlier_frac": 0.0,
+            "prior_inlier_frac": 0.0,
             "tile_coverage": 0.0,
             "n_vectors": 0,
             "irls_steps_done": 0,
             "joint_refined": False,
+            "smoothed": False,
+            "coasted": False,
+            "n_track_rescued": 0,
             "time_surface": ts_res,
             "polarity_time_surfaces": pts,
         }
+        foe1_eff = foe
     else:
-        foe = _run_foe(excl_grid=None)
+        v_prior = None
+        if foe_smoother is not None:
+            foe_pred = foe_smoother.predict(tc, imu_ts, cal_w, lag_s=lag_s, dR_override=dR_override)
+            if foe_pred.has_pred:
+                v_prior = foe_pred.v_pred
+        foe = _run_foe(excl_grid=None, v_prior=v_prior)
+        foe1_eff = foe_smoother.preview(foe, foe_pred) if foe_smoother is not None else foe
 
-    if foe["valid"] and has_ts and clusters:
-        kept = _run_filter(clusters, foe["v_dir"])
+    rescued_cids = set()
+    strong_cids = set()
+    if foe1_eff["valid"] and has_ts and clusters:
+        bg1 = foe1_eff.get("bg_stats")
+        kept = _run_filter(clusters, foe1_eff["v_dir"], bg_st=bg1)
+        committed = False
 
-        # Przebieg 2 (Joint Segmentation — Hua CVPR 2025): maskowanie silnych klastrów IMO i odszumienie FOE
+        # Przebieg 2 (Joint Segmentation — Hua CVPR 2025): maskowanie silnych, NIE-ratowanych IMO
         if joint_seg and v_cam_override is None and kept:
             conf_ids = [
                 c["cid"] for c in kept
-                if c["nf_vectors"] >= 8 and (c["nf_viol_frac"] >= 0.25 or c["nf_mean_dot"] < 0.20)
+                if (not c.get("track_rescued", False))
+                and c["nf_vectors"] >= 8
+                and (c["nf_viol_frac"] >= 0.25 or c["nf_mean_dot"] < 0.20)
             ]
             if conf_ids:
                 imo_grid = np.isin(lab, conf_ids)
                 if int(imo_grid.sum()) >= joint_min_imo_cells:
-                    foe2 = _run_foe(excl_grid=imo_grid)
+                    v_prior2 = foe_pred.v_pred if foe_pred.has_pred else None
+                    foe2 = _run_foe(excl_grid=imo_grid, v_prior=v_prior2)
                     if foe2["valid"]:
+                        if foe_smoother is not None:
+                            foe2 = foe_smoother.update(foe2, tc, foe_pred, is_stationary=False)
                         foe = foe2
-                        kept = _run_filter(clusters, foe["v_dir"])
+                        kept = _run_filter(clusters, foe["v_dir"], bg_st=foe.get("bg_stats"))
+                        committed = True
 
+        if not committed and foe_smoother is not None and v_cam_override is None:
+            foe = foe_smoother.update(foe, tc, foe_pred, is_stationary=False)
+
+        rescued_cids = {c["cid"] for c in kept if c.get("track_rescued", False)}
+        strong_cids = {c["cid"] for c in kept if c.get("strong_imo", False)}
+        foe["n_track_rescued"] = len(rescued_cids)
         if kept:
             pred_v2[ok] = np.isin(lab, [c["cid"] for c in kept])[cy[ok], cx[ok]]
         n_cl_v2 = len(kept)
     else:
+        if foe_smoother is not None and v_cam_override is None and not stationary and has_ts:
+            foe = foe_smoother.update(foe, tc, foe_pred, is_stationary=False)
         for c in clusters:
             c["is_imo"] = True
+            c["strong_imo"] = False
+            c["track_rescued"] = False
+            c["matched_track_id"] = -1
             c["nf_mean_dot"] = 0.0
             c["nf_viol_frac"] = 0.0
             c["nf_vectors"] = 0
@@ -819,6 +1347,9 @@ def detect_imo_v2(
         "pred_v2": pred_v2,
         "event_cluster": event_cluster,
         "cell_labels": lab,
+        "rescued_cids": rescued_cids,
+        "strong_cids": strong_cids,
+        "n_track_rescued": len(rescued_cids),
         "n_clusters_v1": len(clusters),
         "n_clusters_v2": n_cl_v2,
         "clusters": clusters,
