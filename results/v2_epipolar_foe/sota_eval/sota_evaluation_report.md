@@ -11,6 +11,7 @@
 | Etap potoku | F1 [%] | Recall [%] | Precision [%] | FPR [%] | fIoU [%] |
 |---|---:|---:|---:|---:|---:|
 | Ref A (brak kompensacji, $R=I$, 40 ms) | 25.08 | 72.40 | 16.83 | 45.18 | 24.20 |
+| Ref B ($SO(3)$ + pik kontrastu IWE, `peak_ratio=1,5`, 40 ms) | 13.34 | 56.47 | 7.75 | 70.86 | 13.09 |
 | Moduł I ($SO(3)$ IMU + Auto-Sync, 40 ms) | 31.77 | 68.81 | 23.09 | 27.41 | 27.75 |
 | Moduł I + II (FOE $S^2$ + AdaptNF, 40 ms) | 44.88 | 56.52 | 41.68 | 8.49 | 31.49 |
 | **Pełny M1+M2+M3 (fixed 40 ms, ZERO GT)** | 49.25 | 69.74 | 42.38 | 10.16 | 37.08 |
@@ -22,6 +23,7 @@
 | Etap potoku | F1 [%] | Recall [%] | Precision [%] | FPR [%] | fIoU [%] |
 |---|---:|---:|---:|---:|---:|
 | Ref A (brak kompensacji, $R=I$, 40 ms) | 39.89 | 73.25 | 34.25 | 40.54 | 35.49 |
+| Ref B ($SO(3)$ + pik kontrastu IWE, `peak_ratio=1,5`, 40 ms) | 21.82 | 53.66 | 17.51 | 70.98 | 18.83 |
 | Moduł I ($SO(3)$ IMU + Auto-Sync, 40 ms) | 44.74 | 70.92 | 38.78 | 28.05 | 38.15 |
 | Moduł I + II (FOE $S^2$ + AdaptNF, 40 ms) | 53.93 | 62.31 | 51.83 | 14.80 | 40.77 |
 | **Pełny M1+M2+M3 (fixed 40 ms, ZERO GT)** | 60.02 | 77.25 | 53.02 | 16.90 | 49.43 |
@@ -48,3 +50,4 @@
 1. **Wysoki procentowy `FPR` na sekwencjach statycznych (`scene6_03`, `scene15_05`)**: kamera spoczywa, więc tło niemal nie generuje zdarzeń (udział `N_neg` to zaledwie ułamek aktywności sceny, głównie szum sensora i odbicia/cienie wokół obiektu). W efekcie niewielka liczba zdarzeń na obrzeżu obiektu dzielona przez bardzo małe `N_neg` daje wysoki procent `FPR` mimo **wysokiej precyzji (`>80–85%`)** i bardzo wysokiego `F1` (`82–87%`).
 2. **Sekwencja `scene13_01` (gęste teksturowane tło ~6 Mev/s + wolniejszy IMO)**: podniesienie `dt_min` z `10 ms` do `15 ms` poprawiło F1 z `17,1% → 24,5%` (FPR `2,6% → 1,5%`, RT `1,32× → 1,60×`), ale na tej pojedynczej sekwencji stałe okno `40 ms` nadal daje wyższe F1 (`35,9%`), ponieważ w `15 ms` wolniejszy obiekt przemieszcza się tylko o ok. 2 px. Na wszystkich pozostałych 6 sekwencjach ruchomych tryb adaptacyjny `15–40 ms` wyraźnie wygrywa z `40 ms` (`MOVING 7` średnio `+10 pp` F1, `−42%` FPR, `2×` niższa latencja).
 3. **Projekcja na Raspberry Pi 5 (ARM Cortex-A76, 4 rdzenie)**: przy konserwatywnym przeliczniku ~`1,8×` względem pojedynczego rdzenia laptopa x86, wersja 2-wątkowa `M1 ‖ M2` osiąga szacunkowo `~10–18 ms/okno` w trybie adaptacyjnym `15–40 ms` (real-time na wszystkich sekwencjach, z dodatkowym przyspieszeniem sprzętowym ARM64 NEON).
+4. **Porównanie z referencją `Ref B` ($SO(3)$ + progowanie piku kontrastu IWE, `peak_ratio=1,5`)**: sama gęstość zalignowanego obrazu IWE nie odróżnia słabszych krawędzi tła i ich obrzeży od rozmytych obiektów IMO (`MOVING 7`: `FPR = 70,86%`, `F1 = 13,34%`, `fIoU = 13,09%`), ponieważ kontrast krawędzi tła w rzeczywistej scenie ma ogromną rozpiętość. Czasowa spójność połówek okna $D_{	ext{pol}}$ (Moduł I) redukuje `FPR` do `27,41%`, a pełny potok `M1+M2+M3 (adaptive 15–40 ms)` obniża `FPR` **12-krotnie** (`70,86% → 5,89%`) i podnosi `F1` **4,5-krotnie** (`13,34% → 59,67%`).

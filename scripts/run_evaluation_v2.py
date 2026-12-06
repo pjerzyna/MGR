@@ -190,7 +190,7 @@ def eval_sequence_full(seq_tuple, span_s=2.4, blur=3):
         return gt_cache[fid]
 
     taus = (0.3, 0.5)
-    stage_keys = ("ref_a", "mod1", "mod2_self", "full_fixed", "full_adaptive", "mod2_oracle")
+    stage_keys = ("ref_a", "ref_b", "mod1", "mod2_self", "full_fixed", "full_adaptive", "mod2_oracle")
     acc = {
         tau: {k: {"tp": 0, "fp": 0, "p": 0, "n": 0, "fious": [], "frags": []} for k in stage_keys}
         for tau in taus
@@ -232,6 +232,7 @@ def eval_sequence_full(seq_tuple, span_s=2.4, blur=3):
         idx_v = np.clip(np.searchsorted(vel_gt[:, 0], tc), 0, len(vel_gt) - 1)
         v_gt = vel_gt[idx_v, 1:4]
         spd_gt = float(np.linalg.norm(v_gt))
+        pred_b, _ = ev.detect_imo_iwe_peak(xs_c, ys_c, blur=blur, peak_ratio=1.5, support=1.0, min_cells=8)
 
         for tau in taus:
             pred_a, _ = ev.detect_imo(xs_raw, ys_raw, te, tc, blur=blur, tau=tau, support=1.0, min_cells=8, pe=pe)
@@ -288,6 +289,7 @@ def eval_sequence_full(seq_tuple, span_s=2.4, blur=3):
 
             for key, pr, cmask in (
                 ("ref_a", pred_a, None),
+                ("ref_b", pred_b, None),
                 ("mod1", res_self["pred_v1"], res_self["cell_labels"]),
                 ("mod2_self", res_self["pred_v2"], res_self["cell_cluster_v2"]),
                 ("full_fixed", pred_full, ref_cell),
@@ -880,6 +882,7 @@ def write_markdown_report(qual_rows, cpp_rows, save_path):
     ]
     for label, key in [
         ("Ref A (brak kompensacji, $R=I$, 40 ms)", "ref_a"),
+        ("Ref B ($SO(3)$ + pik kontrastu IWE, `peak_ratio=1,5`, 40 ms)", "ref_b"),
         ("Moduł I ($SO(3)$ IMU + Auto-Sync, 40 ms)", "mod1"),
         ("Moduł I + II (FOE $S^2$ + AdaptNF, 40 ms)", "mod2_self"),
         ("**Pełny M1+M2+M3 (fixed 40 ms, ZERO GT)**", "full_fixed"),
@@ -900,6 +903,7 @@ def write_markdown_report(qual_rows, cpp_rows, save_path):
     ]
     for label, key in [
         ("Ref A (brak kompensacji, $R=I$, 40 ms)", "ref_a"),
+        ("Ref B ($SO(3)$ + pik kontrastu IWE, `peak_ratio=1,5`, 40 ms)", "ref_b"),
         ("Moduł I ($SO(3)$ IMU + Auto-Sync, 40 ms)", "mod1"),
         ("Moduł I + II (FOE $S^2$ + AdaptNF, 40 ms)", "mod2_self"),
         ("**Pełny M1+M2+M3 (fixed 40 ms, ZERO GT)**", "full_fixed"),
@@ -941,6 +945,7 @@ def write_markdown_report(qual_rows, cpp_rows, save_path):
         "1. **Wysoki procentowy `FPR` na sekwencjach statycznych (`scene6_03`, `scene15_05`)**: kamera spoczywa, więc tło niemal nie generuje zdarzeń (udział `N_neg` to zaledwie ułamek aktywności sceny, głównie szum sensora i odbicia/cienie wokół obiektu). W efekcie niewielka liczba zdarzeń na obrzeżu obiektu dzielona przez bardzo małe `N_neg` daje wysoki procent `FPR` mimo **wysokiej precyzji (`>80–85%`)** i bardzo wysokiego `F1` (`82–87%`).",
         "2. **Sekwencja `scene13_01` (gęste teksturowane tło ~6 Mev/s + wolniejszy IMO)**: podniesienie `dt_min` z `10 ms` do `15 ms` poprawiło F1 z `17,1% → 24,5%` (FPR `2,6% → 1,5%`, RT `1,32× → 1,60×`), ale na tej pojedynczej sekwencji stałe okno `40 ms` nadal daje wyższe F1 (`35,9%`), ponieważ w `15 ms` wolniejszy obiekt przemieszcza się tylko o ok. 2 px. Na wszystkich pozostałych 6 sekwencjach ruchomych tryb adaptacyjny `15–40 ms` wyraźnie wygrywa z `40 ms` (`MOVING 7` średnio `+10 pp` F1, `−42%` FPR, `2×` niższa latencja).",
         "3. **Projekcja na Raspberry Pi 5 (ARM Cortex-A76, 4 rdzenie)**: przy konserwatywnym przeliczniku ~`1,8×` względem pojedynczego rdzenia laptopa x86, wersja 2-wątkowa `M1 ‖ M2` osiąga szacunkowo `~10–18 ms/okno` w trybie adaptacyjnym `15–40 ms` (real-time na wszystkich sekwencjach, z dodatkowym przyspieszeniem sprzętowym ARM64 NEON).",
+        "4. **Porównanie z referencją `Ref B` ($SO(3)$ + progowanie piku kontrastu IWE, `peak_ratio=1,5`)**: sama gęstość zalignowanego obrazu IWE nie odróżnia słabszych krawędzi tła i ich obrzeży od rozmytych obiektów IMO (`MOVING 7`: `FPR = 70,86%`, `F1 = 13,34%`, `fIoU = 13,09%`), ponieważ kontrast krawędzi tła w rzeczywistej scenie ma ogromną rozpiętość. Czasowa spójność połówek okna $D_{\text{pol}}$ (Moduł I) redukuje `FPR` do `27,41%`, a pełny potok `M1+M2+M3 (adaptive 15–40 ms)` obniża `FPR` **12-krotnie** (`70,86% → 5,89%`) i podnosi `F1` **4,5-krotnie** (`13,34% → 59,67%`).",
     ]
     save_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -971,11 +976,11 @@ def main():
             w.writerow([
                 "sequence", "category", "is_moving", "tau", "vicon_lag_ms", "auto_lag_ms", "auto_lag_valid",
                 "med_2d_epi_err_deg", "mean_3d_foe_err_deg", "mean_foe_jitter_deg", "neg_event_frac",
-                "ref_a_fpr", "mod1_fpr", "mod2_self_fpr", "full_fixed_fpr", "full_adaptive_fpr", "mod2_oracle_fpr",
-                "ref_a_prec", "mod1_prec", "mod2_self_prec", "full_fixed_prec", "full_adaptive_prec", "mod2_oracle_prec",
-                "ref_a_rec", "mod1_rec", "mod2_self_rec", "full_fixed_rec", "full_adaptive_rec",
-                "mod1_f1", "mod2_self_f1", "full_fixed_f1", "full_adaptive_f1", "mod2_oracle_f1",
-                "mod1_fiou", "full_fixed_fiou", "full_adaptive_fiou", "full_fixed_frags", "fpr_red_vs_m1",
+                "ref_a_fpr", "ref_b_fpr", "mod1_fpr", "mod2_self_fpr", "full_fixed_fpr", "full_adaptive_fpr", "mod2_oracle_fpr",
+                "ref_a_prec", "ref_b_prec", "mod1_prec", "mod2_self_prec", "full_fixed_prec", "full_adaptive_prec", "mod2_oracle_prec",
+                "ref_a_rec", "ref_b_rec", "mod1_rec", "mod2_self_rec", "full_fixed_rec", "full_adaptive_rec",
+                "ref_b_f1", "mod1_f1", "mod2_self_f1", "full_fixed_f1", "full_adaptive_f1", "mod2_oracle_f1",
+                "ref_b_fiou", "mod1_fiou", "full_fixed_fiou", "full_adaptive_fiou", "full_fixed_frags", "fpr_red_vs_m1",
             ])
             for r in rows:
                 for tk in ("0.3", "0.5"):
@@ -987,15 +992,15 @@ def main():
                         r["mean_3d_foe_err_deg"] if r["mean_3d_foe_err_deg"] is not None else "",
                         r["mean_foe_jitter_deg"] if r["mean_foe_jitter_deg"] is not None else "",
                         r["neg_event_frac"],
-                        round(d["ref_a"]["fpr"], 4), round(d["mod1"]["fpr"], 4), round(d["mod2_self"]["fpr"], 4),
+                        round(d["ref_a"]["fpr"], 4), round(d["ref_b"]["fpr"], 4), round(d["mod1"]["fpr"], 4), round(d["mod2_self"]["fpr"], 4),
                         round(d["full_fixed"]["fpr"], 4), round(d["full_adaptive"]["fpr"], 4), round(d["mod2_oracle"]["fpr"], 4),
-                        round(d["ref_a"]["precision"], 4), round(d["mod1"]["precision"], 4), round(d["mod2_self"]["precision"], 4),
+                        round(d["ref_a"]["precision"], 4), round(d["ref_b"]["precision"], 4), round(d["mod1"]["precision"], 4), round(d["mod2_self"]["precision"], 4),
                         round(d["full_fixed"]["precision"], 4), round(d["full_adaptive"]["precision"], 4), round(d["mod2_oracle"]["precision"], 4),
-                        round(d["ref_a"]["recall"], 4), round(d["mod1"]["recall"], 4), round(d["mod2_self"]["recall"], 4),
+                        round(d["ref_a"]["recall"], 4), round(d["ref_b"]["recall"], 4), round(d["mod1"]["recall"], 4), round(d["mod2_self"]["recall"], 4),
                         round(d["full_fixed"]["recall"], 4), round(d["full_adaptive"]["recall"], 4),
-                        round(d["mod1"]["f1"], 4), round(d["mod2_self"]["f1"], 4),
+                        round(d["ref_b"]["f1"], 4), round(d["mod1"]["f1"], 4), round(d["mod2_self"]["f1"], 4),
                         round(d["full_fixed"]["f1"], 4), round(d["full_adaptive"]["f1"], 4), round(d["mod2_oracle"]["f1"], 4),
-                        round(d["mod1"]["fiou"], 4), round(d["full_fixed"]["fiou"], 4), round(d["full_adaptive"]["fiou"], 4),
+                        round(d["ref_b"]["fiou"], 4), round(d["mod1"]["fiou"], 4), round(d["full_fixed"]["fiou"], 4), round(d["full_adaptive"]["fiou"], 4),
                         round(d["full_fixed"]["frags"], 2), round(d["fpr_red_vs_m1"], 2),
                     ])
 
