@@ -211,6 +211,136 @@ public:
         f.write(reinterpret_cast<const char*>(data.data()), data.size());
         return true;
     }
+
+    // Natywny zapis bezstratnego obrazu PNG (ISO/IEC 15948, RFC 1950/1951 — czysty C++17 STL,
+    // ZERO zależności zewnętrznych, ZERO std::system() / ImageMagick / libpng / zlib).
+    bool write_png(const std::string& path) const {
+        if (w <= 0 || h <= 0 || data.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 3) {
+            return false;
+        }
+        std::ofstream f(path, std::ios::binary);
+        if (!f.is_open()) return false;
+
+        auto put_be32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+            buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+            buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+            buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+            buf.push_back(static_cast<uint8_t>(v & 0xFF));
+        };
+
+        auto crc32_update = [](uint32_t crc, const uint8_t* ptr, size_t len) -> uint32_t {
+            static uint32_t table[256];
+            static bool init = false;
+            if (!init) {
+                for (uint32_t i = 0; i < 256; ++i) {
+                    uint32_t c = i;
+                    for (int k = 0; k < 8; ++k) {
+                        c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                    }
+                    table[i] = c;
+                }
+                init = true;
+            }
+            for (size_t i = 0; i < len; ++i) {
+                crc = table[(crc ^ ptr[i]) & 0xFFu] ^ (crc >> 8);
+            }
+            return crc;
+        };
+
+        auto write_chunk = [&](const char type[4], const uint8_t* payload, size_t len) {
+            std::vector<uint8_t> hdr;
+            hdr.reserve(8);
+            put_be32(hdr, static_cast<uint32_t>(len));
+            for (int i = 0; i < 4; ++i) hdr.push_back(static_cast<uint8_t>(type[i]));
+            f.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+            if (len > 0) {
+                f.write(reinterpret_cast<const char*>(payload), static_cast<std::streamsize>(len));
+            }
+            uint32_t crc = 0xFFFFFFFFu;
+            crc = crc32_update(crc, reinterpret_cast<const uint8_t*>(type), 4);
+            if (len > 0) crc = crc32_update(crc, payload, len);
+            crc ^= 0xFFFFFFFFu;
+            std::vector<uint8_t> crc_buf;
+            crc_buf.reserve(4);
+            put_be32(crc_buf, crc);
+            f.write(reinterpret_cast<const char*>(crc_buf.data()), 4);
+        };
+
+        // 1. Sygnatura PNG (8 bajtów)
+        static constexpr uint8_t PNG_SIG[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+        f.write(reinterpret_cast<const char*>(PNG_SIG), 8);
+
+        // 2. Chunk IHDR (13 bajtów: W, H, 8-bit RGB, brak przeplotu)
+        std::vector<uint8_t> ihdr;
+        ihdr.reserve(13);
+        put_be32(ihdr, static_cast<uint32_t>(w));
+        put_be32(ihdr, static_cast<uint32_t>(h));
+        ihdr.push_back(8); // bit depth
+        ihdr.push_back(2); // color type = Truecolor RGB
+        ihdr.push_back(0); // compression = deflate
+        ihdr.push_back(0); // filter = adaptive
+        ihdr.push_back(0); // interlace = none
+        write_chunk("IHDR", ihdr.data(), ihdr.size());
+
+        // 3. Przygotowanie strumienia scanline [0x00, R, G, B, ...] + suma kontrolna Adler-32
+        const size_t row_bytes = static_cast<size_t>(w) * 3;
+        const size_t raw_size = static_cast<size_t>(h) * (1 + row_bytes);
+        std::vector<uint8_t> raw(raw_size);
+        uint32_t adler_s1 = 1;
+        uint32_t adler_s2 = 0;
+        for (int y = 0; y < h; ++y) {
+            size_t dst_off = static_cast<size_t>(y) * (1 + row_bytes);
+            raw[dst_off] = 0; // filter type 0 (None)
+            const uint8_t* src_row = data.data() + static_cast<size_t>(y) * row_bytes;
+            std::copy(src_row, src_row + row_bytes, raw.begin() + static_cast<std::ptrdiff_t>(dst_off + 1));
+
+            // Aktualizacja Adler-32 z rzadkim modulo dla szybkości (bezpieczne do ~5552 bajtów naraz)
+            const uint8_t* p = raw.data() + dst_off;
+            size_t rem = 1 + row_bytes;
+            while (rem > 0) {
+                size_t chunk = std::min<size_t>(rem, 5552);
+                for (size_t i = 0; i < chunk; ++i) {
+                    adler_s1 += p[i];
+                    adler_s2 += adler_s1;
+                }
+                adler_s1 %= 65521u;
+                adler_s2 %= 65521u;
+                p += chunk;
+                rem -= chunk;
+            }
+        }
+
+        // 4. Strumień zlib (nagłówek 0x78 0x01 + bloki DEFLATE stored BTYPE=00 + Adler-32)
+        constexpr size_t MAX_BLK = 65535;
+        const size_t n_blocks = (raw_size + MAX_BLK - 1) / MAX_BLK;
+        std::vector<uint8_t> idat;
+        idat.reserve(2 + raw_size + n_blocks * 5 + 4);
+        idat.push_back(0x78); // CMF: DEFLATE, 32K window
+        idat.push_back(0x01); // FLG: no preset dict, FCHECK valid (0x7801 % 31 == 0)
+
+        size_t pos = 0;
+        while (pos < raw_size) {
+            size_t blk = std::min(MAX_BLK, raw_size - pos);
+            uint8_t bfinal = (pos + blk >= raw_size) ? 1u : 0u;
+            uint16_t len16 = static_cast<uint16_t>(blk);
+            uint16_t nlen16 = static_cast<uint16_t>(~len16);
+            idat.push_back(bfinal); // BFINAL | (BTYPE=00 << 1)
+            idat.push_back(static_cast<uint8_t>(len16 & 0xFF));
+            idat.push_back(static_cast<uint8_t>((len16 >> 8) & 0xFF));
+            idat.push_back(static_cast<uint8_t>(nlen16 & 0xFF));
+            idat.push_back(static_cast<uint8_t>((nlen16 >> 8) & 0xFF));
+            idat.insert(idat.end(),
+                        raw.begin() + static_cast<std::ptrdiff_t>(pos),
+                        raw.begin() + static_cast<std::ptrdiff_t>(pos + blk));
+            pos += blk;
+        }
+        put_be32(idat, (adler_s2 << 16) | adler_s1);
+        write_chunk("IDAT", idat.data(), idat.size());
+
+        // 5. Chunk IEND
+        write_chunk("IEND", nullptr, 0);
+        return f.good();
+    }
 };
 
 struct VizOptions {
@@ -246,14 +376,21 @@ inline ImageRGB render_imo_frame(
 
     ImageRGB img(W, H, bg_col);
 
-    // 1. Górny pasek statusu / metryk (24 px)
+    // 1. Górny pasek statusu / metryk (24 px — na wąskich sensorach np. GenX320 320x320 bezpieczne ułożenie bez nakładania)
     img.fill_rect(0, 0, W - 1, 23, bar_bg);
     img.draw_rect(0, 23, W - 1, 23, bar_line, 1);
 
-    img.draw_text(8, 6, title, text_col, 1);
-    if (!info_line.empty()) {
-        int info_w = static_cast<int>(info_line.size()) * 6;
-        img.draw_text(std::max(8, W - info_w - 10), 6, info_line, sub_col, 1);
+    int title_w = static_cast<int>(title.size()) * 6;
+    int info_w = static_cast<int>(info_line.size()) * 6;
+    if (!info_line.empty() && (8 + title_w + 12 + info_w + 10 > W)) {
+        // Wąski ekran (np. 320x320): 2 kompaktowe wiersze w nagłówku
+        img.draw_text(6, 3, title, text_col, 1);
+        img.draw_text(6, 13, info_line, sub_col, 1);
+    } else {
+        img.draw_text(8, 6, title, text_col, 1);
+        if (!info_line.empty()) {
+            img.draw_text(std::max(8, W - info_w - 10), 6, info_line, sub_col, 1);
+        }
     }
 
     // 2. Rysowanie zdarzeń tła (ruch własny kamery / ego-motion)

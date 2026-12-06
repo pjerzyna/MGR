@@ -371,7 +371,7 @@ def build_presentation() -> None:
 
     # 4 kafelki KPI na dole slajdu 1
     kpis = [
-        ("59,67% F1 / 41,75% fIoU", "MOVING 7 (adaptive 15–40 ms)\n> EMSGC 38,0% offline (16,5 s)", VIOLET),
+        ("59,67% F1 / 41,75% fIoU", "MOVING 7 (adaptive 15–40 ms)\n> Oracle GT FOE (34,20% fIoU)", VIOLET),
         ("4,8 – 10,1 ms / okno", "C++17 (2 wątki M1 ‖ M2)\n1,49× – 8,41× czasu rzecz.", GREEN),
         ("100% ZERO GT & 0 dep.", "Wyłącznie DVS + IMU w runtime\nCzysty C++17 STL pod RPi 5", ACCENT_CYAN),
         ("100,000% Parytetu", "0 różnic na 19,34 mln zdarzeń\n22/22 C++17 + 32/32 Python", AMBER),
@@ -470,7 +470,7 @@ def build_presentation() -> None:
     add_header_footer(
         s3, 3, "2. Przegląd literatury SOTA (Research ego-motion)",
         "Jak inni filtrują ego-motion w kamerach DVS? Porównanie podejść i ich ograniczeń",
-        "Odpowiedź na uwagę #4 promotora: zestawienie głównych nurtów badawczych (2018–2025) oraz luka, którą wypełnia nasz potok",
+        "Odpowiedź na uwagę #4 promotora: zestawienie głównych nurtów badawczych (2018–2026) oraz luka, którą wypełnia nasz potok",
     )
 
     sota_headers = ["Nurt / Praca SOTA", "Mechanizm filtracji ego-motion", "Główne ograniczenia", "Czas / Platforma"]
@@ -482,10 +482,10 @@ def build_presentation() -> None:
             "50–300 ms / okno\nCPU / GPU",
         ],
         [
-            "EMSGC (Graph-Cut MRF)\nZhou et al., IEEE T-RO '21",
-            "Wielomodelowa segmentacja ruchem na grafie MRF + iteracyjny EM",
-            "Wyłącznie OFFLINE (~16,5 s na 1 okno!); nieprzydatne w robotyce czasu rzeczywistego (~38,0% IoU)",
-            "~16 500 ms / okno\nOffline CPU",
+            "EMSGC (Graph-Cut MRF)\nZhou et al., IEEE TNNLS '21/'23",
+            "Wielomodelowa segmentacja ruchem na grafie MRF + iteracyjny EM (EV-IMO v1, 346×260)",
+            "Wyłącznie OFFLINE (~16,5 s/okno w re-ewal. Zhong ICRA '26!); bezużyteczne w robotyce RT",
+            "~16 500 ms / okno\nOffline CPU (346×260)",
         ],
         [
             "Sieci neuronowe (DL / SNN)\nEV-IMO '19, EVDodge '20, SpikeMS '21",
@@ -494,33 +494,33 @@ def build_presentation() -> None:
             "15–60 ms\nGPU (RTX / Jetson)",
         ],
         [
-            "Normal Flow + FOE Cheirality\nRen ECCV '24, Hua CVPR '25",
-            "Nierówność cheiralna n·u_epi ≥ 0 + Cauchy-IRLS + Joint Segmentation",
-            "Bez IMU wrażliwe na silną rotację; podatne na spoczynek (object hijacking) i ślepą plamę epipolarną",
-            "~20–50 ms\nCPU / Python",
+            "Normal Flow + FOE / Graph-Cut\nRen ECCV '24, Hua '25, Zhong ICRA '26",
+            "Cheiralność / Graph-Cut na gęstym Normal Flow z sieci VecKM Flow (+ IMU w Hua '25)",
+            "Hua '25 (77,4% IoU EVIMO2v2) i Zhong '26 wymagają GPU (VecKM Flow); Hua bez czasu RT",
+            "47,5 ms + GPU (Zhong)\nBrak RT (Hua arXiv '25)",
         ],
         [
             "NASZ POTOK (DVS + IMU)\nM1 + M2 + M3 (ZERO GT)",
             "SO(3) IMU + Auto-Sync + ON/OFF D_pol + ZUPT + FOE S² + AdaptNF + DVS-SORT + M3→M2",
-            "Ślepa plama epipolarna dla ruchu czysto radialnego od startu (bez głębi Z)",
-            "4,8–10,1 ms (CPU)\nC++17 STL → RPi 5",
+            "Niższe surowe IoU (38,1% na HUA-5) niż GPU VecKM; ślepa plama epipolarna bez głębi Z",
+            "4,8–10,1 ms (CPU)\nC++17 STL (0 NN/GPU)",
         ],
     ]
     add_styled_table(
         s3, 0.50, 1.24, 12.33, 4.45,
         sota_headers, sota_rows, [2.75, 3.65, 3.93, 2.00],
-        font_size=8.8, highlight_rows={4}, highlight_bg=SOFT_VIOLET, highlight_color=VIOLET,
+        font_size=8.6, highlight_rows={4}, highlight_bg=SOFT_VIOLET, highlight_color=VIOLET,
     )
 
     add_rect(s3, 0.50, 5.88, 12.33, 1.05, fill=SOFT_BLUE, border=BLUE, border_pt=1.0, rounded=True)
-    add_text(s3, 0.70, 5.96, 11.9, 0.26, "Jakie konkretne usprawnienia wnosimy względem literatury (2024–2025)?", size=10.5, bold=True, color=BLUE)
+    add_text(s3, 0.70, 5.96, 11.9, 0.26, "Jakie konkretne usprawnienia wnosimy względem literatury (2024–2026)?", size=10.5, bold=True, color=BLUE)
     add_bullets(
         s3, 0.70, 6.23, 11.9, 0.68,
         [
-            ("Fuzja z 6-osiowym IMU (bez GT):", "eliminuje rotację w 0,5–2 ms (Auto-Sync MAP-CMax), daje bramkę ZUPT w spoczynku oraz kompensację ΔR dla FOE S² i trackera."),
-            ("Adaptacyjność i czas rzeczywisty na CPU:", "Dual-Trigger 15–40 ms + adaptacyjny blur + adaptacyjne progi cheiralności + pętla M3→M2 → 41,75% fIoU (MOV-7) > EMSGC (38%) ponad 1000× szybciej."),
+            ("Fuzja z 6-osiowym IMU (bez GT i bez sieci NN):", "eliminuje rotację w 0,5–2 ms (Auto-Sync MAP-CMax), daje bramkę ZUPT w spoczynku oraz kompensację ΔR dla FOE S² i trackera."),
+            ("Adaptacyjność i czas rzeczywisty na CPU:", "Dual-Trigger 15–40 ms + Sobel/Hesjan + AdaptNF + M3→M2 → 41,75% fIoU (> Oracle GT 34,2%) w 4,8–10,1 ms (>1500× szybciej niż EMSGC)."),
         ],
-        size=9.3, space_after=2.5,
+        size=9.1, space_after=2.5,
     )
 
     # =========================================================================
@@ -615,7 +615,7 @@ def build_presentation() -> None:
     add_header_footer(
         s6, 6, "5. Moduł II — Filtr paralaksy translacyjnej (Bloki 9–13)",
         "Dlaczego samo SO(3) nie wystarcza? Dowód Oracle 3D i filtr FOE Normal Flow",
-        "Odrzucanie paralaksy tła bez znajomości głębi Z(u,v) i bez Vicona (Ren ECCV '24, Hua CVPR '25 + rozszerzenia S² i AdaptNF)",
+        "Odrzucanie paralaksy tła bez znajomości głębi Z(u,v) i bez Vicona (Ren ECCV '24, Hua arXiv '25 + rozszerzenia S² i AdaptNF)",
     )
 
     add_picture_fit(
@@ -690,7 +690,7 @@ def build_presentation() -> None:
     )
 
     # =========================================================================
-    # SLAJD 8: WYNIKI ILOŚCIOWE (REF A, REF B, M1, M2, M3 VS ORACLE & EMSGC)
+    # SLAJD 8: WYNIKI ILOŚCIOWE (REF A, REF B, M1, M2, M3 VS ORACLE & SOTA)
     # =========================================================================
     s8 = prs.slides.add_slide(blank)
     add_header_footer(
@@ -729,16 +729,16 @@ def build_presentation() -> None:
         accent=RED, bg=SOFT_RED, title_size=10.3, body_size=8.9, space_after=2.5,
     )
     add_card(
-        s8, 8.90, 3.12, 3.93, 1.75,
-        "2. Przewaga nad Oracle i EMSGC",
+        s8, 8.90, 3.06, 3.93, 1.88,
+        "2. Uczciwy kontekst: Oracle i SOTA",
         [
-            ("vs Oracle GT FOE:", "pełny adaptive (41,75% fIoU) bije nawet wariant z prawdziwą prędkością Vicona (34,20%) dzięki M3 + adapt. blur + refine!"),
-            ("vs EMSGC (T-RO '21):", "przekracza offline'owe 38,0% IoU (~16,5 s) działając >1000× szybciej."),
+            ("vs Oracle GT FOE:", "adapt (41,75% fIoU, d=6) bije wariant z Viconem (34,20%) dzięki M3 + adapt. blur + refine!"),
+            ("vs Hua '25 / EMSGC:", "surowe d=0 (HUA-5): 38,1% vs 77,4% Hua (sieć VecKM GPU, brak RT); klasyczne EMSGC (EV-IMO1) trwa ~16,5 s (>1500× wolniej)."),
         ],
-        accent=VIOLET, bg=SOFT_VIOLET, title_size=10.3, body_size=8.9, space_after=2.5,
+        accent=VIOLET, bg=SOFT_VIOLET, title_size=10.2, body_size=8.5, space_after=2.0,
     )
     add_card(
-        s8, 8.90, 5.03, 3.93, 1.76,
+        s8, 8.90, 5.08, 3.93, 1.71,
         "3. Rola każdego kolejnego etapu",
         [
             ("Ref A → M1:", "FPR 45,2% → 27,4% (zysk samego SO(3))."),
@@ -754,7 +754,7 @@ def build_presentation() -> None:
     s9 = prs.slides.add_slide(blank)
     add_header_footer(
         s9, 9, "8. Wydajność i inżynieria C++17 (ARM / Raspberry Pi 5)",
-        "Jakość fIoU per sekwencja (vs EMSGC 38%) oraz czas obliczeń C++17 (1T vs 2T M1 ‖ M2)",
+        "Jakość fIoU (vs Oracle GT 34,2%) oraz czas obliczeń C++17 (1T vs 2T M1 ‖ M2)",
     )
     add_picture_fit(
         s9, REPO / "results/v2_epipolar_foe/sota_eval/summary_final_m123_10seqs.png",
@@ -908,9 +908,9 @@ def build_presentation() -> None:
     add_bullets(
         s13, 1.10, 2.55, 5.15, 2.85,
         [
-            ("Pełny autonomiczny potok M1+M2+M3 (ZERO GT):", "MOV-7 F1 = 59,67%, fIoU = 41,75%, FPR = 5,89% (ALL-10: F1 = 66,36%, fIoU = 52,06%) — ponad EMSGC (38%)."),
+            ("Pełny autonomiczny potok M1+M2+M3 (ZERO GT):", "MOV-7 F1 = 59,67%, fIoU = 41,75%, FPR = 5,89% (ALL-10: F1 = 66,36%, fIoU = 52,06%) — bije Oracle GT (34,2%), >1500× szybciej od EMSGC."),
             ("Produkcyjny silnik C++17 STL (2 wątki M1 ‖ M2):", "4,76–10,06 ms/okno (1,5–8,4× RT), 100,000% parytetu bitowego (0 różnic na 19,34 mln zdarzeń), ASan+UBSan czysto."),
-            ("Kompletna dokumentacja i ablacje:", "Ref A, Ref B (pik IWE), Bilinear vs NN, sweep dt_min, Oracle 3D, kompendium 22 str. (MD/PDF)."),
+            ("Kompletna dokumentacja i ablacje:", "Ref A, Ref B (pik IWE), Bilinear vs NN, sweep dt_min, Oracle 3D, kompendium 23 str. (MD/PDF)."),
             ("Wizualizacja:", "interaktywny odtwarzacz PyQt6 (play_imo_live.py), generator 3-panelowy (visualize_imo.py) i C++ --viz."),
         ],
         size=10.2, color=LIGHT_TEXT, lead_color=WHITE, space_after=7.0,

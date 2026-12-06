@@ -198,7 +198,7 @@ $$S(x, y) = E^+ + E^- + L^+ + L^-, \qquad D_{\text{pol}}(x, y) = \frac{|E^+ - L^
 ## 4. Moduł II: Autonomiczny filtr paralaksy — Normal Flow FOE $S^2$ i Cheiralność (Bloki 9–13)
 
 - **Pliki źródłowe:** `python/evimo2/epipolar.py`, `cpp/include/epipolar.hpp`.
-- **Inspiracja literaturowa:** Ren et al. (ECCV 2024), Hua et al. (CVPR 2025), Benosman et al. (TNNLS 2014).
+- **Inspiracja literaturowa:** Ren et al. (ECCV 2024), Hua et al. (`arXiv:2507.14500`, 2025), Benosman et al. (TNNLS 2014).
 
 ### Blok 9: Bramka stacjonarności ZUPT z surowego IMU (ochrona przed *object hijacking*)
 - **Problem:** gdy kamera stoi w miejscu ($\mathbf{v}_{\text{cam}} = 0$), statyczne tło nie generuje zdarzeń — **100% zdarzeń pochodzi z ruchomego obiektu IMO**! Gdybyśmy mimo to uruchomili estymator FOE na zdarzeniach, estymator „uwierzyłby", że ruch obiektu jest ruchem całej kamery (złudzenie *pociągu ruszającego na stacji* / *object hijacking*) i **wyciąłby prawdziwy IMO jako tło**!
@@ -287,7 +287,7 @@ Klaster przechodzi filtr jako **IMO**, gdy:
 $$\text{vfrac} \ge \tau_{\text{viol}} \quad\lor\quad \text{mdot} < \tau_{\text{dot}}$$
 (lub awaryjnie gdy ma `< 4` efektywnych wektorów — zbyt mało danych do bezpiecznego odrzucenia). Dodatkowo oznaczamy silne, pewne detekcje flagą **`strong_imo`**: `sum_w >= 8` oraz (`vfrac >= max(0,25; tau_viol + 0,08)` lub `mdot < min(0,20; tau_dot - 0,10)`).
 
-#### 13.4. Joint Segmentation (Przebieg 2 — Hua CVPR 2025)
+#### 13.4. Joint Segmentation (Przebieg 2 — Hua et al., `arXiv:2507.14500`, 2025)
 Jeśli w Przebiegu 1 silne, **nie-ratowane** klastry IMO zajmują co najmniej **`joint_min_imo_cells = 120` komórek** (`~1920 px²`), budujemy maskę wykluczenia `imo_grid`, **wycinamy z niej wektory Normal Flow**, powtarzamy estymację FOE wyłącznie na czystym statycznym tle i wykonujemy finalną filtrację klastrów względem odszumionego FOE. W testach syntetycznych przy gigantycznym IMO zajmującym `38%` kadru zmniejsza to błąd FOE z **`62,5° → 0,1°`**!
 
 #### 13.5. Pętla zwrotna `M3 → M2`: Track-Assisted Epipolar Gating
@@ -378,9 +378,24 @@ Jeśli w Przebiegu 1 silne, **nie-ratowane** klastry IMO zajmują co najmniej **
 > **Dlaczego referencja `Ref B` (progowanie piku kontrastu IWE) wypada tak słabo?**  
 > Pomysł klasyfikacji przez wysokość piku gęstości w zalignowanym obrazie IWE (`I >= 1,5 · mean_nz → tło`, reszta → IMO) zakłada równomierny kontrast wszystkich krawędzi tła. W rzeczywistej scenie ciemniejsze i dalsze krawędzie tła oraz obrzeża grubych krawędzi mają znacznie mniejszą gęstość zdarzeń niż dominujące jasne krawędzie — przez co `~71%` zdarzeń tła spada poniżej progu piku (`FPR = 70,86%`, `F1 = 13,34%`), a wolny, bogato teksturowany IMO sam potrafi stworzyć ostry pik i zostać wycięty (`Recall = 56,47%`). Nasza dwukanałowa spójność czasowa $D_{\text{pol}}$ (Moduł I) jest niezmiennicza względem siły kontrastu krawędzi (`FPR = 27,41%`), a pełny potok `M1+M2+M3 (adaptive 15–40 ms)` redukuje `FPR` względem `Ref B` **12-krotnie** (`70,86% → 5,89%`) i podnosi `F1` **4,5-krotnie** (`13,34% → 59,67%`).
 
-> **Wniosek kluczowy vs literatura:** pełny potok `M1+M2+M3 (adaptive 15–40 ms)` **bez GT i w czasie rzeczywistym (`4,8–10,1 ms`)** przekracza nie tylko własny wariant Oracle FOE z Viconem (`34,20%` fIoU), lecz także klasyczną offline'ową metodę optymalizacji grafowej **EMSGC (Zhou et al., IEEE T-RO 2021: `38,0%` IoU w `~16,5 s/okno`)** — działając **>1000× szybciej**!
+> **Wniosek kluczowy z ablacji wewnętrznych (ten sam zbiór EVIMO2v2, ten sam protokół):** pełny potok `M1+M2+M3 (adaptive 15–40 ms)` **bez GT i w czasie rzeczywistym (`4,8–10,1 ms`)** przekracza nie tylko oba warianty bazowe (`Ref A`: `+34,6 pp` F1; `Ref B`: `+46,3 pp` F1), lecz także własny wariant **Oracle GT FOE z prawdziwą prędkością kamery z Vicona** (`41,75%` vs `34,20%` fIoU; `59,67%` vs `46,72%` F1)!
 
 ![Finalny wykres porównawczy jakości fIoU oraz wydajności C++17 na 10 sekwencjach EVIMO2](../results/v2_epipolar_foe/sota_eval/summary_final_m123_10seqs.png)
+
+### 7.1a. Rzetelne porównanie z literaturą SOTA (różnice zbiorów, protokołów IoU i sprzętu)
+
+W literaturze segmentacji IMO z kamer zdarzeniowych różne prace stosują **różne zbiory danych** (EV-IMO v1 `346×260` vs EVIMO2v2 `640×480`), **różne definicje masek/IoU** oraz **zupełnie inne budżety obliczeniowe** (offline CPU, sieci GPU `VecKM Flow` vs czysty C++17 CPU). Aby uniknąć nieuprawnionego porównywania „jabłek z gruszkami", poniżej zestawiamy zarówno nasze **`fIoU` (`dilate_px = 6`, szybkie IMO `v > 0,3 m/s`, wolne obiekty wykluczone z FP)**, jak i **surowe event-level IoU (`dilate_px = 0`, bez strefy wykluczenia)** na podzbiorach `MOVING 7`, `ALL 10` oraz dokładnie na **5 sekwencjach `HUA-5`** (`13-00, 13-05, 14-03, 14-04, 14-05`) z pracy Hua et al. (`arXiv:2507.14500`, 2025):
+
+| Metoda / Praca | Zbiór (rozdzielczość) | Architektura i sprzęt | Protokół IoU | Jakość IoU [%] | Czas / okno |
+|---|---|---|---|---:|---:|
+| **EMSGC** (Zhou et al., **IEEE TNNLS 2021/2023**) | EV-IMO v1 (`346×260`) | Klasyczna (CMax + Graph-Cut MRF, CPU, 0 NN) | Oryginalne gęste maski / re-ewal. Zhong ICRA '26 (`box`, `table`) | `76,81%` *(oryg.)* / `38,0%` *(Zhong '26)* | **`~16 500 ms`** *(offline!)* |
+| **EvMotionSeg** (Zhong et al., **IEEE ICRA 2026**) | EV-IMO v1 (`346×260`) | Graph-Cut na Normal Flow z **sieci `VecKM Flow` (GPU)** | Protokół Zhong ICRA '26 (`box`, `table`) | `55,0%` | `47,5 ms` CPU **+ GPU `VecKM`** |
+| **Hua, Yuan & Fermüller** (**`arXiv:2507.14500`, 2025**) | **EVIMO2v2** (`640×480`, `HUA-5`) | IMU + iteracyjna nadsegmentacja + **sieć `VecKM Flow` (GPU)** | Surowe event-level IoU (klatki z ruchomym IMO) | **`77,40%`** (`73,4–82,2%`) | *nie podano (brak RT)* |
+| **Nasz potok `M1+M2+M3` (`adaptive 15–40 ms`)** | **EVIMO2v2** (`640×480`, `HUA-5` / `MOV-7` / `ALL-10`) | **100% klasyczny CPU C++17 STL** (Sobel `3×3` + Hesjan + IMU, **0 NN, 0 GPU**) | Surowe `v > 0,05, d = 0` *(≈ Hua)* / nasze `fIoU (d = 6, excl)` | **`38,11%`** *(HUA-5 raw)* · **`30,11%`** *(MOV-7 raw)* / **`49,22%`** *(HUA-5)* · **`41,75%`** *(MOV-7)* · **`52,06%`** *(ALL-10)* | **`4,8–10,1 ms`** *(2T CPU, 1,5–8,4× RT)* |
+
+> **Uczciwa interpretacja naukowa:**
+> 1. **Dlaczego nie porównujemy wprost `41,75% fIoU` z `38,0%` EMSGC?** Ponieważ EMSGC opublikowano przed powstaniem EVIMO2 (2022) i testowano na mniejszym **EV-IMO v1 (`346×260`)**; w oryginale (gęste maski) EMSGC osiągało `76,81%`, a wynik `38,0%` pochodzi z rzadszej generacji masek w re-ewaluacji Zhong et al. (ICRA 2026). Realną, bezsporną przewagą nad EMSGC jest **ponad `1500×` krótszy czas obliczeń** (`4,8–10,1 ms` na `3,4×` większej matrycy VGA vs `~16,5 s` offline).
+> 2. **Skąd luka względem Hua et al. (2025) na EVIMO2v2 (`38,11%` raw vs `77,40%`)?** Zarówno Hua (2025), jak i Zhong (ICRA 2026) korzystają na wejściu z **nadzorowanej sieci neuronowej `VecKM Flow` na GPU** (gęsty, gładki przepływ normalny na granicach obiektów), a Hua wykonuje dodatkowo kosztowną iteracyjną nadsegmentację i hierarchiczne scalanie bez podanego budżetu czasu rzeczywistego. Nasz potok świadomie rezygnuje z sieci neuronowych i GPU na rzecz **deterministycznego, beztreningowego C++17 STL (`~5–10 ms` na CPU, gotowego na Raspberry Pi 5)**, osiągając w zamian niezawodną detekcję i śledzenie IMO w czasie rzeczywistym (`F1 = 59,67%`, `Recall = 70,95%`, `FPR = 5,89%` na `MOVING 7`).
 
 ### 7.2. Ablacja A/B: Bilinear Voting vs Nearest-Neighbor (wpływ na Auto-Sync, jakość i czas C++17)
 
@@ -541,3 +556,6 @@ W odpowiedzi na pytanie inżynierskie, *czy w naszym potoku warto zastąpić aku
 
 **P31: Dlaczego w potoku zastosowano dyskretnego Kalmana i całkowanie `1 ms` zamiast ciągłych B-splajnów trajektorii 6-DoF?**  
 **O:** Wewnątrz okna (`15–40 ms`) żyroskop IMU `1000 Hz` + sub-milisekundowy krok $\delta t_i$ dają już efektywnie ciągłą rotację (błąd `3e-5 px` w `0,5–2 ms`), bez kosztownej nieliniowej optymalizacji B-splajnów. Natomiast między asynchronicznymi oknami Dual-Trigger (`15..40 ms`) nasz **6-stanowy Kalman (DVS-SORT)** i **wygładzanie FOE $S^2$** pracują na **rzeczywistym czasie ciągłym $\Delta t$ [s]** ($F(\Delta t)$, $Q(\Delta t)$, $\alpha(\Delta t)$, IMU-CMC), a nie w skwantowanych krokach.
+
+**P32: Czy możemy wprost powiedzieć, że nasze `41,75% fIoU` bije EMSGC (`38,0%`), i jak wypadamy na tle Hua et al. (`arXiv 2025`)?**  
+**O:** **Nie** — nie wolno porównywać 1:1 różnych zbiorów i protokołów! EMSGC (Zhou et al., **IEEE TNNLS 2021/2023**) powstało przed EVIMO2 (2022) i testowano je na **EV-IMO v1 (`346×260`)** (`76,81%` w oryginale; `38,0%` i `~16,5 s/okno` w re-ewaluacji Zhong et al., ICRA 2026). Nasza bezsporna przewaga nad EMSGC to **`>1500×` niższy czas obliczeń** (`4,8–10,1 ms` na `3,4×` większej matrycy VGA). Na tym samym zbiorze **EVIMO2v2 (`HUA-5`)** w surowym protokole bez dylatacji (`d=0, v>0,05`) mamy **`38,11%` IoU** (`49,22%` przy `d=6`) wobec **`77,40%`** Hua (`arXiv:2507.14500`, 2025) — ale Hua używa **nadzorowanej sieci GPU `VecKM Flow`** i nie raportuje czasu real-time, podczas gdy nasz potok to **0 NN, 0 GPU, czysty C++17 STL na CPU (`~10–18 ms` na RPi 5)**, bijący w uczciwej ablacji własny wariant `Oracle GT FOE` (`41,75%` vs `34,20%` fIoU).

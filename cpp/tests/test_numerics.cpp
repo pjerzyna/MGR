@@ -11,10 +11,13 @@
 
 #include "camera.hpp"
 #include "calibration.hpp"
+#include "config.hpp"
 #include "rotcomp.hpp"
 #include "detector.hpp"
 #include "epipolar.hpp"
 #include "tracker.hpp"
+#include "pipeline.hpp"
+#include "viz.hpp"
 #include "npy.hpp"
 
 using namespace evimo2;
@@ -1210,6 +1213,236 @@ void test_refine_confirmed_mask_post_m3() {
     std::cout << "15->25 komórek, 1->3 zdarzeń IMO, tło=0 (OK)\n";
 }
 
+void test_sensor_config_json_loader() {
+    std::cout << "[23/26] Test wczytywania plików konfiguracyjnych JSON (EVIMO2 640x480 + GenX320 320x320)... ";
+    // 1. Profil EVIMO2
+    SensorConfig ev_cfg;
+    std::string err;
+    bool ok_ev = load_sensor_config_json("configs/evimo2_prophesee_gen3.json", ev_cfg, &err);
+    assert(ok_ev);
+    assert(ev_cfg.width == 640 && ev_cfg.height == 480);
+    assert(std::abs(ev_cfg.imu.R_imu2cam(0, 0) - (-1.0)) < 1e-12);
+    assert(std::abs(ev_cfg.imu.R_imu2cam(1, 1) - (-1.0)) < 1e-12);
+    assert(std::abs(ev_cfg.imu.R_imu2cam(2, 2) - 1.0) < 1e-12);
+    assert(std::abs(ev_cfg.imu.gyro_bias.x - (-0.0295)) < 1e-12);
+    assert(std::abs(ev_cfg.imu.nominal_lag_s - (-0.0157)) < 1e-12);
+    assert(ev_cfg.pipeline_defaults.has_n_target && ev_cfg.pipeline_defaults.n_target == 60000);
+    assert(ev_cfg.pipeline_defaults.has_joint_min_imo_cells && ev_cfg.pipeline_defaults.joint_min_imo_cells == 120);
+
+    // 2. Profil Raspberry Pi 5 + Prophesee GenX320 MIPI (320x320) z komentarzami // w JSON
+    SensorConfig gx_cfg;
+    bool ok_gx = load_sensor_config_json("configs/rpi5_genx320_mipi.json", gx_cfg, &err);
+    assert(ok_gx);
+    assert(gx_cfg.width == 320 && gx_cfg.height == 320);
+    assert(gx_cfg.has_intrinsics && std::abs(gx_cfg.intrinsics.fx - 265.0) < 1e-9);
+    assert(std::abs(gx_cfg.imu.R_imu2cam(0, 0) - 1.0) < 1e-12);
+    assert(std::abs(gx_cfg.imu.nominal_lag_s) < 1e-12);
+    assert(gx_cfg.pipeline_defaults.has_n_target && gx_cfg.pipeline_defaults.n_target == 20000);
+    assert(gx_cfg.pipeline_defaults.has_joint_min_imo_cells && gx_cfg.pipeline_defaults.joint_min_imo_cells == 40);
+
+    // 3. Walidacja musi odrzucić niepoprawną macierz obrotu (det = -1) i rozdzielczość niepodzielną przez 4
+    SensorConfig bad = gx_cfg;
+    bad.imu.R_imu2cam(0, 0) = -1.0; // det = -1 (odbicie zwierciadlane, nie SO(3))
+    bool bad_ok = bad.validate(&err);
+    assert(!bad_ok);
+    SensorConfig bad_res = gx_cfg;
+    bad_res.width = 321;
+    bool bad_res_ok = bad_res.validate(&err);
+    assert(!bad_res_ok);
+
+    std::cout << "EVIMO2(640x480) + GenX320(320x320) + walidacja SO(3) OK\n";
+}
+
+void test_streaming_pipeline_genx320_mipi() {
+    std::cout << "[24/26] Test strumieniowy ImoPipeline na konfiguracji GenX320 MIPI (320x320, paczki 2ms)... ";
+    PipelineConfig cfg;
+    std::string err;
+    bool ok_cfg = load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err);
+    assert(ok_cfg);
+    cfg.apply_sensor_defaults();
+    cfg.slice_mode = SliceMode::Adaptive;
+    cfg.dt_min_s = 0.015;
+    cfg.dt_max_s = 0.040;
+    cfg.n_target = 18000;
+    cfg.n_min = 1000;
+    cfg.threads = 2;
+    cfg.epipolar = true;
+    cfg.use_track = true;
+    cfg.track_min_hits = 2;
+    cfg.auto_lag = false;
+    cfg.auto_lag_online = false;
+
+    ImoPipeline pipe(cfg);
+    assert(pipe.width() == 320 && pipe.height() == 320);
+    assert(pipe.lut().width == 320 && pipe.lut().height == 320);
+    assert(pipe.is_parallel_m1_m2());
+
+    // Symulacja 160 ms napływu z kamery GenX320 MIPI (paczki co 2 ms) + IMU 1000 Hz (spoczynek ZUPT + ruchomy obiekt)
+    const double t0 = 1.0;
+    const double total_dur = 0.160;
+    const double batch_dt = 0.002;
+    std::vector<PipelineOutput> outputs;
+
+    for (int b = 0; b < static_cast<int>(total_dur / batch_dt); ++b) {
+        double tb0 = t0 + b * batch_dt;
+
+        // 2 próbki IMU (1000 Hz) — kamera w spoczynku (ZUPT)
+        for (int k = 0; k < 2; ++k) {
+            pipe.push_imu(ImuSample{tb0 + (k + 0.5) * 0.001, Vec3{0.0, 0.0, 0.0}, Vec3{0.0, 0.0, 9.81}});
+        }
+
+        // Paczka zdarzeń z ruchomego kwadratu 32x32 px poruszającego się z prędkością vx = +260 px/s
+        std::vector<RawEvent> batch;
+        batch.reserve(160);
+        for (int s = 0; s < 5; ++s) {
+            double te = tb0 + (s + 0.5) * (batch_dt / 5.0);
+            double cx = 90.0 + 260.0 * (te - t0);
+            double cy = 160.0;
+            for (int dy = -16; dy <= 16; dy += 2) {
+                int x_lead = static_cast<int>(std::round(cx + 16.0));
+                int x_trail = static_cast<int>(std::round(cx - 16.0));
+                int yy = static_cast<int>(std::round(cy + dy));
+                if (x_lead >= 0 && x_lead < 320 && yy >= 0 && yy < 320) {
+                    batch.push_back(RawEvent{te, static_cast<uint16_t>(x_lead), static_cast<uint16_t>(yy), 1});
+                }
+                if (x_trail >= 0 && x_trail < 320 && yy >= 0 && yy < 320) {
+                    batch.push_back(RawEvent{te, static_cast<uint16_t>(x_trail), static_cast<uint16_t>(yy), 0});
+                }
+            }
+        }
+        pipe.push_events(batch.data(), batch.size());
+
+        PipelineOutput out;
+        while (pipe.try_pop_window(out)) {
+            assert(out.detect.grid_w == 80 && out.detect.grid_h == 80); // 320 / 4 = 80
+            outputs.push_back(std::move(out));
+        }
+    }
+
+    assert(outputs.size() >= 3);
+    // Po histerezie min_hits=2 tracker M3 musi potwierdzić ruchomy obiekt na 320x320
+    bool confirmed_seen = false;
+    for (const auto& o : outputs) {
+        assert(o.imu_stationary);
+        if (!o.tracking.tracks.empty() && o.imo_event_count > 0) {
+            confirmed_seen = true;
+        }
+    }
+    assert(confirmed_seen);
+    std::cout << "okien=" << outputs.size() << ", siatka=80x80, potwierdzone ścieżki M3 OK\n";
+}
+
+void test_streaming_pipeline_thread_safety_and_parity() {
+    std::cout << "[25/26] Test wielowątkowości strumienia (MIPI || IMU || Consumer) i parytetu 1T==2T... ";
+    PipelineConfig cfg1;
+    std::string err;
+    bool ok_cfg = load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg1.sensor, &err);
+    assert(ok_cfg);
+    cfg1.apply_sensor_defaults();
+    cfg1.slice_mode = SliceMode::Fixed;
+    cfg1.window_s = 0.040;
+    cfg1.step_s = 0.040;
+    cfg1.n_min = 500;
+    cfg1.auto_lag = false;
+    cfg1.auto_lag_online = false;
+    cfg1.threads = 1;
+
+    PipelineConfig cfg2 = cfg1;
+    cfg2.threads = 2;
+
+    // Przygotuj deterministyczny strumień: rotacja + translacja tła + wyraźny IMO
+    std::vector<ImuSample> imu_stream;
+    std::vector<RawEvent> ev_stream;
+    const double t0 = 5.0;
+    for (int k = 0; k < 200; ++k) {
+        double t = t0 + k * 0.001;
+        imu_stream.push_back(ImuSample{t, Vec3{0.0, 0.3, 0.0}, Vec3{0.2, 0.0, 9.81}});
+    }
+    for (int k = 0; k < 140; ++k) {
+        double t = t0 + k * 0.001;
+        // Krawędzie tła + ruchomy obiekt
+        for (int j = 0; j < 20; ++j) {
+            uint16_t bx = static_cast<uint16_t>(30 + ((j * 13 + k / 3) % 260));
+            uint16_t by = static_cast<uint16_t>(30 + ((j * 17) % 260));
+            ev_stream.push_back(RawEvent{t, bx, by, static_cast<uint8_t>(j & 1)});
+        }
+        uint16_t ox = static_cast<uint16_t>(std::clamp(static_cast<int>(100 + 220.0 * (t - t0)), 10, 300));
+        for (int dy = -12; dy <= 12; dy += 2) {
+            ev_stream.push_back(RawEvent{t, ox, static_cast<uint16_t>(160 + dy), 1});
+        }
+    }
+
+    ImoPipeline p1(cfg1);
+    ImoPipeline p2(cfg2);
+
+    // 1T sekwencyjnie
+    p1.push_imu(imu_stream.data(), imu_stream.size());
+    p1.push_events(ev_stream.data(), ev_stream.size());
+    std::vector<PipelineOutput> out1;
+    p1.process_available([&](const PipelineOutput& o) { out1.push_back(o); });
+
+    // 2T z równoległymi wątkami producentów (symulacja osobnego wątku SPI IMU i callbacku MIPI CSI-2)
+    std::thread th_imu([&]() {
+        for (size_t i = 0; i < imu_stream.size(); i += 5) {
+            size_t cnt = std::min<size_t>(5, imu_stream.size() - i);
+            p2.push_imu(imu_stream.data() + i, cnt);
+        }
+    });
+    std::thread th_ev([&]() {
+        for (size_t i = 0; i < ev_stream.size(); i += 64) {
+            size_t cnt = std::min<size_t>(64, ev_stream.size() - i);
+            p2.push_events(ev_stream.data() + i, cnt);
+        }
+    });
+    th_imu.join();
+    th_ev.join();
+
+    std::vector<PipelineOutput> out2;
+    p2.process_available([&](const PipelineOutput& o) { out2.push_back(o); });
+
+    assert(out1.size() >= 2 && out1.size() == out2.size());
+    for (size_t i = 0; i < out1.size(); ++i) {
+        assert(out1[i].n_events == out2[i].n_events);
+        assert(out1[i].imo_event_count == out2[i].imo_event_count);
+        assert(out1[i].detect.is_imo == out2[i].detect.is_imo);
+        assert(out1[i].detect.event_cluster == out2[i].detect.event_cluster);
+    }
+    std::cout << "okien=" << out1.size() << ", 1T==2T 0 różnic bitowych (OK)\n";
+}
+
+void test_native_png_writer() {
+    std::cout << "[26/26] Test natywnego zapisu PNG bez std::system/ImageMagick (ISO/IEC 15948)... ";
+    // Obraz GenX320 (320x320) z celowo wieloma blokami DEFLATE (> 65535 B -> 320*961 = 307520 B)
+    ImageRGB img(320, 320, ColorRGB{14, 16, 20});
+    img.fill_rect(40, 40, 120, 120, ColorRGB{255, 60, 60});
+    img.draw_rect(38, 38, 122, 122, ColorRGB{255, 220, 40}, 2);
+    img.draw_text(10, 8, "GENX320 MIPI TEST", ColorRGB{240, 245, 255}, 1);
+
+    std::string tmp_path = (std::filesystem::temp_directory_path() / "evimo2_test_native.png").string();
+    bool ok_png = img.write_png(tmp_path);
+    assert(ok_png);
+
+    // Weryfikacja sygnatury PNG, IHDR (320x320 RGB) i chunka kończącego IEND
+    std::ifstream f(tmp_path, std::ios::binary);
+    assert(f.is_open());
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    assert(bytes.size() > 300000); // nieskompresowany bezstratny PNG 320x320 RGB
+    const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    for (int i = 0; i < 8; ++i) assert(bytes[static_cast<size_t>(i)] == sig[i]);
+    // IHDR type at offset 12..15, width at 16..19, height at 20..23
+    assert(bytes[12] == 'I' && bytes[13] == 'H' && bytes[14] == 'D' && bytes[15] == 'R');
+    uint32_t w_be = (uint32_t(bytes[16]) << 24) | (uint32_t(bytes[17]) << 16) | (uint32_t(bytes[18]) << 8) | bytes[19];
+    uint32_t h_be = (uint32_t(bytes[20]) << 24) | (uint32_t(bytes[21]) << 16) | (uint32_t(bytes[22]) << 8) | bytes[23];
+    assert(w_be == 320 && h_be == 320 && bytes[24] == 8 && bytes[25] == 2);
+    // Końcowy chunk IEND (12 bajtów na końcu: 00 00 00 00 'I' 'E' 'N' 'D' AE 42 60 82)
+    size_t n = bytes.size();
+    assert(bytes[n - 8] == 'I' && bytes[n - 7] == 'E' && bytes[n - 6] == 'N' && bytes[n - 5] == 'D');
+    assert(bytes[n - 4] == 0xAE && bytes[n - 3] == 0x42 && bytes[n - 2] == 0x60 && bytes[n - 1] == 0x82);
+
+    std::filesystem::remove(tmp_path);
+    std::cout << "320x320 RGB (" << bytes.size() << " B, IHDR+IDAT+IEND CRC OK)\n";
+}
+
 int main(int argc, char** argv) {
     std::cout << "============================================================\n";
     std::cout << "      TESTY JEDNOSTKOWE I WALIDACJA NUMERYCZNA C++ (EVIMO2) \n";
@@ -1239,6 +1472,10 @@ int main(int argc, char** argv) {
     test_adaptive_thresholds_and_foe_zone();
     test_adaptive_blur_and_post_consolidation();
     test_refine_confirmed_mask_post_m3();
+    test_sensor_config_json_loader();
+    test_streaming_pipeline_genx320_mipi();
+    test_streaming_pipeline_thread_safety_and_parity();
+    test_native_png_writer();
 
     std::cout << "============================================================\n";
     std::cout << "           WSZYSTKIE TESTY ZAKOŃCZONE SUKCESEM!             \n";

@@ -5,7 +5,7 @@ Finalny stos SOTA (100,000% parytetu Python <-> C++17, zero Vicona / Ground Trut
   - Auto-Sync IMU-DVS: automatyczna synchronizacja czasowa MAP-CMax (Gallego 2018/2022)
   - Polaryzacja ON/OFF: dwukanałowa mapa residuów D_pol (z adaptacyjnym blur r=2 dla wlen < 25 ms) i SAE
   - Sobel 3x3 + Hesjan: filtr płaskości/krzywizny płaszczyzny czasowej (Ren ECCV 2024)
-  - Cauchy-IRLS + JointSeg + FOE S^2 (IMU ΔR + SLERP): odporna i stabilna estymacja FOE (Hua CVPR 2025)
+  - Cauchy-IRLS + JointSeg + FOE S^2 (IMU ΔR + SLERP): odporna i stabilna estymacja FOE (Hua et al., arXiv 2025)
   - AdaptNF + Strefa FOE: statystycznie adaptacyjne progi (test Z / 2σ) i ważenie kątem do FOE
   - Moduł III (DVS-SORT) + pętla M3->M2 (Track-Assisted Gating) + konsolidacja po M2 i domknięcie po M3
   - Silnik C++17 z równoległością M1 || M2 Pass 1 (2 wątki, zero zewn. zależności)
@@ -773,7 +773,7 @@ def render_summary_chart_dark(qual_rows, cpp_rows, save_path, tau_key="0.3"):
 
 def render_thesis_highlight_chart(qual_rows, cpp_rows, save_path, tau_key="0.3"):
     """Jasny, publikacyjny 2-panelowy wykres do prezentacji i pracy magisterskiej:
-      (L) Progresja fIoU [%] (Ref A -> M1 -> M1+M2+M3 fixed -> M1+M2+M3 adaptive 15-40ms) z linią EMSGC 38%
+      (L) Progresja fIoU [%] (Ref A -> M1 -> M1+M2+M3 fixed -> M1+M2+M3 adaptive 15-40ms) z linią Oracle GT FOE (MOV-7)
       (R) Wydajność C++17 (1T vs 2T M1||M2, fixed 40ms vs adaptive 15-40ms) + współczynnik RT.
     """
     # Sort: 7 ruchomych najpierw, potem 3 statyczne
@@ -801,7 +801,8 @@ def render_thesis_highlight_chart(qual_rows, cpp_rows, save_path, tau_key="0.3")
     ax1.bar(x - 0.5*w, fiou_m1,  width=w, color="#f59e0b", alpha=0.90, label="Moduł I (SO(3) IMU)")
     ax1.bar(x + 0.5*w, fiou_fix, width=w, color="#10b981", alpha=0.92, label="M1+M2+M3 fixed 40 ms")
     ax1.bar(x + 1.5*w, fiou_adp, width=w, color="#7c3aed", alpha=0.92, label="M1+M2+M3 adapt 15–40 ms")
-    ax1.axhline(38.0, color="#334155", linestyle="--", lw=1.4, label="EMSGC (Zhou 2021, offline ~16,5 s): 38,0%")
+    orc_mov_fiou = np.mean([r["by_tau"][tau_key]["mod2_oracle"]["fiou"] * 100 for r in q_ord if r["is_moving"]])
+    ax1.axhline(orc_mov_fiou, color="#334155", linestyle="--", lw=1.4, label=f"Oracle GT FOE (Vicon, MOV-7): {orc_mov_fiou:.1f}%")
     ax1.axvline(6.5, color="#94a3b8", linestyle=":", lw=1.3)
     ax1.axvspan(6.5, len(q_ord) - 0.35, color="#f1f5f9", alpha=0.55, zorder=0)
     ax1.text(5.05, 108.5, "Ruch kamery (7 sek.)", ha="center", va="top", fontsize=9.0, fontweight="bold", color="#334155")

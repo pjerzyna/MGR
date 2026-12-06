@@ -1,0 +1,988 @@
+// pipeline.hpp: Production-ready, zero-dependency streaming ImoPipeline (M1 + M2 + M3) in pure C++17 STL.
+// Designed for live MIPI CSI-2 event cameras (e.g. Raspberry Pi 5 + Prophesee GenX320 320x320) + IMU
+// as well as zero-copy offline EVIMO2 evaluation (640x480), preserving 100% bit-exact parity.
+//
+// Example live integration on Raspberry Pi 5 (Prophesee GenX320 over MIPI CSI-2 + IMU thread):
+//
+//   evimo2::PipelineConfig cfg;
+//   std::string err;
+//   evimo2::load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err);
+//   cfg.apply_sensor_defaults();
+//   evimo2::ImoPipeline pipe(cfg);
+//
+//   // From IMU I2C/SPI reader thread (400-1000 Hz):
+//   pipe.push_imu(evimo2::ImuSample{t_s, {gx, gy, gz}, {ax, ay, az}});
+//
+//   // From MIPI CSI-2 CD event callback (e.g. Metavision SDK / V4L2):
+//   pipe.push_events(batch.data(), batch.size());
+//
+//   // From processing loop (or same thread):
+//   evimo2::PipelineOutput out;
+//   while (pipe.try_pop_window(out)) {
+//       for (const auto& tr : out.tracking.tracks) { /* tr.id, tr.x, tr.y, tr.vx, tr.vy */ }
+//   }
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "camera.hpp"
+#include "calibration.hpp"
+#include "config.hpp"
+#include "rotcomp.hpp"
+#include "detector.hpp"
+#include "epipolar.hpp"
+#include "tracker.hpp"
+
+namespace evimo2 {
+
+// Lekki trwały wątek roboczy (czysty C++17 STL, zero narzutu spawn/join per okno — idealny pod 4-rdzeniowe ARM RPi 5)
+class PersistentWorker {
+public:
+    PersistentWorker() : th_([this]() { loop(); }) {}
+    ~PersistentWorker() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_one();
+        if (th_.joinable()) th_.join();
+    }
+
+    PersistentWorker(const PersistentWorker&) = delete;
+    PersistentWorker& operator=(const PersistentWorker&) = delete;
+
+    void submit(std::function<void()> fn) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = std::move(fn);
+            busy_ = true;
+        }
+        cv_work_.notify_one();
+    }
+
+    void wait() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [this]() { return !busy_; });
+    }
+
+private:
+    void loop() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [this]() { return stop_ || busy_; });
+                if (stop_ && !busy_) return;
+                task = std::move(fn_);
+            }
+            if (task) task();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                busy_ = false;
+            }
+            cv_done_.notify_one();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::function<void()> fn_;
+    bool busy_ = false;
+    bool stop_ = false;
+    std::thread th_;
+};
+
+// Surowe zdarzenie DVS (POD kompatybilne z paczkami MIPI CSI-2 / Metavision SDK EventCD)
+struct RawEvent {
+    double t = 0.0;        // Monotoniczny czas zdarzenia [s]
+    uint16_t x = 0;        // Współrzędna kolumny [0 .. W-1]
+    uint16_t y = 0;        // Współrzędna wiersza [0 .. H-1]
+    uint8_t p = 1;         // Polaryzacja: 1 = ON, 0 = OFF
+};
+
+// Pojedyncza próbka z 6-osiowego IMU (surowy żyroskop + surowy akcelerometr)
+struct ImuSample {
+    double t = 0.0;        // Monotoniczny czas próbki [s]
+    Vec3 gyro;             // Surowa prędkość kątowa [rad/s] w układzie IMU
+    Vec3 acc;              // Surowe przyspieszenie liniowe [m/s^2] (do bramki ZUPT)
+};
+
+enum class SliceMode {
+    Fixed,
+    Adaptive
+};
+
+// Pełna konfiguracja potoku ImoPipeline (sensor + M1 + M2 + M3 + okienkowanie strumieniowe)
+struct PipelineConfig {
+    SensorConfig sensor = SensorConfig::evimo2_default();
+
+    // Okienkowanie (Dual-Trigger Adaptive lub Fixed)
+    SliceMode slice_mode = SliceMode::Adaptive;
+    double window_s = 0.040;
+    double step_s = 0.040;
+    double dt_min_s = 0.015;
+    double dt_max_s = 0.040;
+    size_t n_target = 60000;
+    size_t n_min = 5000;
+
+    // Tor wspólny i Moduł I
+    int blur = 3;
+    float tau = 0.3f;
+    float support = 1.0f;
+    int min_cells = 8;
+    bool use_lut = true;
+    bool use_polarity = true;
+    bool no_comp = false;
+    bool use_adaptive_blur = true;
+    bool log_contrast = false;
+    std::string detector_mode = "residual"; // "residual" (D_pol) lub "iwe_peak" (Ref B)
+    float peak_ratio = 1.5f;
+
+    // Synchronizacja czasowa IMU-DVS
+    bool auto_lag = true;
+    bool auto_lag_online = false;           // Automatyczna kalibracja opóźnienia na starcie strumienia LIVE
+    double auto_lag_warmup_s = 1.0;         // Horyzont bufora przed auto-kalibracją w trybie LIVE [s]
+    double lag_s = LAG_CONST_S;
+
+    // Moduł II (FOE S^2 + Normal Flow Cheirality + JointSeg + AdaptNF)
+    bool epipolar = true;
+    double epipolar_min_speed = 0.05;
+    double nf_min_viol_frac = 0.12;
+    double nf_max_mean_dot = 0.37;
+    int irls_iters = 2;
+    bool use_joint_seg = true;
+    int joint_min_imo_cells = 120;
+    bool use_foe_smooth = true;
+    bool use_adaptive_nf = true;
+    bool use_track_gate = true;
+
+    // Moduł III (DVS-SORT + konsolidacja po M2 + domknięcie po M3)
+    bool use_track = true;
+    int track_min_hits = 2;
+    int track_max_age = 3;
+    int track_instant_events = 3500;
+    bool use_consolidate = true;
+    int merge_gap_cells = 2;
+    int refine_close = 1;
+    bool refine_fill = true;
+
+    // Wydajność i bezpieczeństwo pamięci (embedded RPi 5)
+    int threads = 2;                        // 2 = równoległe M1 || M2 Pass 1 na PersistentWorker
+    double imu_buffer_horizon_s = 2.5;      // Maksymalny horyzont trzymany w buforze IMU [s]
+    double imu_wait_grace_s = 0.050;        // Max oczekiwanie na spóźnione próbki IMU [s] (ochrona przed blokadą)
+    size_t event_buffer_max = 500000;       // Twardy limit kolejki zdarzeń przeciw OOM
+
+    // Przepisuje domyślne parametry z sekcji "pipeline" pliku konfiguracyjnego sensora
+    void apply_sensor_defaults() {
+        lag_s = sensor.imu.nominal_lag_s;
+        const auto& d = sensor.pipeline_defaults;
+        if (d.has_slice_mode) slice_mode = (d.slice_mode == "adaptive") ? SliceMode::Adaptive : SliceMode::Fixed;
+        if (d.has_window_ms) window_s = d.window_ms * 1e-3;
+        if (d.has_step_ms) step_s = d.step_ms * 1e-3;
+        if (d.has_dt_min_ms) dt_min_s = d.dt_min_ms * 1e-3;
+        if (d.has_dt_max_ms) dt_max_s = d.dt_max_ms * 1e-3;
+        if (d.has_n_target) n_target = d.n_target;
+        if (d.has_n_min) n_min = d.n_min;
+        if (d.has_blur) blur = d.blur;
+        if (d.has_tau) tau = d.tau;
+        if (d.has_support) support = d.support;
+        if (d.has_min_cells) min_cells = d.min_cells;
+        if (d.has_joint_min_imo_cells) joint_min_imo_cells = d.joint_min_imo_cells;
+        if (d.has_threads) threads = std::max(1, d.threads);
+        if (d.has_auto_lag) auto_lag = d.auto_lag;
+        if (d.has_use_lut) use_lut = d.use_lut;
+        if (d.has_use_polarity) use_polarity = d.use_polarity;
+        if (d.has_epipolar) epipolar = d.epipolar;
+        if (d.has_use_track) use_track = d.use_track;
+    }
+};
+
+// Wynik przetworzenia pojedynczego okna czasowego przez ImoPipeline
+struct PipelineOutput {
+    double tc = 0.0;
+    double wlen = 0.0;
+    size_t n_events = 0;
+    bool triggered_by_count = false;
+
+    DetectResult detect;
+    TrackStepResult tracking;
+    FoeEstimate foe;
+    IweContrastStats iwe_stats;
+
+    bool imu_stationary = false;
+    bool used_short_blur = false;
+    int v1_clusters = 0;
+    int merged_fragments = 0;
+    size_t imo_event_count = 0;
+
+    // Profilowanie per etap [ms]
+    double undist_ms = 0.0;
+    double warp_ms = 0.0;
+    double detect_ms = 0.0;
+    double epipolar_ms = 0.0;
+    double track_ms = 0.0;
+    double total_ms = 0.0;
+};
+
+// Wydzielona klasa strumieniowa i obliczeniowa pełnego potoku M1 + M2 + M3 (czysty C++17 STL).
+// Bezpiecznie separuje warstwę pozyskiwania danych (MIPI CSI-2 / plik .npy / ROS2) od algorytmu.
+class ImoPipeline {
+public:
+    explicit ImoPipeline(const PipelineConfig& cfg)
+        : cfg_(cfg), lag_s_(cfg.lag_s), online_sync_done_(!cfg.auto_lag_online) {
+        std::string err;
+        if (!cfg_.sensor.validate(&err)) {
+            throw std::invalid_argument("ImoPipeline: nieprawidłowa konfiguracja sensora: " + err);
+        }
+
+        // Prekomputacja tablicy LUT O(1) dla zadanej rozdzielczości (np. 640x480 lub GenX320 320x320)
+        if (cfg_.use_lut && cfg_.sensor.has_intrinsics) {
+            lut_.init(cfg_.sensor.intrinsics, cfg_.sensor.width, cfg_.sensor.height, 8);
+        }
+
+        // Parametry detektora M1 i trackera M3
+        det_params_.blur = cfg_.blur;
+        det_params_.tau = cfg_.tau;
+        det_params_.support = cfg_.support;
+        det_params_.min_cells = cfg_.min_cells;
+
+        TrackerParams tr_p;
+        tr_p.min_hits = cfg_.track_min_hits;
+        tr_p.max_age = cfg_.track_max_age;
+        tr_p.instant_confirm_events = cfg_.track_instant_events;
+        tracker_ = DvsSortTracker(tr_p);
+
+        win_.intr = cfg_.sensor.intrinsics;
+
+        // Trwały wątek dla równoległego M1 || M2 Pass 1 (gdy threads >= 2 i autonomiczne epipolar)
+        if (cfg_.threads >= 2 && cfg_.epipolar) {
+            worker_ = std::make_unique<PersistentWorker>();
+        }
+    }
+
+    ImoPipeline(const ImoPipeline&) = delete;
+    ImoPipeline& operator=(const ImoPipeline&) = delete;
+
+    // -------------------------------------------------------------------------
+    // 1. Konfiguracja i stan runtime
+    // -------------------------------------------------------------------------
+    const PipelineConfig& config() const { return cfg_; }
+    int width() const { return cfg_.sensor.width; }
+    int height() const { return cfg_.sensor.height; }
+    double lag_s() const { return lag_s_; }
+    void set_lag_s(double lag_s) { lag_s_ = lag_s; online_sync_done_ = true; }
+    bool is_parallel_m1_m2() const { return worker_ != nullptr; }
+    const UndistortLUT& lut() const { return lut_; }
+    const LagSyncResult& last_lag_sync() const { return last_lag_sync_; }
+
+    // Dostęp bez kopiowania do buforów ostatniego okna (np. dla wizualizacji lub diagnostyki)
+    const std::vector<float>& last_xs() const { return xs_; }
+    const std::vector<float>& last_ys() const { return ys_; }
+    const EventWindow& last_window() const { return win_; }
+
+    // Resetuje stan czasowy (FOE S^2, DVS-SORT oraz bufory strumieniowe) bez przebudowy LUT
+    void reset() {
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        ev_buf_.clear();
+        ev_head_ = 0;
+        imu_ts_.clear();
+        imu_cal_w_.clear();
+        imu_raw_acc_.clear();
+        stream_win_start_set_ = false;
+        stream_win_start_t_ = 0.0;
+        online_sync_done_ = !cfg_.auto_lag_online;
+        tracker_.reset();
+        foe_smoother_.reset();
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Interfejs strumieniowy (thread-safe dla osobnych wątków MIPI DVS i IMU)
+    // -------------------------------------------------------------------------
+
+    // Dodaje surową próbkę IMU (automatycznie stosuje R_imu2cam i gyro_bias z SensorConfig)
+    void push_imu(const ImuSample& sample) {
+        push_imu(&sample, 1);
+    }
+
+    void push_imu(const ImuSample* samples, size_t count) {
+        if (!samples || count == 0) return;
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& s = samples[i];
+            if (!imu_ts_.empty() && s.t < imu_ts_.back()) {
+                continue; // Ignoruj próbki spoza porządku monotonicznego
+            }
+            imu_ts_.push_back(s.t);
+            imu_cal_w_.push_back(cfg_.sensor.imu.calibrate_gyro(s.gyro));
+            imu_raw_acc_.push_back(s.acc);
+        }
+        trim_imu_locked();
+    }
+
+    // Wariant dla zewnętrznie skalibrowanego żyroskopu (np. z gotowego modułu VIO)
+    void push_imu_calibrated(double t, const Vec3& cal_w, const Vec3& raw_acc) {
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        if (!imu_ts_.empty() && t < imu_ts_.back()) return;
+        imu_ts_.push_back(t);
+        imu_cal_w_.push_back(cal_w);
+        imu_raw_acc_.push_back(raw_acc);
+        trim_imu_locked();
+    }
+
+    // Dodaje paczkę surowych zdarzeń prosto z callbacku MIPI CSI-2 / Metavision SDK
+    void push_events(const RawEvent* events, size_t count) {
+        if (!events || count == 0) return;
+        const uint16_t max_x = static_cast<uint16_t>(cfg_.sensor.width);
+        const uint16_t max_y = static_cast<uint16_t>(cfg_.sensor.height);
+        const bool inv_pol = cfg_.sensor.invert_polarity;
+
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        const size_t avail = ev_buf_.size() - ev_head_;
+        if (avail + count > cfg_.event_buffer_max) {
+            // Twarde ograniczenie pamięci na RPi 5: odrzuć najstarszy nadmiar zamiast alokować bez limitu
+            size_t drop = (avail + count) - cfg_.event_buffer_max;
+            ev_head_ = std::min(ev_buf_.size(), ev_head_ + drop);
+            compact_events_locked(true);
+            if (ev_head_ < ev_buf_.size()) {
+                stream_win_start_t_ = ev_buf_[ev_head_].t;
+                stream_win_start_set_ = true;
+            }
+        }
+
+        ev_buf_.reserve(ev_buf_.size() + count);
+        for (size_t i = 0; i < count; ++i) {
+            RawEvent e = events[i];
+            if (e.x >= max_x || e.y >= max_y) continue;
+            e.p = inv_pol ? (e.p ? 0 : 1) : (e.p ? 1 : 0);
+            ev_buf_.push_back(e);
+        }
+        if (!stream_win_start_set_ && ev_head_ < ev_buf_.size()) {
+            stream_win_start_t_ = ev_buf_[ev_head_].t;
+            stream_win_start_set_ = true;
+        }
+    }
+
+    void push_event(const RawEvent& ev) {
+        push_events(&ev, 1);
+    }
+
+    // Rozmiar aktualnie zbuforowanych zdarzeń i próbek IMU (diagnostyka telemetryczna)
+    size_t buffered_events() const {
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        return ev_buf_.size() - ev_head_;
+    }
+
+    size_t buffered_imu() const {
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        return imu_ts_.size();
+    }
+
+    // Uruchamia Auto-Sync MAP-CMax na dowolnym źródle danych (np. mmap offline lub bufor startowy)
+    template <typename GetTime, typename GetX, typename GetY, typename GetP>
+    LagSyncResult run_auto_sync(size_t total_events,
+                                GetTime get_time, GetX get_x, GetY get_y, GetP get_p,
+                                const double* cal_ts, const Vec3* cal_w, size_t n_imu) {
+        LagSyncParams sp;
+        sp.use_polarity = cfg_.use_polarity;
+        sp.prior_lag_s = cfg_.sensor.imu.nominal_lag_s;
+        sp.W = cfg_.sensor.width;
+        sp.H = cfg_.sensor.height;
+
+        last_lag_sync_ = estimate_imu_lag(
+            total_events, get_time, get_x, get_y, get_p,
+            cal_ts, cal_w, n_imu,
+            cfg_.sensor.intrinsics,
+            (cfg_.use_lut && !lut_.empty()) ? &lut_ : nullptr,
+            sp
+        );
+        lag_s_ = last_lag_sync_.lag_s;
+        online_sync_done_ = true;
+        return last_lag_sync_;
+    }
+
+    // Uruchamia Auto-Sync MAP-CMax na aktualnie zgromadzonych buforach strumieniowych (np. rozruch RPi 5)
+    LagSyncResult run_auto_sync_from_buffers() {
+        std::vector<RawEvent> ev_snap;
+        std::vector<double> imu_t_snap;
+        std::vector<Vec3> imu_w_snap;
+        {
+            std::lock_guard<std::mutex> lk(ingest_mu_);
+            if (ev_head_ < ev_buf_.size()) {
+                ev_snap.assign(ev_buf_.begin() + static_cast<std::ptrdiff_t>(ev_head_), ev_buf_.end());
+            }
+            imu_t_snap = imu_ts_;
+            imu_w_snap = imu_cal_w_;
+        }
+        return run_auto_sync(
+            ev_snap.size(),
+            [&](size_t i) { return ev_snap[i].t; },
+            [&](size_t i) { return static_cast<float>(ev_snap[i].x); },
+            [&](size_t i) { return static_cast<float>(ev_snap[i].y); },
+            [&](size_t i) { return ev_snap[i].p; },
+            imu_t_snap.data(), imu_w_snap.data(), imu_t_snap.size()
+        );
+    }
+
+    // Próbuje pobrać i przetworzyć jedno gotowe okno ze strumienia (Dual-Trigger Adaptive lub Fixed).
+    // Zwraca true, jeśli okno było gotowe i zostało przetworzone; false gdy trzeba poczekać na więcej danych.
+    bool try_pop_window(PipelineOutput& out) {
+        std::vector<RawEvent> slice_ev;
+        std::vector<double> imu_t_snap;
+        std::vector<Vec3> imu_w_snap;
+        std::vector<Vec3> imu_a_snap;
+        double t_start_win = 0.0;
+        double t_end_win = 0.0;
+        bool triggered_by_count = false;
+
+        // Opcjonalna jednorazowa auto-kalibracja opóźnienia na starcie strumienia LIVE
+        if (cfg_.auto_lag_online && !online_sync_done_ && !cfg_.no_comp) {
+            bool ready_for_sync = false;
+            {
+                std::lock_guard<std::mutex> lk(ingest_mu_);
+                if (ev_head_ + 4000 < ev_buf_.size() && imu_ts_.size() >= 20) {
+                    double span = ev_buf_.back().t - ev_buf_[ev_head_].t;
+                    if (span >= cfg_.auto_lag_warmup_s) {
+                        ready_for_sync = true;
+                    }
+                }
+            }
+            if (ready_for_sync) {
+                run_auto_sync_from_buffers();
+            } else {
+                return false;
+            }
+        }
+
+        // Krok 1: Krótka sekcja krytyczna — wyznaczenie granic gotowego okna i skopiowanie wycinka
+        for (;;) {
+            std::lock_guard<std::mutex> lk(ingest_mu_);
+            if (ev_head_ >= ev_buf_.size()) return false;
+            if (!stream_win_start_set_) {
+                stream_win_start_t_ = ev_buf_[ev_head_].t;
+                stream_win_start_set_ = true;
+            }
+
+            const size_t total_avail = ev_buf_.size() - ev_head_;
+            const double t_newest_ev = ev_buf_.back().t;
+            t_start_win = stream_win_start_t_;
+
+            size_t slice_end_idx = ev_head_;
+            bool ready = false;
+
+            if (cfg_.slice_mode == SliceMode::Adaptive) {
+                // Online'owy Dual-Trigger identyczny z generate_adaptive_windows():
+                //   Trigger A (Count):  N >= n_target oraz dt >= dt_min
+                //   Trigger B (Timeout): dt >= dt_max
+                const double t_min_end = t_start_win + cfg_.dt_min_s;
+                const double t_max_end = t_start_win + cfg_.dt_max_s;
+
+                size_t idx_dt_min = find_ev_lower_locked(t_min_end);
+                size_t idx_dt_max = find_ev_lower_locked(t_max_end);
+                size_t idx_count  = ev_head_ + std::min(total_avail, cfg_.n_target);
+
+                // Czy n_target został osiągnięty przed t_max_end?
+                if (total_avail >= cfg_.n_target && ev_buf_[idx_count - 1].t <= t_max_end) {
+                    if (ev_buf_[idx_count - 1].t >= t_min_end) {
+                        slice_end_idx = idx_count;
+                        t_end_win = ev_buf_[idx_count - 1].t;
+                        triggered_by_count = true;
+                        ready = true;
+                    } else if (t_newest_ev >= t_min_end) {
+                        slice_end_idx = idx_dt_min;
+                        t_end_win = t_min_end;
+                        triggered_by_count = true;
+                        ready = true;
+                    }
+                } else if (t_newest_ev >= t_max_end) {
+                    slice_end_idx = idx_dt_max;
+                    t_end_win = t_max_end;
+                    triggered_by_count = false;
+                    ready = true;
+                }
+            } else {
+                // Okno stałe [t_start_win, t_start_win + window_s] z przesunięciem step_s
+                t_end_win = t_start_win + cfg_.window_s;
+                if (t_newest_ev >= t_end_win) {
+                    slice_end_idx = find_ev_lower_locked(t_end_win);
+                    triggered_by_count = false;
+                    ready = true;
+                }
+            }
+
+            if (!ready) return false;
+
+            // Sprawdź, czy próbki IMU pokrywają koniec okna (z bezpiecznym limitem oczekiwania przeciw zakleszczeniu)
+            if (!cfg_.no_comp && !imu_ts_.empty()) {
+                double need_imu_t = t_end_win - lag_s_;
+                if (imu_ts_.back() < need_imu_t && (t_newest_ev - t_end_win) < cfg_.imu_wait_grace_s) {
+                    return false; // Poczekaj jeszcze chwilę na paczkę IMU z magistrali I2C/SPI
+                }
+            }
+
+            const size_t n_slice = (slice_end_idx > ev_head_) ? (slice_end_idx - ev_head_) : 0;
+
+            // Zbyt rzadkie okno (< n_min): przesuń początek i sprawdź, czy kolejne okno jest już gotowe
+            if (n_slice < cfg_.n_min) {
+                if (cfg_.slice_mode == SliceMode::Adaptive) {
+                    ev_head_ = slice_end_idx;
+                    stream_win_start_t_ = (ev_head_ < ev_buf_.size()) ? std::max(t_end_win, ev_buf_[ev_head_].t) : t_end_win;
+                } else {
+                    stream_win_start_t_ = t_start_win + cfg_.step_s;
+                    ev_head_ = find_ev_lower_locked(stream_win_start_t_);
+                }
+                compact_events_locked(false);
+                continue;
+            }
+
+            // Skopiuj wycinek zdarzeń i lokalny fragment bufora IMU [t_start - 0.15s, t_end + 0.15s]
+            slice_ev.assign(
+                ev_buf_.begin() + static_cast<std::ptrdiff_t>(ev_head_),
+                ev_buf_.begin() + static_cast<std::ptrdiff_t>(slice_end_idx)
+            );
+
+            if (!imu_ts_.empty()) {
+                double imu_lo = t_start_win - std::abs(lag_s_) - 0.15;
+                double imu_hi = t_end_win + std::abs(lag_s_) + 0.15;
+                auto it0 = std::lower_bound(imu_ts_.begin(), imu_ts_.end(), imu_lo);
+                if (it0 != imu_ts_.begin()) --it0;
+                auto it1 = std::upper_bound(imu_ts_.begin(), imu_ts_.end(), imu_hi);
+                if (it1 != imu_ts_.end()) ++it1;
+                size_t k0 = static_cast<size_t>(std::distance(imu_ts_.begin(), it0));
+                size_t k1 = static_cast<size_t>(std::distance(imu_ts_.begin(), it1));
+                imu_t_snap.assign(imu_ts_.begin() + static_cast<std::ptrdiff_t>(k0),
+                                  imu_ts_.begin() + static_cast<std::ptrdiff_t>(k1));
+                imu_w_snap.assign(imu_cal_w_.begin() + static_cast<std::ptrdiff_t>(k0),
+                                  imu_cal_w_.begin() + static_cast<std::ptrdiff_t>(k1));
+                imu_a_snap.assign(imu_raw_acc_.begin() + static_cast<std::ptrdiff_t>(k0),
+                                  imu_raw_acc_.begin() + static_cast<std::ptrdiff_t>(k1));
+            }
+
+            // Przesuń głowicę bufora zdarzeń na następne okno
+            if (cfg_.slice_mode == SliceMode::Adaptive) {
+                ev_head_ = slice_end_idx;
+                stream_win_start_t_ = t_end_win;
+            } else {
+                stream_win_start_t_ = t_start_win + cfg_.step_s;
+                ev_head_ = find_ev_lower_locked(stream_win_start_t_);
+            }
+            compact_events_locked(false);
+            break;
+        }
+
+        // Krok 2: Przetwarzanie pełnego potoku M1 + M2 + M3 poza sekcją krytyczną!
+        const double wlen = std::max(t_end_win - t_start_win, 1e-6);
+        const double tc = 0.5 * (t_start_win + t_end_win);
+        out = process_raw_slice(
+            slice_ev.size(),
+            [&](size_t i) { return slice_ev[i].t; },
+            [&](size_t i) { return static_cast<float>(slice_ev[i].x); },
+            [&](size_t i) { return static_cast<float>(slice_ev[i].y); },
+            [&](size_t i) { return slice_ev[i].p; },
+            t_start_win, tc, wlen, triggered_by_count,
+            imu_t_snap.data(), imu_w_snap.data(), imu_a_snap.data(), imu_t_snap.size(),
+            nullptr
+        );
+        return true;
+    }
+
+    // Przetwarza wszystkie gotowe okna ze strumienia, wywołując callback(const PipelineOutput&)
+    template <typename Callback>
+    size_t process_available(Callback&& on_output) {
+        size_t count = 0;
+        PipelineOutput out;
+        while (try_pop_window(out)) {
+            on_output(out);
+            ++count;
+        }
+        return count;
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Bezpośrednie przetwarzanie okna zero-copy (wspólne jądro dla LIVE i offline mmap!)
+    // -------------------------------------------------------------------------
+    template <typename GetTime, typename GetX, typename GetY, typename GetP>
+    PipelineOutput process_raw_slice(
+        size_t n,
+        GetTime get_time, GetX get_x, GetY get_y, GetP get_p,
+        double t_start_win, double tc, double win_wlen, bool triggered_by_count,
+        const double* imu_ts, const Vec3* cal_w, const Vec3* raw_acc, size_t n_imu,
+        const Vec3* vcam_override = nullptr
+    ) {
+        using Clock = std::chrono::high_resolution_clock;
+        const int W = cfg_.sensor.width;
+        const int H = cfg_.sensor.height;
+        const CameraIntrinsics& intr = cfg_.sensor.intrinsics;
+
+        PipelineOutput out;
+        out.tc = tc;
+        out.wlen = win_wlen;
+        out.n_events = n;
+        out.triggered_by_count = triggered_by_count;
+        if (n == 0) return out;
+
+        // 1. Undistort + przygotowanie okna (1 przebieg, ponowne użycie buforów bez realokacji)
+        auto t0 = Clock::now();
+        win_.tc = tc;
+        win_.wlen = win_wlen;
+        win_.intr = intr;
+        win_.events.resize(n);
+        te_.resize(n);
+        pol_.resize(n);
+
+        if (cfg_.use_lut && !lut_.empty()) {
+            for (size_t i = 0; i < n; ++i) {
+                float x = get_x(i);
+                float y = get_y(i);
+                double t_val = get_time(i);
+                uint8_t p_val = get_p(i);
+                win_.events[i].t = t_val;
+                win_.events[i].px = x;
+                win_.events[i].py = y;
+                win_.events[i].bearing = lut_.lookup(static_cast<int>(x), static_cast<int>(y));
+                win_.events[i].p = p_val;
+                te_[i] = t_val;
+                pol_[i] = p_val;
+            }
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                float x = get_x(i);
+                float y = get_y(i);
+                double t_val = get_time(i);
+                uint8_t p_val = get_p(i);
+                double bx = 0.0, by = 0.0;
+                undistort_point(x, y, intr, bx, by, 8);
+                win_.events[i].t = t_val;
+                win_.events[i].px = x;
+                win_.events[i].py = y;
+                win_.events[i].bearing = Vec3{bx, by, 1.0};
+                win_.events[i].p = p_val;
+                te_[i] = t_val;
+                pol_[i] = p_val;
+            }
+        }
+
+        int nst = std::max(2, static_cast<int>(std::round(win_wlen / 0.001)));
+        win_.grid.resize(static_cast<size_t>(nst) + 1);
+        double dt_step = win_wlen / static_cast<double>(nst);
+        for (int k = 0; k <= nst; ++k) {
+            win_.grid[static_cast<size_t>(k)] = t_start_win + k * dt_step;
+        }
+        win_.kref = nst / 2;
+
+        auto t1 = Clock::now();
+
+        // 2. Warp SO(3) (fuzja z całkowaniem IMU, bez alokacji tablicy macierzy M(n_ev))
+        xs_.resize(n);
+        ys_.resize(n);
+        double effective_lag = (cfg_.no_comp || n_imu == 0)
+                                   ? std::numeric_limits<double>::quiet_NaN()
+                                   : lag_s_;
+        warp(win_, imu_ts, cal_w, n_imu, effective_lag, xs_.data(), ys_.data());
+
+        auto t2 = Clock::now();
+
+        // 3. Moduł I (+ równoległy Moduł II Pass 1 na 2. wątku roboczym, gdy aktywny)
+        DetectParams win_det_params = det_params_;
+        if (cfg_.use_adaptive_blur) {
+            win_det_params.blur = adaptive_blur_radius(det_params_.blur, win_wlen);
+        }
+        out.used_short_blur = (win_det_params.blur < det_params_.blur);
+
+        const bool use_parallel = (worker_ != nullptr && cfg_.epipolar && vcam_override == nullptr);
+        const double* sm_imu_ts = cfg_.no_comp ? nullptr : imu_ts;
+        const Vec3* sm_cal_w = cfg_.no_comp ? nullptr : cal_w;
+        const size_t sm_n_imu = cfg_.no_comp ? 0 : n_imu;
+
+        bool par_stationary = false;
+        PolarityTimeSurface par_pts;
+        TimeSurface par_ts;
+        FoePrediction par_pred;
+        FoeEstimate par_foe1;
+        FoeEstParams foe_params;
+        foe_params.irls_iters = cfg_.irls_iters;
+
+        if (use_parallel) {
+            worker_->submit([&, sm_imu_ts, sm_cal_w, sm_n_imu]() {
+                par_stationary = (n_imu > 0 && raw_acc != nullptr)
+                                     ? imu_is_stationary(imu_ts, cal_w, raw_acc, n_imu, tc)
+                                     : false;
+                if (par_stationary) return;
+                if (cfg_.use_foe_smooth) {
+                    par_pred = foe_smoother_.predict(tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_);
+                }
+                const Vec3* vp = par_pred.has_pred ? &par_pred.v_pred : nullptr;
+                if (cfg_.use_polarity) {
+                    par_pts = build_polarity_time_surfaces(
+                        xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H
+                    );
+                    if (!par_pts.empty()) {
+                        par_foe1 = estimate_foe_normal_flow(
+                            par_pts, intr, foe_params, nullptr, 0, 0, vp
+                        );
+                    }
+                } else {
+                    par_ts = build_time_surface(xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H);
+                    if (!par_ts.empty()) {
+                        par_foe1 = estimate_foe_normal_flow(
+                            par_ts, intr, foe_params, nullptr, 0, 0, vp
+                        );
+                    }
+                }
+            });
+        }
+
+        if (cfg_.detector_mode == "iwe_peak") {
+            out.detect = detect_imo_iwe_peak(xs_.data(), ys_.data(), n, win_det_params, cfg_.peak_ratio, W, H);
+        } else {
+            out.detect = detect_imo(
+                xs_.data(), ys_.data(), te_.data(), n, tc, win_det_params,
+                nullptr, nullptr, W, H,
+                cfg_.use_polarity ? pol_.data() : nullptr
+            );
+        }
+        auto t2_det_end = Clock::now();
+        out.v1_clusters = out.detect.n_clusters;
+
+        // 3b. Moduł II: Filtr epipolarny FOE (Normal Flow Cheirality)
+        double d_epi = 0.0;
+        if (cfg_.epipolar) {
+            auto t_epi_0 = Clock::now();
+            NormalFlowFilterParams nf_params;
+            nf_params.min_speed = cfg_.epipolar_min_speed;
+            nf_params.min_viol_frac = cfg_.nf_min_viol_frac;
+            nf_params.max_mean_dot = cfg_.nf_max_mean_dot;
+            nf_params.adaptive_thresholds = cfg_.use_adaptive_nf;
+            nf_params.enabled = true;
+
+            // Pętla zwrotna Moduł III -> Moduł II: niemutująca predykcja potwierdzonych ścieżek
+            std::vector<TrackPrior> track_priors;
+            const std::vector<TrackPrior>* priors_ptr = nullptr;
+            if (cfg_.use_track && cfg_.use_track_gate) {
+                track_priors = tracker_.predict_confirmed_priors(
+                    tc, &intr, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_
+                );
+                if (!track_priors.empty()) {
+                    priors_ptr = &track_priors;
+                }
+            }
+
+            if (use_parallel) {
+                worker_->wait();
+                out.imu_stationary = par_stationary;
+                if (!par_stationary) {
+                    FoeTemporalSmoother* sm_ptr = cfg_.use_foe_smooth ? &foe_smoother_ : nullptr;
+                    const FoePrediction* pred_ptr = cfg_.use_foe_smooth ? &par_pred : nullptr;
+
+                    if (cfg_.use_polarity) {
+                        if (!par_pts.empty()) {
+                            out.foe = joint_foe_and_filter(
+                                out.detect, par_pts, intr, foe_params, nf_params,
+                                cfg_.use_joint_seg, cfg_.joint_min_imo_cells,
+                                sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_, priors_ptr,
+                                nullptr, &par_foe1, pred_ptr
+                            );
+                        } else if (sm_ptr) {
+                            sm_ptr->reset();
+                        }
+                    } else {
+                        if (!par_ts.empty()) {
+                            out.foe = joint_foe_and_filter(
+                                out.detect, par_ts, intr, foe_params, nf_params,
+                                cfg_.use_joint_seg, cfg_.joint_min_imo_cells,
+                                sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_, priors_ptr,
+                                nullptr, &par_foe1, pred_ptr
+                            );
+                        } else if (sm_ptr) {
+                            sm_ptr->reset();
+                        }
+                    }
+                } else if (cfg_.use_foe_smooth) {
+                    foe_smoother_.reset();
+                }
+            } else if (vcam_override != nullptr) {
+                // Tryb Oracle / ręczne v_cam
+                if (vcam_override->norm() >= cfg_.epipolar_min_speed) {
+                    std::vector<ClusterCheiralityInfo> cinfo;
+                    if (cfg_.use_polarity) {
+                        PolarityTimeSurface pts = build_polarity_time_surfaces(
+                            xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H
+                        );
+                        cinfo = filter_clusters_normal_flow(out.detect, pts, *vcam_override, intr, nf_params, priors_ptr);
+                    } else {
+                        TimeSurface ts = build_time_surface(xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H);
+                        cinfo = filter_clusters_normal_flow(out.detect, ts, *vcam_override, intr, nf_params, priors_ptr);
+                    }
+                    out.foe.valid = true;
+                    out.foe.v_dir = (*vcam_override) / vcam_override->norm();
+                    for (const auto& ci : cinfo) {
+                        if (ci.track_rescued) ++out.foe.n_track_rescued;
+                    }
+                }
+            } else {
+                // Tryb autonomiczny 1-wątkowy (bit-do-bitu identyczny z 2-wątkowym)
+                out.imu_stationary = (n_imu > 0 && raw_acc != nullptr)
+                                         ? imu_is_stationary(imu_ts, cal_w, raw_acc, n_imu, tc)
+                                         : false;
+                if (!out.imu_stationary) {
+                    FoeTemporalSmoother* sm_ptr = cfg_.use_foe_smooth ? &foe_smoother_ : nullptr;
+                    if (cfg_.use_polarity) {
+                        PolarityTimeSurface pts = build_polarity_time_surfaces(
+                            xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H
+                        );
+                        if (!pts.empty()) {
+                            out.foe = joint_foe_and_filter(
+                                out.detect, pts, intr, foe_params, nf_params,
+                                cfg_.use_joint_seg, cfg_.joint_min_imo_cells,
+                                sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_, priors_ptr
+                            );
+                        } else if (sm_ptr) {
+                            sm_ptr->reset();
+                        }
+                    } else {
+                        TimeSurface ts = build_time_surface(xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H);
+                        if (!ts.empty()) {
+                            out.foe = joint_foe_and_filter(
+                                out.detect, ts, intr, foe_params, nf_params,
+                                cfg_.use_joint_seg, cfg_.joint_min_imo_cells,
+                                sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_, priors_ptr
+                            );
+                        } else if (sm_ptr) {
+                            sm_ptr->reset();
+                        }
+                    }
+                } else if (cfg_.use_foe_smooth) {
+                    foe_smoother_.reset();
+                }
+            }
+            auto t_epi_1 = Clock::now();
+            d_epi = std::chrono::duration<double, std::milli>(t_epi_1 - t_epi_0).count();
+        }
+
+        // 4a. Konsolidacja fragmentów klastrów PO Module II (przed trackerem M3; zero dodanych komórek)
+        double d_merge = 0.0;
+        if (cfg_.use_consolidate && (cfg_.epipolar || cfg_.use_track) && cfg_.merge_gap_cells > 0) {
+            auto t_m0 = Clock::now();
+            int before_merge = out.detect.n_clusters;
+            consolidate_imo_clusters(out.detect, xs_.data(), ys_.data(), n, cfg_.merge_gap_cells, W, H);
+            if (before_merge > out.detect.n_clusters) {
+                out.merged_fragments = before_merge - out.detect.n_clusters;
+            }
+            auto t_m1 = Clock::now();
+            d_merge = std::chrono::duration<double, std::milli>(t_m1 - t_m0).count();
+        }
+
+        // 4b. Moduł III: Lekki tracker międzyklatkowy DVS-SORT (6-stanowy Kalman + Węgierski + IMU-CMC)
+        double d_track = 0.0;
+        if (cfg_.use_track) {
+            auto t_tr_0 = Clock::now();
+            out.tracking = tracker_.filter_detect_result(
+                out.detect, xs_.data(), ys_.data(), n, tc, &intr,
+                sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_
+            );
+            // 4c. Domknięcie morfologiczne + wypełnienie dziur WYŁĄCZNIE dla potwierdzonych ścieżek M3
+            if (cfg_.use_consolidate && (cfg_.refine_close > 0 || cfg_.refine_fill)) {
+                refine_confirmed_mask(out.detect, xs_.data(), ys_.data(), n, cfg_.refine_close, cfg_.refine_fill, W, H);
+            }
+            auto t_tr_1 = Clock::now();
+            d_track = d_merge + std::chrono::duration<double, std::milli>(t_tr_1 - t_tr_0).count();
+        } else {
+            d_epi += d_merge;
+        }
+
+        auto t_win_end = Clock::now();
+        out.undist_ms   = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        out.warp_ms     = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        out.detect_ms   = std::chrono::duration<double, std::milli>(t2_det_end - t2).count();
+        out.epipolar_ms = d_epi;
+        out.track_ms    = d_track;
+        out.total_ms    = std::chrono::duration<double, std::milli>(t_win_end - t0).count();
+
+        if (cfg_.log_contrast) {
+            out.iwe_stats = iwe_contrast_stats(xs_.data(), ys_.data(), n, W, H);
+        }
+
+        size_t imo_cnt = 0;
+        for (bool b : out.detect.is_imo) imo_cnt += b;
+        out.imo_event_count = imo_cnt;
+        return out;
+    }
+
+private:
+    size_t find_ev_lower_locked(double t_target) const {
+        auto it = std::lower_bound(
+            ev_buf_.begin() + static_cast<std::ptrdiff_t>(ev_head_),
+            ev_buf_.end(),
+            t_target,
+            [](const RawEvent& e, double val) { return e.t < val; }
+        );
+        return static_cast<size_t>(std::distance(ev_buf_.begin(), it));
+    }
+
+    void compact_events_locked(bool force) {
+        if (ev_head_ == 0) return;
+        if (ev_head_ >= ev_buf_.size()) {
+            ev_buf_.clear();
+            ev_head_ = 0;
+            return;
+        }
+        if (force || ev_head_ >= 32768 || ev_head_ * 2 >= ev_buf_.size()) {
+            ev_buf_.erase(ev_buf_.begin(), ev_buf_.begin() + static_cast<std::ptrdiff_t>(ev_head_));
+            ev_head_ = 0;
+        }
+    }
+
+    void trim_imu_locked() {
+        if (imu_ts_.size() < 64) return;
+        double cutoff = imu_ts_.back() - cfg_.imu_buffer_horizon_s;
+        if (imu_ts_.front() >= cutoff) return;
+        auto it = std::lower_bound(imu_ts_.begin(), imu_ts_.end(), cutoff);
+        size_t drop = static_cast<size_t>(std::distance(imu_ts_.begin(), it));
+        if (drop >= 64) {
+            imu_ts_.erase(imu_ts_.begin(), imu_ts_.begin() + static_cast<std::ptrdiff_t>(drop));
+            imu_cal_w_.erase(imu_cal_w_.begin(), imu_cal_w_.begin() + static_cast<std::ptrdiff_t>(drop));
+            imu_raw_acc_.erase(imu_raw_acc_.begin(), imu_raw_acc_.begin() + static_cast<std::ptrdiff_t>(drop));
+        }
+    }
+
+    PipelineConfig cfg_;
+    double lag_s_ = LAG_CONST_S;
+    bool online_sync_done_ = true;
+    LagSyncResult last_lag_sync_;
+
+    UndistortLUT lut_;
+    DetectParams det_params_;
+    DvsSortTracker tracker_;
+    FoeTemporalSmoother foe_smoother_;
+    std::unique_ptr<PersistentWorker> worker_;
+
+    // Bufory wielokrotnego użytku (zero alokacji sterty per okno w pętli głównej)
+    EventWindow win_;
+    std::vector<float> xs_, ys_;
+    std::vector<double> te_;
+    std::vector<uint8_t> pol_;
+
+    // Wątkowo bezpieczne kolejki wejściowe dla trybu strumieniowego LIVE (MIPI DVS + IMU)
+    mutable std::mutex ingest_mu_;
+    std::vector<RawEvent> ev_buf_;
+    size_t ev_head_ = 0;
+    std::vector<double> imu_ts_;
+    std::vector<Vec3> imu_cal_w_;
+    std::vector<Vec3> imu_raw_acc_;
+    bool stream_win_start_set_ = false;
+    double stream_win_start_t_ = 0.0;
+};
+
+} // namespace evimo2

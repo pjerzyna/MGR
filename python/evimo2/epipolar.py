@@ -1,6 +1,6 @@
 """Moduł geometrii epipolarnej, autonomicznej estymacji FOE i filtracji Normal Flow Cheirality (Moduł II).
 
-W pełni autonomiczna implementacja SOTA bez udziału Ground Truth / Vicon (Ren ECCV 2024; Hua CVPR 2025):
+W pełni autonomiczna implementacja SOTA bez udziału Ground Truth / Vicon (Ren ECCV 2024; Hua et al., arXiv 2025):
   1. Bramka stacjonarności ZUPT z wbudowanego IMU (ochrona przed object hijacking w spoczynku).
   2. Znormalizowana powierzchnia średniego czasu zdarzeń T_norm = (t - t_c) / wlen w pół-rozdzielczości
      (niezmiennicza względem długości okna adaptacyjnego Dual-Trigger: 10 ms .. 40 ms).
@@ -321,7 +321,7 @@ def build_polarity_time_surfaces(
 ) -> Tuple[Optional[Tuple[np.ndarray, np.ndarray]], Optional[Tuple[np.ndarray, np.ndarray]]]:
     """Buduje parę niezależnych znormalizowanych powierzchni czasu (T_norm^+, T_norm^-) dla zdarzeń ON i OFF.
 
-    Separacja kanałów polaryzacji (Benosman TNNLS 2014; Gallego TPAMI 2022; Hua CVPR 2025)
+    Separacja kanałów polaryzacji (Benosman TNNLS 2014; Gallego TPAMI 2022; Hua et al., arXiv 2025)
     eliminuje zakłócanie gradientu czasowego na krawędziach o przeciwnych znakach (leading/trailing),
     poprawiając dokładność estymacji FOE oraz czystość filtru cheiralności Normal Flow.
     """
@@ -467,7 +467,7 @@ def estimate_foe_normal_flow(
 ) -> Dict[str, Any]:
     """Autonomiczna estymacja kierunku translacji kamery v_hat in S^2 (FOE) ze zdarzeń po SO(3).
 
-    W pełni bez udziału Ground Truth / Vicon (SOTA: Ren et al. ECCV 2024; Hua et al. CVPR 2025):
+    W pełni bez udziału Ground Truth / Vicon (SOTA: Ren et al. ECCV 2024; Hua et al. (arXiv:2507.14500, 2025)):
       - Dwukanałowe powierzchnie czasu ON/OFF (`polarity_time_surfaces` lub `pe`).
       - Równoważenie w 48 makrokafelkach (ochrona przed IMO hijacking).
       - Iteracyjne tłumienie outlierów metodą Cauchy-IRLS ze strefą martwą chroniącą brzeg stożka
@@ -614,7 +614,7 @@ def estimate_foe_normal_flow(
                 v_best = vp_unit.copy()
     v_best = refine_tangent(v_best, w_base, 0.12, 3)
 
-    # Przebieg IRLS (Hua CVPR 2025): tłumienie silnych outlierów cheiralności wagą Cauchy'ego ze strefą martwą
+    # Przebieg IRLS (Hua et al., arXiv 2025): tłumienie silnych outlierów cheiralności wagą Cauchy'ego ze strefą martwą
     irls_done = 0
     inv_scale = 1.0 / max(float(irls_scale), 1e-6)
     for _ in range(max(int(irls_iters), 0)):
@@ -844,7 +844,7 @@ def cluster_normal_flow_cheirality(
     min_grad_t: float = 0.0125,
     neg_margin: float = -0.05,
 ) -> Tuple[float, float, int]:
-    """Ocenia zgodność przepływu normalnego klastra z prawem cheiralności epipolarnej (Hua CVPR 2025).
+    """Ocenia zgodność przepływu normalnego klastra z prawem cheiralności epipolarnej (Hua et al., arXiv 2025).
 
     Dla nieruchomego tła o nieznanej głębi Z > 0 każdy wektor przepływu normalnego v_perp musi
     spełniać nierówność cheiralną (odporną na Problem Apertury na prostych krawędziach):
@@ -895,7 +895,7 @@ def filter_clusters_normal_flow(
     adapt_delta_viol: float = 0.08,
     adapt_z_viol: float = 2.0,
 ) -> list:
-    """SOTA filtr epipolarny oparty bezpośrednio o prawo cheiralności przepływu normalnego (Hua CVPR 2025).
+    """SOTA filtr epipolarny oparty bezpośrednio o prawo cheiralności przepływu normalnego (Hua et al., arXiv 2025).
 
     Obsługuje zarówno pojedynczą powierzchnię czasu (T, valid), jak i tryb Dual-Channel ON/OFF
     (T_off, valid_off). Gdy podano siatkę etykiet komórek `cell_labels`, ocenia cheiralność wyłącznie
@@ -1120,7 +1120,7 @@ def detect_imo_v2(
 ) -> Dict[str, Any]:
     """Kompletny, w pełni autonomiczny potok Modułu II (1:1 odpowiednik silnika C++ `imo_detect --epipolar`).
 
-    Etapy (SOTA: Ren ECCV 2024; Hua CVPR 2025):
+    Etapy (SOTA: Ren ECCV 2024; Hua et al., arXiv 2025):
       1. Detekcja kandydatów Modułu I (dwukanałowa mapa D_pol gdy podano `pe`).
       2. Bramka stacjonarności ZUPT z wbudowanego IMU (gdy podano imu_ts/cal_w/raw_acc).
       3. Budowa znormalizowanych powierzchni czasu T_norm = (t - t_c) / wlen (Dual-Channel ON/OFF).
@@ -1299,7 +1299,7 @@ def detect_imo_v2(
         kept = _run_filter(clusters, foe1_eff["v_dir"], bg_st=bg1)
         committed = False
 
-        # Przebieg 2 (Joint Segmentation — Hua CVPR 2025): maskowanie silnych, NIE-ratowanych IMO
+        # Przebieg 2 (Joint Segmentation — Hua et al., arXiv 2025): maskowanie silnych, NIE-ratowanych IMO
         if joint_seg and v_cam_override is None and kept:
             conf_ids = [
                 c["cid"] for c in kept

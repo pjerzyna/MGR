@@ -1,0 +1,35 @@
+{
+  "name": "evimo2_prophesee_gen3_vga",
+  "camera": {
+    "width": 640,
+    "height": 480,
+    "invert_polarity": false
+  },
+  "imu": {
+    "R_imu2cam": [
+      [-1.0,  0.0, 0.0],
+      [ 0.0, -1.0, 0.0],
+      [ 0.0,  0.0, 1.0]
+    ],
+    "gyro_bias": [-0.0295, 0.0154, 0.0180],
+    "nominal_lag_ms": -15.7
+  },
+  "pipeline": {
+    "slice_mode": "adaptive",
+    "dt_min_ms": 15.0,
+    "dt_max_ms": 40.0,
+    "n_target": 60000,
+    "n_min": 5000,
+    "blur": 3,
+    "tau": 0.3,
+    "support": 1.0,
+    "min_cells": 8,
+    "joint_min_imo_cells": 120,
+    "threads": 2,
+    "auto_lag": true,
+    "use_lut": true,
+    "use_polarity": true,
+    "epipolar": true,
+    "use_track": true
+  }
+}

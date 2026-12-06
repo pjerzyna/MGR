@@ -1,5 +1,5 @@
 // epipolar.hpp: Geometria epipolarna, autonomiczna estymacja FOE i filtracja Normal Flow Cheirality (Moduł II)
-// Wzorowane na: Ren et al. (ECCV 2024) oraz Hua et al. (CVPR 2025) — ZERO zależności zewnętrznych, ZERO GT!
+// Wzorowane na: Ren et al. (ECCV 2024) oraz Hua et al. (arXiv:2507.14500, 2025) — ZERO zależności zewnętrznych, ZERO GT!
 #pragma once
 
 #include <cmath>
@@ -39,7 +39,7 @@ struct FoeEstParams {
     float min_grad_t = 0.0125f;      // Bezwymiarowy min. gradient T_norm = (t - tc) / wlen [1/px_half]
     double min_tile_coverage = 0.50; // Min. pokrycie 48 makrokafelków (ochrona przed IMO hijacking)
     double min_inlier_frac = 0.72;   // Min. udział zgodności cheiralnej (n . u_epi > 0)
-    int irls_iters = 2;              // Iteracje tłumienia outlierów Cauchy-IRLS (Hua CVPR 2025; 0 = 1-pass)
+    int irls_iters = 2;              // Iteracje tłumienia outlierów Cauchy-IRLS (Hua et al., arXiv 2025; 0 = 1-pass)
     double irls_deadzone = 0.25;     // Strefa martwa chroniąca brzeg stożka cheiralności (c_i in [-0.25, 0])
     double irls_scale = 0.35;        // Skala wagi Cauchy'ego dla silnych naruszeń cheiralności (outliery IMO)
     bool use_sobel_planarity = true; // SOTA (Ren ECCV 2024): gradient Sobela 3x3 + filtr krzywizny Hesjanu
@@ -260,7 +260,7 @@ inline double epipolar_bbox_iou(double x1, double y1, double w1, double h1,
     return inter / std::max(uni, 1e-9);
 }
 
-// Parametry SOTA filtru epipolarnego opartego o Normal Flow Cheirality (Hua CVPR 2025 / Ren ECCV 2024)
+// Parametry SOTA filtru epipolarnego opartego o Normal Flow Cheirality (Hua et al., arXiv 2025 / Ren ECCV 2024)
 struct NormalFlowFilterParams {
     double min_speed = 0.05;             // Min. długość wektora v_cam do aktywacji filtru
     double min_viol_frac = 0.12;         // Min. odsetek wektorów łamiących cheiralność (n . u_epi < -0.05) -> IMO
@@ -325,7 +325,7 @@ struct TimeSurface {
     bool empty() const { return T.empty() || Ws <= 0 || Hs <= 0; }
 };
 
-// Para niezależnych znormalizowanych powierzchni czasu ON / OFF (Benosman TNNLS 2014; Hua CVPR 2025)
+// Para niezależnych znormalizowanych powierzchni czasu ON / OFF (Benosman TNNLS 2014; Hua et al., arXiv 2025)
 struct PolarityTimeSurface {
     TimeSurface on;
     TimeSurface off;
@@ -790,7 +790,7 @@ inline FoeEstimate estimate_foe_from_surfaces(
     }
     v_best = refine_tangent(v_best, 0.12, 3);
 
-    // Przebieg IRLS (Hua CVPR 2025): tłumienie silnych outlierów cheiralności wagą Cauchy'ego ze strefą martwą
+    // Przebieg IRLS (Hua et al., arXiv 2025): tłumienie silnych outlierów cheiralności wagą Cauchy'ego ze strefą martwą
     const double inv_scale = 1.0 / std::max(params.irls_scale, 1e-6);
     int irls_done = 0;
     for (int it = 0; it < params.irls_iters; ++it) {
@@ -1319,7 +1319,7 @@ inline FoeEstimate estimate_foe_normal_flow(
     return detail::estimate_foe_from_surfaces(arr, 1, intr, params, ts.W, ts.H, exclude_grid, grid_w, grid_h, v_prior);
 }
 
-// Dual-Channel ON/OFF estymacja FOE z niezależnych powierzchni czasu (Benosman 2014; Hua CVPR 2025)
+// Dual-Channel ON/OFF estymacja FOE z niezależnych powierzchni czasu (Benosman 2014; Hua et al., arXiv 2025)
 inline FoeEstimate estimate_foe_normal_flow(
     const PolarityTimeSurface& pts,
     const CameraIntrinsics& intr,
@@ -1336,7 +1336,7 @@ inline FoeEstimate estimate_foe_normal_flow(
     return detail::estimate_foe_from_surfaces(arr, 2, intr, params, W, H, exclude_grid, grid_w, grid_h, v_prior);
 }
 
-// SOTA filtr epipolarny Normal Flow Cheirality (Hua CVPR 2025 / Ren ECCV 2024):
+// SOTA filtr epipolarny Normal Flow Cheirality (Hua et al., arXiv 2025 / Ren ECCV 2024):
 // Odporny na Problem Apertury na krawędziach prostoliniowych oraz niezmienniczy względem długości okna!
 inline std::vector<ClusterCheiralityInfo> filter_clusters_normal_flow(
     DetectResult& result,
@@ -1365,7 +1365,7 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_normal_flow(
     return detail::filter_clusters_from_surfaces(result, arr, 2, v_cam, intr, params, track_priors, bg_stats);
 }
 
-// Wspólna naprzemienna estymacja FOE i segmentacja IMO (Joint Segmentation + Cauchy-IRLS, Hua CVPR 2025)
+// Wspólna naprzemienna estymacja FOE i segmentacja IMO (Joint Segmentation + Cauchy-IRLS, Hua et al., arXiv 2025)
 // z opcjonalnym czasowym wygładzaniem FOE na S^2 (IMU dR + SLERP) oraz Track-Assisted Epipolar Gating (M3 -> M2).
 inline FoeEstimate joint_foe_and_filter(
     DetectResult& result,
