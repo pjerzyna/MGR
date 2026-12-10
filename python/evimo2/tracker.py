@@ -1,6 +1,7 @@
 """Moduł III: Lekki tracker międzyklatkowy DVS-SORT (6-stanowy Kalman + Węgierski + IMU-CMC).
 
-Zaprojektowany specjalnie pod kamery zdarzeniowe DVS i fuzję z IMU (ZERO zależności poza NumPy,
+Adaptacja SORT (Bewley et al., ICIP 2016) oraz śledzenia IMO z DVS+IMU (Falanga, Kleber & Scaramuzza,
+Science Robotics 2020) zaprojektowana specjalnie pod kamery zdarzeniowe DVS i fuzję z IMU (ZERO zależności poza NumPy,
 100% zgodności bitowej z `cpp/include/tracker.hpp`):
   * Stan 6D: x = [cx, cy, vx, vy, w, h]^T (prędkość [px/s], rozmiary jako wolnozmienny random-walk
     bez pochodnych dw/dt, dh/dt — chroni przed "oddychaniem" krawędziowych klastrów DVS).

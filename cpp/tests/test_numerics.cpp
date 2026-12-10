@@ -1224,8 +1224,8 @@ void test_sensor_config_json_loader() {
     assert(std::abs(ev_cfg.imu.R_imu2cam(0, 0) - (-1.0)) < 1e-12);
     assert(std::abs(ev_cfg.imu.R_imu2cam(1, 1) - (-1.0)) < 1e-12);
     assert(std::abs(ev_cfg.imu.R_imu2cam(2, 2) - 1.0) < 1e-12);
-    assert(std::abs(ev_cfg.imu.gyro_bias.x - (-0.0295)) < 1e-12);
-    assert(std::abs(ev_cfg.imu.nominal_lag_s - (-0.0157)) < 1e-12);
+    assert(std::abs(ev_cfg.imu.gyro_bias.x - (-0.0300)) < 1e-12);
+    assert(std::abs(ev_cfg.imu.nominal_lag_s - (-0.0193)) < 1e-12);
     assert(ev_cfg.pipeline_defaults.has_n_target && ev_cfg.pipeline_defaults.n_target == 60000);
     assert(ev_cfg.pipeline_defaults.has_joint_min_imo_cells && ev_cfg.pipeline_defaults.joint_min_imo_cells == 120);
 
@@ -1443,6 +1443,271 @@ void test_native_png_writer() {
     std::cout << "320x320 RGB (" << bytes.size() << " B, IHDR+IDAT+IEND CRC OK)\n";
 }
 
+void test_auto_gyro_bias_static_startup() {
+    std::cout << "[27/27] Test automatycznej estymacji gyro_bias z początkowego okna spoczynku (ImoPipeline)... ";
+
+    // 1. Bezpośrednia estymacja na 0.8 s spoczynku (500 Hz, deterministyczny drobny szum + znany bias)
+    const Vec3 true_bias{-0.031, 0.017, 0.022};
+    std::vector<double> ts;
+    std::vector<Vec3> raw_g, raw_a;
+    for (int i = 0; i <= 400; ++i) {
+        double t = 2.0 + i * 0.002;
+        double nx = 0.003 * std::sin(0.7 * i);
+        double ny = 0.003 * std::cos(1.1 * i);
+        double nz = 0.002 * std::sin(1.7 * i);
+        ts.push_back(t);
+        raw_g.push_back(Vec3{true_bias.x + nx, true_bias.y + ny, true_bias.z + nz});
+        raw_a.push_back(Vec3{0.02 * std::sin(0.5 * i), -0.02 * std::cos(0.9 * i), 9.81 + 0.015 * std::sin(1.3 * i)});
+    }
+
+    GyroBiasEstParams bp;
+    bp.window_s = 0.8;
+    auto r_ok = estimate_static_gyro_bias(ts.data(), raw_g.data(), raw_a.data(), ts.size(), bp);
+    assert(r_ok.valid && r_ok.reason == "ok");
+    assert(r_ok.n_samples >= 400);
+    assert(std::abs(r_ok.bias.x - true_bias.x) < 1e-3);
+    assert(std::abs(r_ok.bias.y - true_bias.y) < 1e-3);
+    assert(std::abs(r_ok.bias.z - true_bias.z) < 1e-3);
+
+    // 2. Bramka bezruchu: drgania / obrót podczas rozruchu MUSZĄ zostać odrzucone
+    auto raw_g_move = raw_g;
+    for (size_t i = 0; i < raw_g_move.size(); ++i) {
+        raw_g_move[i].z += 0.25 * std::sin(0.05 * static_cast<double>(i));
+    }
+    auto r_mov = estimate_static_gyro_bias(ts.data(), raw_g_move.data(), raw_a.data(), ts.size(), bp);
+    assert(!r_mov.valid && r_mov.reason == "motion_detected");
+
+    // 3. Bezpiecznik fizyczny: stały szybki obrót (std ~ 0, ale ||bias|| > max_bias_norm) też odrzucony
+    auto raw_g_spin = raw_g;
+    for (auto& g : raw_g_spin) g.z += 1.2;
+    auto r_spin = estimate_static_gyro_bias(ts.data(), raw_g_spin.data(), raw_a.data(), ts.size(), bp);
+    assert(!r_spin.valid && r_spin.reason == "excessive_bias");
+
+    // 4. Test strumieniowy end-to-end w ImoPipeline (auto_gyro_bias_online = true, window_s = 0.6 s)
+    PipelineConfig cfg;
+    std::string err;
+    assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err));
+    cfg.apply_sensor_defaults();
+    cfg.auto_lag = false;
+    cfg.auto_lag_online = false;
+    cfg.auto_gyro_bias_online = true;
+    cfg.auto_gyro_bias_window_s = 0.6;
+    cfg.slice_mode = SliceMode::Fixed;
+    cfg.window_s = 0.040;
+    cfg.step_s = 0.040;
+    cfg.n_min = 200;
+    cfg.threads = 1;
+
+    ImoPipeline pipe(cfg);
+    assert(!pipe.is_gyro_bias_calibrated());
+
+    // Pierwsze 0.4 s (< 0.6 s): potok wstrzymuje przetwarzanie i czeka na ukończenie okna spoczynku
+    for (int i = 0; i < 200; ++i) {
+        double t = 10.0 + i * 0.002;
+        pipe.push_imu(ImuSample{t, Vec3{true_bias.x + 0.002 * std::sin(0.8 * i),
+                                        true_bias.y + 0.002 * std::cos(1.3 * i),
+                                        true_bias.z},
+                                Vec3{0.0, 0.0, 9.81}});
+    }
+    assert(!pipe.is_gyro_bias_calibrated());
+    std::vector<RawEvent> dummy_ev;
+    for (int k = 0; k < 400; ++k) {
+        dummy_ev.push_back(RawEvent{10.0 + k * 0.00015, static_cast<uint16_t>(80 + (k % 120)), static_cast<uint16_t>(100 + (k % 80)), 1});
+    }
+    pipe.push_events(dummy_ev.data(), dummy_ev.size());
+    PipelineOutput out;
+    assert(!pipe.try_pop_window(out));
+
+    // Dołożenie próbek do 0.7 s: autokalibracja domyka się automatycznie i przelicza bufor IMU wstecz
+    for (int i = 200; i <= 350; ++i) {
+        double t = 10.0 + i * 0.002;
+        pipe.push_imu(ImuSample{t, Vec3{true_bias.x + 0.002 * std::sin(0.8 * i),
+                                        true_bias.y + 0.002 * std::cos(1.3 * i),
+                                        true_bias.z},
+                                Vec3{0.0, 0.0, 9.81}});
+    }
+    assert(pipe.is_gyro_bias_calibrated());
+    auto est = pipe.last_gyro_bias_est();
+    assert(est.valid && est.reason == "ok");
+    Vec3 got = pipe.gyro_bias();
+    assert(std::abs(got.x - true_bias.x) < 1e-3);
+    assert(std::abs(got.y - true_bias.y) < 1e-3);
+    assert(std::abs(got.z - true_bias.z) < 1e-3);
+    assert(pipe.try_pop_window(out));
+    assert(out.imu_stationary); // Po odjęciu prawdziwego biasu żyroskop w spoczynku daje ~0 rad/s!
+
+    // 5. Rozruch w ruchu NIE może zablokować potoku (bezpieczny fallback do biasu z konfiguracji)
+    pipe.reset();
+    assert(!pipe.is_gyro_bias_calibrated());
+    for (int i = 0; i <= 320; ++i) {
+        double t = 20.0 + i * 0.002;
+        pipe.push_imu(ImuSample{t, Vec3{0.5 * std::sin(0.1 * i), 0.0, 0.0}, Vec3{0.0, 0.0, 9.81}});
+    }
+    assert(pipe.is_gyro_bias_calibrated());
+    assert(!pipe.last_gyro_bias_est().valid && pipe.last_gyro_bias_est().reason == "motion_detected");
+    assert(pipe.gyro_bias().norm() < 1e-12); // Zachowany pierwotny fallback [0,0,0] z rpi5_genx320_mipi.json
+
+    std::cout << "bias=[" << got.x << ", " << got.y << ", " << got.z << "] rad/s + bramki bezruchu OK\n";
+}
+
+void test_visual_inertial_zupt_constant_velocity() {
+    std::cout << "[28/29] Test hybrydowego Visual-Inertial ZUPT (stała prędkość v=const vs prawdziwy spoczynek, W1)... ";
+
+    PipelineConfig cfg;
+    cfg.sensor = SensorConfig::evimo2_default();
+    cfg.sensor.intrinsics = CameraIntrinsics{500.0, 500.0, 320.0, 240.0, 0, 0, 0, 0, 0};
+    cfg.sensor.has_intrinsics = true;
+    cfg.sensor.imu = ImuCalibration::identity_default();
+    cfg.slice_mode = SliceMode::Fixed;
+    cfg.window_s = 0.040;
+    cfg.step_s = 0.040;
+    cfg.n_min = 500;
+    cfg.tau = 0.3f;
+    cfg.epipolar = true;
+    cfg.use_track = false;
+    cfg.use_consolidate = false;
+    cfg.auto_lag = false;
+    cfg.auto_lag_online = false;
+    cfg.threads = 2;
+
+    // 1. Scenariusz A: stała prędkość robota v_cam = [0, -0.5, 0], ale IMU ma w = 0 i a = [0, 0, 9.81] (I zasada Newtona!)
+    const double tc = 1.0;
+    const double wlen = 0.040;
+    std::vector<double> imu_ts;
+    std::vector<Vec3> cal_w, raw_acc;
+    for (int i = 0; i <= 200; ++i) {
+        imu_ts.push_back(0.8 + i * 0.002);
+        cal_w.push_back(Vec3{0.0, 0.0, 0.0});
+        raw_acc.push_back(Vec3{0.0, 0.0, 9.81});
+    }
+    assert(imu_is_stationary(imu_ts.data(), cal_w.data(), raw_acc.data(), imu_ts.size(), tc));
+
+    // Gęste statyczne tło przesuwające się przez cały kadr (+Y) + IMO lecące przeciwnie (-Y)
+    struct EvRec { double t; float x, y; uint8_t p; };
+    std::vector<EvRec> ev_a;
+    for (int iu = 0; iu < 16; ++iu) {
+        double u0 = 30.0 + iu * (580.0 / 15.0);
+        for (int iv = 0; iv < 12; ++iv) {
+            double v0 = 30.0 + iv * (420.0 / 11.0);
+            bool horiz = ((iu + iv) % 2 == 0);
+            for (int k = 0; k < 24; ++k) {
+                double dt = -0.5 * wlen + k * (wlen / 23.0);
+                double uc = u0;
+                double vc = v0 + 250.0 * dt; // +Y (u_epi dla v_cam = [0, -0.5, 0])
+                for (int o = -7; o <= 7; ++o) {
+                    float ex = static_cast<float>(horiz ? (uc + o * 2.0) : uc);
+                    float ey = static_cast<float>(horiz ? vc : (vc + o * 2.0));
+                    if (ex >= 0 && ex < 640 && ey >= 0 && ey < 480) {
+                        ev_a.push_back(EvRec{tc + dt, ex, ey, 1});
+                    }
+                }
+            }
+        }
+    }
+    const size_t n_bg = ev_a.size();
+    for (int k = 0; k < 24; ++k) {
+        double dt = -0.5 * wlen + k * (wlen / 23.0);
+        double vc = 240.0 - 450.0 * dt; // IMO lecące w górę (-Y), przeciwnie do tła
+        for (int dx = -24; dx <= 24; dx += 2) {
+            ev_a.push_back(EvRec{tc + dt, static_cast<float>(320.0 + dx), static_cast<float>(vc), 1});
+            ev_a.push_back(EvRec{tc + dt, static_cast<float>(320.0 + dx), static_cast<float>(vc + 6.0), 1});
+        }
+    }
+    std::sort(ev_a.begin(), ev_a.end(), [](const EvRec& a, const EvRec& b) { return a.t < b.t; });
+
+    ImoPipeline pipe(cfg);
+    auto out_a = pipe.process_raw_slice(
+        ev_a.size(),
+        [&](size_t i) { return ev_a[i].t; },
+        [&](size_t i) { return ev_a[i].x; },
+        [&](size_t i) { return ev_a[i].y; },
+        [&](size_t i) { return ev_a[i].p; },
+        tc - 0.5 * wlen, tc, wlen, false,
+        imu_ts.data(), cal_w.data(), raw_acc.data(), imu_ts.size()
+    );
+    assert(out_a.zupt_visual_override);
+    assert(!out_a.imu_stationary);
+    assert(out_a.foe.valid);
+    assert(out_a.foe.border_tile_coverage >= 0.625);
+    double ang_deg = std::acos(std::clamp(out_a.foe.v_dir.dot(Vec3{0.0, -1.0, 0.0}), -1.0, 1.0)) * (180.0 / M_PI);
+    assert(ang_deg < 6.0);
+    assert(out_a.imo_event_count < n_bg / 4); // Tło z paralaksy zostało wycięte!
+    assert(out_a.imo_event_count > 300);      // Prawdziwy IMO przeżył!
+
+    // 2. Scenariusz B: prawdziwy spoczynek + duży obiekt IMO w środku kadru (brak aktywności na obrzeżu)
+    std::vector<EvRec> ev_b;
+    for (int iu = 0; iu < 8; ++iu) {
+        double u0 = 210.0 + iu * (220.0 / 7.0);
+        for (int iv = 0; iv < 6; ++iv) {
+            double v0 = 140.0 + iv * (200.0 / 5.0);
+            for (int k = 0; k < 20; ++k) {
+                double dt = -0.5 * wlen + k * (wlen / 19.0);
+                double uc = u0 + 240.0 * dt;
+                for (int o = -1; o <= 1; ++o) {
+                    ev_b.push_back(EvRec{tc + dt, static_cast<float>(uc), static_cast<float>(v0 + o * 6.0), 1});
+                }
+            }
+        }
+    }
+    std::sort(ev_b.begin(), ev_b.end(), [](const EvRec& a, const EvRec& b) { return a.t < b.t; });
+    pipe.reset();
+    auto out_b = pipe.process_raw_slice(
+        ev_b.size(),
+        [&](size_t i) { return ev_b[i].t; },
+        [&](size_t i) { return ev_b[i].x; },
+        [&](size_t i) { return ev_b[i].y; },
+        [&](size_t i) { return ev_b[i].p; },
+        tc - 0.5 * wlen, tc, wlen, false,
+        imu_ts.data(), cal_w.data(), raw_acc.data(), imu_ts.size()
+    );
+    assert(!out_b.zupt_visual_override);
+    assert(out_b.imu_stationary);
+    assert(!out_b.foe.valid);
+
+    std::cout << "v=const override OK (FOE err=" << ang_deg << " deg), true rest ZUPT OK\n";
+}
+
+void test_translation_observability_gate_w3() {
+    std::cout << "[29/29] Test bramki obserwowalności translacji (scentrowane IMO + płaskie migotanie, W3)... ";
+    CameraIntrinsics intr{500.0, 500.0, 320.0, 240.0, 0, 0, 0, 0, 0};
+
+    // 1. Sytuacja czystej rotacji z dużym scentrowanym IMO (brak sygnału w 24 zewnętrznych kafelkach brzegowych)
+    TimeSurface ts_center;
+    ts_center.W = 640; ts_center.H = 480; ts_center.Ws = 320; ts_center.Hs = 240; ts_center.wlen = 0.040;
+    ts_center.T.assign(320 * 240, 0.0f);
+    ts_center.valid.assign(320 * 240, 0);
+    for (int y = 42; y < 198; ++y) {
+        for (int x = 45; x < 275; ++x) {
+            ts_center.T[static_cast<size_t>(y) * 320 + x] = 0.08f * static_cast<float>(x) - 10.0f;
+            ts_center.valid[static_cast<size_t>(y) * 320 + x] = 1;
+        }
+    }
+    auto f_center = estimate_foe_normal_flow(ts_center, intr);
+    assert(f_center.tile_coverage >= 0.45);
+    assert(f_center.border_tile_coverage < 0.35);
+    assert(!f_center.valid);
+    assert(!visual_motion_overrides_zupt(f_center));
+
+    // 2. Płaskie globalne migotanie / niemal statyczne tło (pokrycie >90%, ale mediana ||grad T|| = 0.014 < 0.015)
+    TimeSurface ts_flat;
+    ts_flat.W = 640; ts_flat.H = 480; ts_flat.Ws = 320; ts_flat.Hs = 240; ts_flat.wlen = 0.040;
+    ts_flat.T.assign(320 * 240, 0.0f);
+    ts_flat.valid.assign(320 * 240, 1);
+    for (int y = 0; y < 240; ++y) {
+        for (int x = 0; x < 320; ++x) {
+            ts_flat.T[static_cast<size_t>(y) * 320 + x] = 0.014f * static_cast<float>(x) - 2.2f;
+        }
+    }
+    auto f_flat = estimate_foe_normal_flow(ts_flat, intr);
+    assert(f_flat.tile_coverage > 0.90);
+    assert(f_flat.border_tile_coverage > 0.90);
+    assert(f_flat.median_grad_t > 0.0125 && f_flat.median_grad_t < 0.015);
+    assert(!f_flat.valid);
+
+    std::cout << "border_cov=" << f_center.border_tile_coverage
+              << " (<0.35 -> odrzucone), flat_gn=" << f_flat.median_grad_t << " (<0.015 -> odrzucone) OK\n";
+}
+
 int main(int argc, char** argv) {
     std::cout << "============================================================\n";
     std::cout << "      TESTY JEDNOSTKOWE I WALIDACJA NUMERYCZNA C++ (EVIMO2) \n";
@@ -1476,6 +1741,9 @@ int main(int argc, char** argv) {
     test_streaming_pipeline_genx320_mipi();
     test_streaming_pipeline_thread_safety_and_parity();
     test_native_png_writer();
+    test_auto_gyro_bias_static_startup();
+    test_visual_inertial_zupt_constant_velocity();
+    test_translation_observability_gate_w3();
 
     std::cout << "============================================================\n";
     std::cout << "           WSZYSTKIE TESTY ZAKOŃCZONE SUKCESEM!             \n";

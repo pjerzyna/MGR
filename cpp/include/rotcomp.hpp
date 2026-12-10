@@ -1,4 +1,5 @@
-// rotcomp.hpp: Motion compensation (SO(3), Rodrigues integration, warp, IWE accumulation)
+// rotcomp.hpp: Motion compensation SO(3) z IMU (Rodrigues integration, warp, IWE accumulation, Auto-Sync MAP-CMax)
+// Kontekst: Falanga, Kleber & Scaramuzza (Science Robotics 2020), Gallego et al. (CVPR 2018 / TPAMI 2022), Mitrokhin et al. (IROS 2018).
 #pragma once
 
 #include <cmath>
@@ -511,8 +512,8 @@ inline void iwe(const float* xs, const float* ys, size_t n,
     }
 }
 
-// Parametry automatycznej synchronizacji czasowej IMU-DVS metodą maksymalizacji kontrastu (CMax, ZERO GT)
-// Wzorowane na SOTA: Gallego CVPR 2018 / TPAMI 2022; Furgale IROS 2013 (Kalibr); Mueggler TRO 2018.
+// Parametry automatycznej synchronizacji czasowej IMU-DVS metodą MAP-CMax (autorskie zastosowanie CMax, ZERO GT)
+// Kontekst: Gallego et al. (CVPR 2018 / TPAMI 2022); Furgale et al. (IROS 2013, Kalibr); Mueggler et al. (T-RO 2018).
 struct LagSyncParams {
     double lag_min_s = -0.050;
     double lag_max_s = 0.030;

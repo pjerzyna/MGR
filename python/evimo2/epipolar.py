@@ -1,6 +1,7 @@
 """Moduł geometrii epipolarnej, autonomicznej estymacji FOE i filtracji Normal Flow Cheirality (Moduł II).
 
-W pełni autonomiczna implementacja SOTA bez udziału Ground Truth / Vicon (Ren ECCV 2024; Hua et al., arXiv 2025):
+W pełni autonomiczna implementacja bez udziału Ground Truth / Vicon (fundament: Fermüller & Aloimonos IJCV 1995,
+Benosman et al. TNNLS 2014; kontekst/inspiracja: Ren et al. ECCV 2024, Hua, Yuan & Fermüller arXiv:2507.14500, 2025):
   1. Bramka stacjonarności ZUPT z wbudowanego IMU (ochrona przed object hijacking w spoczynku).
   2. Znormalizowana powierzchnia średniego czasu zdarzeń T_norm = (t - t_c) / wlen w pół-rozdzielczości
      (niezmiennicza względem długości okna adaptacyjnego Dual-Trigger: 10 ms .. 40 ms).
@@ -243,6 +244,7 @@ def _build_fibonacci_sphere(n_dirs: int = 320) -> np.ndarray:
 
 
 _SPHERE_CANDS = _build_fibonacci_sphere(320)
+_BORDER_TILE_IDX = np.array([t for t in range(48) if (t // 8 in (0, 5)) or (t % 8 in (0, 7))], dtype=np.int32)
 
 
 def imu_is_stationary(
@@ -258,6 +260,8 @@ def imu_is_stationary(
 
     Chroni autonomiczny estymator FOE przed złudzeniem „pociągu na stacji” (object hijacking),
     gdy kamera spoczywa, a duży obiekt IMO wypełnia większość kadru (np. scene15_05).
+    Uwaga: w połączeniu z `visual_motion_overrides_zupt` (hybrydowe Visual-Inertial ZUPT)
+    rozróżnia fizyczny spoczynek od translacji ze stałą prędkością (v = const, a ≈ g).
     """
     m = (imu_ts >= tc - half_win_s) & (imu_ts <= tc + half_win_s)
     if int(m.sum()) < 5:
@@ -265,6 +269,27 @@ def imu_is_stationary(
     w_mean = float(np.mean(np.linalg.norm(cal_w[m], axis=1)))
     acc_std = float(np.std(np.linalg.norm(raw_acc[m], axis=1)))
     return (w_mean < w_thr) and (acc_std < acc_std_thr)
+
+
+def visual_motion_overrides_zupt(
+    foe: Dict[str, Any],
+    min_tile_cov: float = 0.72,
+    min_border_cov: float = 0.625,
+    min_inlier: float = 0.80,
+    min_med_grad_t: float = 0.022,
+) -> bool:
+    """Wizualne nadpisanie bramki ZUPT (naprawa luki W1: stała prędkość translacji v=const, w≈0, a≈g).
+
+    Zwraca True WYŁĄCZNIE wtedy, gdy obraz wykazuje silny, pełnokadrowy, brzegowo spójny przepływ
+    globalny tła (nie lokalny obiekt IMO ani płaskie migotanie T≈0), więc kamera na pewno się transluje.
+    """
+    return bool(
+        foe.get("valid", False)
+        and (float(foe.get("tile_coverage", 0.0)) >= min_tile_cov)
+        and (float(foe.get("border_tile_coverage", 0.0)) >= min_border_cov)
+        and (float(foe.get("inlier_frac", 0.0)) >= min_inlier)
+        and (float(foe.get("median_grad_t", 0.0)) >= min_med_grad_t)
+    )
 
 
 def build_time_surface(
@@ -376,7 +401,7 @@ def _extract_nf_samples(
 ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """Ekstrahuje wektory jednostkowe przepływu normalnego z pojedynczej powierzchni czasu T_norm.
 
-    W trybie SOTA (`use_sobel_planarity=True`, Ren ECCV 2024 / Benosman TNNLS 2014):
+    W trybie planarnym (`use_sobel_planarity=True`, autorska szybka aproksymacja dopasowania płaszczyzny, por. Benosman TNNLS 2014):
       - wymaga pełnego sąsiedztwa 3x3 (eliminacja krawędzi okluzji przy pustych pikselach),
       - wyznacza izotropowy gradient operatorem Sobela 3x3 (unormowanym przez 1/8),
       - odrzuca punkty o dużej krzywiźnie (skrzyżowania krawędzi, punkty siodłowe, grzbiety)
@@ -435,7 +460,8 @@ def _extract_nf_samples(
     gy_f = (gy[keep].astype(np.float64) + 0.5) * 2.0
     nx = (dTx[keep] / gnorm[keep]).astype(np.float64)
     ny = (dTy[keep] / gnorm[keep]).astype(np.float64)
-    return gx_f, gy_f, nx, ny
+    gn_out = gnorm[keep].astype(np.float64)
+    return gx_f, gy_f, nx, ny, gn_out
 
 
 def estimate_foe_normal_flow(
@@ -451,6 +477,8 @@ def estimate_foe_normal_flow(
     stride: int = 4,
     min_grad_t: float = 0.0125,
     min_tile_coverage: float = 0.50,
+    min_border_coverage: float = 0.35,
+    min_median_grad_t: float = 0.015,
     min_inlier_frac: float = 0.72,
     time_surface: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     pe: Optional[np.ndarray] = None,
@@ -467,7 +495,7 @@ def estimate_foe_normal_flow(
 ) -> Dict[str, Any]:
     """Autonomiczna estymacja kierunku translacji kamery v_hat in S^2 (FOE) ze zdarzeń po SO(3).
 
-    W pełni bez udziału Ground Truth / Vicon (SOTA: Ren et al. ECCV 2024; Hua et al. (arXiv:2507.14500, 2025)):
+    W pełni bez udziału Ground Truth / Vicon (Fermüller & Aloimonos IJCV 1995; Ren et al. ECCV 2024; insp. Hua et al., arXiv:2507.14500, 2025):
       - Dwukanałowe powierzchnie czasu ON/OFF (`polarity_time_surfaces` lub `pe`).
       - Równoważenie w 48 makrokafelkach (ochrona przed IMO hijacking).
       - Iteracyjne tłumienie outlierów metodą Cauchy-IRLS ze strefą martwą chroniącą brzeg stożka
@@ -482,6 +510,8 @@ def estimate_foe_normal_flow(
         "inlier_frac": 0.0,
         "prior_inlier_frac": 0.0,
         "tile_coverage": 0.0,
+        "border_tile_coverage": 0.0,
+        "median_grad_t": 0.0,
         "n_vectors": 0,
         "irls_steps_done": 0,
         "joint_refined": False,
@@ -521,7 +551,7 @@ def estimate_foe_normal_flow(
     if not surfaces:
         return empty
 
-    gxs, gys, nxs, nys = [], [], [], []
+    gxs, gys, nxs, nys, gns = [], [], [], [], []
     for T, valid in surfaces:
         ext = _extract_nf_samples(
             T, valid, stride=stride, min_grad_t=min_grad_t,
@@ -532,6 +562,7 @@ def estimate_foe_normal_flow(
             gys.append(ext[1])
             nxs.append(ext[2])
             nys.append(ext[3])
+            gns.append(ext[4])
 
     if not gxs:
         return empty
@@ -540,13 +571,14 @@ def estimate_foe_normal_flow(
     gy_f = np.concatenate(gys)
     nx = np.concatenate(nxs)
     ny = np.concatenate(nys)
+    gn_all = np.concatenate(gns)
 
     if exclude_grid is not None:
         Hg, Wg = exclude_grid.shape
         cx_i = np.clip((gx_f // CELL).astype(np.int32), 0, Wg - 1)
         cy_i = np.clip((gy_f // CELL).astype(np.int32), 0, Hg - 1)
         keep_bg = ~exclude_grid[cy_i, cx_i]
-        gx_f, gy_f, nx, ny = gx_f[keep_bg], gy_f[keep_bg], nx[keep_bg], ny[keep_bg]
+        gx_f, gy_f, nx, ny, gn_all = gx_f[keep_bg], gy_f[keep_bg], nx[keep_bg], ny[keep_bg], gn_all[keep_bg]
 
     n_vec = len(gx_f)
     if n_vec < 30:
@@ -561,6 +593,9 @@ def estimate_foe_normal_flow(
     tile_counts = np.bincount(tid, minlength=48)
     active_tiles = int((tile_counts >= 3).sum())
     tile_coverage = active_tiles / 48.0
+    border_active = int((tile_counts[_BORDER_TILE_IDX] >= 3).sum())
+    border_tile_coverage = border_active / 24.0
+    median_grad_t = float(np.median(gn_all))
     w_base = 1.0 / np.maximum(tile_counts[tid], 1).astype(np.float64)
 
     fx = float(intr["fx"])
@@ -614,7 +649,7 @@ def estimate_foe_normal_flow(
                 v_best = vp_unit.copy()
     v_best = refine_tangent(v_best, w_base, 0.12, 3)
 
-    # Przebieg IRLS (Hua et al., arXiv 2025): tłumienie silnych outlierów cheiralności wagą Cauchy'ego ze strefą martwą
+    # Przebieg IRLS (autorska kompozycja z wagą Cauchy'ego i strefą martwą): tłumienie silnych outlierów cheiralności
     irls_done = 0
     inv_scale = 1.0 / max(float(irls_scale), 1e-6)
     for _ in range(max(int(irls_iters), 0)):
@@ -650,7 +685,12 @@ def estimate_foe_normal_flow(
         dotsp = (udp / enp) * nx + (vdp / enp) * ny
         prior_inlier_frac = float(np.sum(w_base * (dotsp > 0.0)) / total_w)
 
-    is_valid = (tile_coverage >= min_tile_coverage) and (inlier_frac >= min_inlier_frac)
+    is_valid = (
+        (tile_coverage >= min_tile_coverage)
+        and (border_tile_coverage >= min_border_coverage)
+        and (median_grad_t >= min_median_grad_t)
+        and (inlier_frac >= min_inlier_frac)
+    )
 
     # Statystyka rozkładu tła w bieżącym oknie (adaptacyjne progi + strefa niepewności wokół FOE)
     bg_stats = BackgroundFlowStats()
@@ -700,6 +740,8 @@ def estimate_foe_normal_flow(
         "inlier_frac": inlier_frac,
         "prior_inlier_frac": prior_inlier_frac,
         "tile_coverage": tile_coverage,
+        "border_tile_coverage": border_tile_coverage,
+        "median_grad_t": median_grad_t,
         "n_vectors": n_vec,
         "irls_steps_done": irls_done,
         "joint_refined": exclude_grid is not None and is_valid,
@@ -844,7 +886,7 @@ def cluster_normal_flow_cheirality(
     min_grad_t: float = 0.0125,
     neg_margin: float = -0.05,
 ) -> Tuple[float, float, int]:
-    """Ocenia zgodność przepływu normalnego klastra z prawem cheiralności epipolarnej (Hua et al., arXiv 2025).
+    """Ocenia zgodność przepływu normalnego klastra z prawem cheiralności epipolarnej (Fermüller & Aloimonos IJCV 1995; insp. Hua arXiv:2507.14500).
 
     Dla nieruchomego tła o nieznanej głębi Z > 0 każdy wektor przepływu normalnego v_perp musi
     spełniać nierówność cheiralną (odporną na Problem Apertury na prostych krawędziach):
@@ -895,7 +937,7 @@ def filter_clusters_normal_flow(
     adapt_delta_viol: float = 0.08,
     adapt_z_viol: float = 2.0,
 ) -> list:
-    """SOTA filtr epipolarny oparty bezpośrednio o prawo cheiralności przepływu normalnego (Hua et al., arXiv 2025).
+    """Filtr epipolarny oparty o prawo cheiralności przepływu normalnego (Fermüller & Aloimonos IJCV 1995; insp. Hua arXiv:2507.14500).
 
     Obsługuje zarówno pojedynczą powierzchnię czasu (T, valid), jak i tryb Dual-Channel ON/OFF
     (T_off, valid_off). Gdy podano siatkę etykiet komórek `cell_labels`, ocenia cheiralność wyłącznie
@@ -1120,7 +1162,7 @@ def detect_imo_v2(
 ) -> Dict[str, Any]:
     """Kompletny, w pełni autonomiczny potok Modułu II (1:1 odpowiednik silnika C++ `imo_detect --epipolar`).
 
-    Etapy (SOTA: Ren ECCV 2024; Hua et al., arXiv 2025):
+    Etapy (Fermüller & Aloimonos IJCV 1995; Ren ECCV 2024; insp. Hua, Yuan & Fermüller arXiv:2507.14500, 2025):
       1. Detekcja kandydatów Modułu I (dwukanałowa mapa D_pol gdy podano `pe`).
       2. Bramka stacjonarności ZUPT z wbudowanego IMU (gdy podano imu_ts/cal_w/raw_acc).
       3. Budowa znormalizowanych powierzchni czasu T_norm = (t - t_c) / wlen (Dual-Channel ON/OFF).
@@ -1196,9 +1238,9 @@ def detect_imo_v2(
         v1_ids = [c["cid"] for c in clusters]
         pred_v1[ok] = np.isin(lab, v1_ids)[cy[ok], cx[ok]]
 
-    stationary = False
+    imu_stat = False
     if v_cam_override is None and imu_ts is not None and cal_w is not None and raw_acc is not None:
-        stationary = imu_is_stationary(imu_ts, cal_w, raw_acc, tc)
+        imu_stat = imu_is_stationary(imu_ts, cal_w, raw_acc, tc)
 
     pts = None
     ts_res = None
@@ -1244,6 +1286,8 @@ def detect_imo_v2(
         )
 
     foe_pred = FoePrediction()
+    stationary = imu_stat
+    zupt_visual_override = False
     if v_cam_override is not None:
         v_dir = np.asarray(v_cam_override, dtype=np.float64)
         foe = {
@@ -1253,6 +1297,8 @@ def detect_imo_v2(
             "inlier_frac": 1.0,
             "prior_inlier_frac": 0.0,
             "tile_coverage": 1.0,
+            "border_tile_coverage": 1.0,
+            "median_grad_t": 0.0,
             "n_vectors": 0,
             "irls_steps_done": 0,
             "joint_refined": False,
@@ -1263,7 +1309,7 @@ def detect_imo_v2(
             "polarity_time_surfaces": pts,
         }
         foe1_eff = foe
-    elif stationary or not has_ts:
+    elif not has_ts:
         if foe_smoother is not None:
             foe_smoother.reset()
         foe = {
@@ -1273,6 +1319,8 @@ def detect_imo_v2(
             "inlier_frac": 0.0,
             "prior_inlier_frac": 0.0,
             "tile_coverage": 0.0,
+            "border_tile_coverage": 0.0,
+            "median_grad_t": 0.0,
             "n_vectors": 0,
             "irls_steps_done": 0,
             "joint_refined": False,
@@ -1289,8 +1337,35 @@ def detect_imo_v2(
             foe_pred = foe_smoother.predict(tc, imu_ts, cal_w, lag_s=lag_s, dR_override=dR_override)
             if foe_pred.has_pred:
                 v_prior = foe_pred.v_pred
-        foe = _run_foe(excl_grid=None, v_prior=v_prior)
-        foe1_eff = foe_smoother.preview(foe, foe_pred) if foe_smoother is not None else foe
+        foe_pass1 = _run_foe(excl_grid=None, v_prior=v_prior)
+        if imu_stat:
+            zupt_visual_override = visual_motion_overrides_zupt(foe_pass1)
+            stationary = not zupt_visual_override
+        if stationary:
+            if foe_smoother is not None:
+                foe_smoother.reset()
+            foe = {
+                "v_dir": np.zeros(3, dtype=np.float64),
+                "v_dir_raw": np.zeros(3, dtype=np.float64),
+                "valid": False,
+                "inlier_frac": 0.0,
+                "prior_inlier_frac": 0.0,
+                "tile_coverage": 0.0,
+                "border_tile_coverage": 0.0,
+                "median_grad_t": 0.0,
+                "n_vectors": 0,
+                "irls_steps_done": 0,
+                "joint_refined": False,
+                "smoothed": False,
+                "coasted": False,
+                "n_track_rescued": 0,
+                "time_surface": ts_res,
+                "polarity_time_surfaces": pts,
+            }
+            foe1_eff = foe
+        else:
+            foe = foe_pass1
+            foe1_eff = foe_smoother.preview(foe, foe_pred) if foe_smoother is not None else foe
 
     rescued_cids = set()
     strong_cids = set()
@@ -1367,4 +1442,5 @@ def detect_imo_v2(
         "time_surface": ts_res,
         "polarity_time_surfaces": pts,
         "stationary": stationary,
+        "zupt_visual_override": zupt_visual_override,
     }

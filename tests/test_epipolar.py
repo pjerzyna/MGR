@@ -14,6 +14,7 @@ from evimo2.epipolar import (
     filter_clusters_normal_flow,
     imu_is_stationary,
     slerp_s2,
+    visual_motion_overrides_zupt,
 )
 from evimo2.tracker import ClusterDetection, DvsSortTracker, TrackerParams
 
@@ -526,3 +527,97 @@ def test_adaptive_blur_and_post_m2_m3_consolidation():
     pred, ev_cl = apply_cell_mask_to_events(xs, ys, ref)
     assert pred.tolist() == [True, True, True, False]
     assert ev_cl.tolist() == [1, 1, 1, 0]
+
+
+def test_visual_inertial_zupt_constant_velocity_vs_true_rest():
+    """Naprawa W1: hybrydowy Visual-Inertial ZUPT odróżnia stałą prędkość v=const (a=g, w=0) od prawdziwego spoczynku."""
+    intr = {"fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0}
+    tc, wlen = 1.0, 0.040
+    # IMU dla obu scenariuszy jest IDENTYCZNE: w = 0, a = [0, 0, 9.81] (I zasada Newtona: brak przyspieszenia!)
+    imu_ts = np.linspace(0.5, 1.5, 401)
+    cal_w = np.zeros((len(imu_ts), 3), dtype=np.float64)
+    raw_acc = np.tile([0.0, 0.0, 9.81], (len(imu_ts), 1))
+    assert imu_is_stationary(imu_ts, cal_w, raw_acc, tc) is True
+
+    # Scenariusz A: robot jedzie ze stałą prędkością v_cam = [0, -0.5, 0] + niezależny obiekt IMO lecący w przeciwną stronę
+    xs_bg, ys_bg, te_bg = _synth_translating_events(np.array([0.0, -0.5, 0.0]), intr, wlen=wlen, tc=tc)
+    xs_imo, ys_imo, te_imo = [], [], []
+    for dt_t in np.linspace(-wlen / 2, wlen / 2, 24):
+        uc, vc = 320.0, 240.0 - 450.0 * dt_t  # ruch w górę (-Y), przeciwny do tła (+Y)
+        for dx in range(-24, 25, 2):
+            xs_imo.append(uc + dx); ys_imo.append(vc); te_imo.append(tc + dt_t)
+            xs_imo.append(uc + dx); ys_imo.append(vc + 6.0); te_imo.append(tc + dt_t)
+    xs_a = np.concatenate([xs_bg, np.array(xs_imo, np.float32)])
+    ys_a = np.concatenate([ys_bg, np.array(ys_imo, np.float32)])
+    te_a = np.concatenate([te_bg, np.array(te_imo, np.float64)])
+    pe_a = np.ones(len(xs_a), dtype=np.uint8)
+
+    out_a = detect_imo_v2(
+        xs_a, ys_a, te_a, tc, intr, wlen=wlen, tau=0.3,
+        imu_ts=imu_ts, cal_w=cal_w, raw_acc=raw_acc, pe=pe_a,
+    )
+    # Bramka wizualna MUSI nadpisać IMU ZUPT i włączyć Moduł II!
+    assert out_a["zupt_visual_override"] is True
+    assert out_a["stationary"] is False
+    assert out_a["foe"]["valid"] is True
+    assert out_a["foe"]["border_tile_coverage"] >= 0.625
+    ang = float(np.degrees(np.arccos(np.clip(np.dot(out_a["foe"]["v_dir"], [0.0, -1.0, 0.0]), -1.0, 1.0))))
+    assert ang < 6.0
+    # Tło z paralaksy zostało wycięte (FPR tła niskie), a prawdziwy IMO przeżył!
+    n_bg = len(xs_bg)
+    assert out_a["pred_v2"][:n_bg].mean() < 0.20
+    assert out_a["pred_v2"][n_bg:].mean() > 0.60
+
+    # Scenariusz B: prawdziwy spoczynek kamery + duży obiekt IMO w środku kadru (brak ruchu na obrzeżu)
+    xs_b, ys_b, te_b = [], [], []
+    for u0 in np.linspace(210, 430, 8):
+        for v0 in np.linspace(140, 340, 6):
+            for dt_t in np.linspace(-wlen / 2, wlen / 2, 20):
+                uc, vc = u0 + 240.0 * dt_t, v0
+                for off in (-6.0, 0.0, 6.0):
+                    xs_b.append(uc); ys_b.append(vc + off); te_b.append(tc + dt_t)
+    xs_b = np.array(xs_b, np.float32)
+    ys_b = np.array(ys_b, np.float32)
+    te_b = np.array(te_b, np.float64)
+    pe_b = np.ones(len(xs_b), dtype=np.uint8)
+
+    out_b = detect_imo_v2(
+        xs_b, ys_b, te_b, tc, intr, wlen=wlen, tau=0.3,
+        imu_ts=imu_ts, cal_w=cal_w, raw_acc=raw_acc, pe=pe_b,
+    )
+    # W prawdziwym spoczynku bramka ZUPT pozostaje aktywna (zero object hijacking!)
+    assert out_b["zupt_visual_override"] is False
+    assert out_b["stationary"] is True
+    assert out_b["foe"]["valid"] is False
+
+
+def test_translation_observability_gate_border_and_flat_flicker():
+    """Naprawa W3: bramka obserwowalności odrzuca scentrowane IMO (niskie border_cov) i płaskie migotanie (niski grad T)."""
+    intr = {"fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0}
+    Hs, Ws = 240, 320
+    yy, xx = np.meshgrid(np.arange(Hs, dtype=np.float32), np.arange(Ws, dtype=np.float32), indexing="ij")
+
+    # 1. Czysta rotacja z dużym scentrowanym IMO (tło po derotacji ma T≈0 na brzegach, IMO zajmuje środek 50% kafelków)
+    T_center = np.zeros((Hs, Ws), dtype=np.float32)
+    V_center = np.zeros((Hs, Ws), dtype=bool)
+    # Wnętrze kadru (x in [45..275], y in [42..198] w pół-rozdzielczości): brak zewnętrznego pierścienia brzegowego!
+    T_center[42:198, 45:275] = 0.08 * xx[42:198, 45:275] - 10.0
+    V_center[42:198, 45:275] = True
+    f_center = estimate_foe_normal_flow(
+        np.zeros(1), np.zeros(1), np.zeros(1), 1.0, intr, time_surface=(T_center, V_center)
+    )
+    assert f_center["tile_coverage"] >= 0.45
+    assert f_center["border_tile_coverage"] < 0.35
+    assert f_center["valid"] is False
+    assert visual_motion_overrides_zupt(f_center) is False
+
+    # 2. Płaskie globalne migotanie / niemal nieruchoma kamera (pokrywa cały kadr, ale mediana ||grad T|| = 0.014 < 0.015)
+    T_flat = 0.014 * xx - 2.2
+    V_flat = np.ones((Hs, Ws), dtype=bool)
+    f_flat = estimate_foe_normal_flow(
+        np.zeros(1), np.zeros(1), np.zeros(1), 1.0, intr, time_surface=(T_flat, V_flat)
+    )
+    assert f_flat["tile_coverage"] > 0.90
+    assert f_flat["border_tile_coverage"] > 0.90
+    assert 0.0125 < f_flat["median_grad_t"] < 0.015
+    assert f_flat["valid"] is False

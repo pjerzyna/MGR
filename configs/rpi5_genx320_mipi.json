@@ -41,6 +41,10 @@
     "joint_min_imo_cells": 40,
     "threads": 2,
     "auto_lag": true,
+    // Na fizycznym robocie uruchamianym w spoczynku ustaw `auto_gyro_bias_online: true`,
+    // aby automatycznie wyestymować `gyro_bias` z początkowego okna 0.5-1.0 s bezruchu (ZERO GT).
+    "auto_gyro_bias_online": false,
+    "auto_gyro_bias_window_s": 0.8,
     "use_lut": true,
     "use_polarity": true,
     "epipolar": true,

@@ -3,7 +3,7 @@
 > **Praca magisterska:** *Event camera and IMU data fusion for the detection of independently moving objects* (AGH, Paweł Jerzyna)  
 > **Zbiór danych:** EVIMO2v2 (kamera zdarzeniowa Prophesee Gen3 VGA `640×480` + wbudowany 6-osiowy IMU)  
 > **Platforma docelowa:** Raspberry Pi 5 (ARM Cortex-A76, 4 rdzenie, czysty C++17 STL — **zero zależności zewnętrznych**)  
-> **Status weryfikacji:** **100,000000% parytetu** Python ↔ C++17 (`0` różnic na `19 342 381` zdarzeń w 200 oknach, `1T == 2T`), `22/22` testy C++17, `32/32` testy Python, `ASan + UBSan` bez błędów.
+> **Status weryfikacji:** **100,000000% parytetu** Python ↔ C++17 (`0` różnic na `19 342 381` zdarzeń w 200 oknach, `1T == 2T`), `29/29` testów C++17, `37/37` testów Python, `ASan + UBSan` bez błędów.
 
 ---
 
@@ -78,8 +78,9 @@ Z tego jednego równania wynikają wprost **trzy moduły naszego potoku**:
   $$\boldsymbol{\omega}_{\text{cam}}(t) = \mathbf{R}_{\text{imu}\to\text{cam}}\,\big(\boldsymbol{\omega}_{\text{raw}}(t + d_{\text{sync}}) - \mathbf{b}_g\big)$$
   gdzie dla zestawu Prophesee w EVIMO2 wyznaczono metodą Kabscha (SVD) i zweryfikowano bootstrapem blokowym (`axis_std < 0,21°`, residuum względne `5,4%` vs `16,0%` dla błędnej konwencji B, potwierdzone testem stałości wektora grawitacji w świecie):
   - $\mathbf{R}_{\text{imu}\to\text{cam}} = \text{diag}(-1,\; -1,\; +1)$ (obrót o $180^\circ$ wokół osi optycznej $Z$),
-  - $\mathbf{b}_g = [-0{,}0295;\; +0{,}0154;\; +0{,}0180]^T\text{ rad/s}$ (bias żyroskopu w układzie IMU),
-  - nominalne (prior) opóźnienie czasowe: $d_0 = -15{,}7\text{ ms}$ (mediana po 19 sekwencjach).
+  - $\mathbf{b}_g = [-0{,}0295;\; +0{,}0154;\; +0{,}0180]^T\text{ rad/s}$ (bias żyroskopu w układzie IMU — kalibracja stanowiskowa EVIMO2 metodą Kabscha),
+  - nominalne (prior) opóźnienie czasowe: $d_0 = -15{,}7\text{ ms}$ (kalibracja stanowiskowa EVIMO2).
+  - **Autokalibracja biasu na fizycznym robocie (`ImoPipeline::auto_gyro_bias_online`, ZERO GT):** w klasie strumieniowej [`ImoPipeline`](../cpp/include/pipeline.hpp) zaimplementowano opcjonalny automatyczny pomiar $\mathbf{b}_g$ z początkowego okna spoczynku robota (`0,5–1,0 s`, funkcja `estimate_static_gyro_bias` w `calibration.hpp`) z dwustopniową bramką bezruchu ($\max\sigma(\omega) \le 0{,}03\text{ rad/s}$, $\sigma(\|\mathbf{a}\|) \le 0{,}15\text{ m/s}^2$, $\|\mathbf{b}_g\| \le 0{,}5\text{ rad/s}$) i wstecznym przeliczeniem zbuforowanych próbek IMU — eliminuje to potrzebę zewnętrznej kalibracji biasu na urządzeniu docelowym.
 
 > **💡 Dlaczego kalibracja konwencji (A vs B) była krytyczna?**  
 > W kwaternionach poz kamery można reprezentować obrót jako $R_{wc}$ (kamera → świat, Konwencja A) albo $R_{cw} = R_{wc}^T$ (świat → kamera, Konwencja B). Odwrócenie konwencji zmienia znak prędkości kątowej. Weryfikacja przez **test grawitacji** ($\mathbf{a}_{\text{świat}} = R_{wc} R_{\text{imu}\to\text{cam}} \mathbf{a}_{\text{imu}}$ musi mieć stały kierunek w świecie) i **residuum Kabscha** (`5,4%` vs `16,0%`) jednoznacznie potwierdziła Konwencję A.
@@ -88,16 +89,16 @@ Z tego jednego równania wynikają wprost **trzy moduły naszego potoku**:
 
 ### Blok 0b: Jednorazowa inicjalizacja — `UndistortLUT` $O(1)$ + Auto-Sync MAP-CMax (ZERO GT)
 - **Pliki źródłowe:** `python/evimo2/rotcomp.py` (`estimate_imu_lag`), `cpp/include/rotcomp.hpp`.
-- **Dlaczego istnieje Auto-Sync?** W rzeczywistych zestawach DVS+IMU zegary obu czujników mają dryft i różne opóźnienia buforowania/fotoreceptora (w EVIMO2 od ok. `−15 ms` do `−35 ms` w zależności od sekwencji). Sztywne opóźnienie daje niedoskonałe ostrzenie krawędzi przy szybkim obrocie.
-- **Koncept twórczy (Contrast Maximization — Gallego CVPR 2018 / Kalibr Furgale 2013):** gdy opóźnienie $d$ jest idealnie dobrane, zdarzenia tła po de-rotacji $SO(3)$ trafiają dokładnie w te same piksele, więc obraz **IWE (Image of Warped Events)** ma **maksymalną ostrość (wariancję)**.
+- **Dlaczego istnieje Auto-Sync?** W rzeczywistych zestawach DVS+IMU zegary obu czujników mają różny offset i opóźnienia torów przetwarzania (w EVIMO2 od ok. `−6 ms` do `−35 ms` w zależności od sekwencji). Sztywne opóźnienie daje niedoskonałe ostrzenie krawędzi przy szybkim obrocie.
+- **Koncept twórczy (autorskie zastosowanie Contrast Maximization — por. Gallego CVPR 2018 / TPAMI 2022; kontekst kalibracji czasowej: Kalibr, Furgale IROS 2013):** gdy efektywne opóźnienie $d$ jest optymalnie dobrane, zdarzenia tła po de-rotacji $SO(3)$ trafiają w te same piksele, więc obraz **IWE (Image of Warped Events)** osiąga **maksymalną ostrość (wariancję)**. *(Uwaga metodologiczna: w EVIMO2 wyznaczone przez Auto-Sync $d$ jest systematycznie o `4–10 ms` bardziej ujemne niż offset względem Vicona; ponieważ kryterium ostrości IWE jest jednocześnie celem optymalizacji, należy interpretować je ściśle jako **efektywne opóźnienie maksymalizujące ostrość kompensacji IWE**, obejmujące offset zegarowy oraz ewentualne opóźnienia filtracji żyroskopu i toru analogowego pikseli — bez nieudowodnionej tezy o izolowanym pomiarze latencji fotoreceptora).*
 - **Dokładny algorytm krok po kroku:**
   1. **Dobór okien o najwyższej informacji Fishera:** przesunięcie czasowe $d$ jest obserwowalne **tylko** wtedy, gdy prędkość kątowa się zmienia ($\mathbf{I}_{\text{Fisher}}(d) \propto \|\dot{\boldsymbol{\omega}}\|^2$, czyli wysokie przyspieszenie kątowe i zwroty rotacji; przy stałym $\boldsymbol{\omega}=\text{const}$ przesunięcie w czasie niczego nie zmienia!).
      - Próbkowanie IMU na jednorodnej siatce $\Delta t_{\text{grid}} = 10\text{ ms}$, wygładzenie 3-punktowe boxcar (`30 ms`), różnica centralna przyspieszenia kątowego (`20 ms`), uśrednienie w oknie `50 ms`.
      - Wybór do **`max_windows = 12`** okien (`wlen = 60 ms`, separacja `min_sep = 100 ms`, $\ge 4000$ zdarzeń, równomierne podpróbkowanie do maks. `12 000` zdarzeń/okno dla szybkości) spełniających próg pobudzenia $\|\dot{\boldsymbol{\omega}}\| \ge 2{,}5\text{ rad/s}^2$.
-     - **Bramka pobudzenia #1:** wymagane min. `3` okna oraz $\max \|\boldsymbol{\omega}\| \ge 0{,}30\text{ rad/s}$. W przeciwnym razie (sekwencje statyczne!) bezpieczny fallback do nominalnego $d_0 = -15{,}7\text{ ms}$.
+     - **Bramka pobudzenia #1:** wymagane min. `3` okna oraz $\max \|\boldsymbol{\omega}\| \ge 0{,}30\text{ rad/s}$. W przeciwnym razie (sekwencje statyczne lub o słabym pobudzeniu obrotowym) następuje bezpieczny fallback do nominalnego $d_0 = -15{,}7\text{ ms}$.
   2. **Dwukanałowa funkcja celu (ON/OFF CMax):** dla każdego okna $m$ i kandydata $d \in [-50\text{ ms},\; +30\text{ ms}]$:
      $$J_m(d) = \text{Var}\!\big(\text{IWE}_m^+(d)\big) + \text{Var}\!\big(\text{IWE}_m^-(d)\big)$$
-     Rozdzielenie polaryzacji ON/OFF zapobiega rozmyciu maksimum kontrastu przez niesymetryczną latencję fotoreceptora DVS dla zboczy rosnących i opadających.
+     Rozdzielenie polaryzacji ON/OFF zapobiega mieszaniu i rozmyciu ostrych krawędzi przeciwnych polaryzacji podczas maksymalizacji kontrastu.
   3. **Odporna agregacja medianowa (odporność na IMO):** każda krzywa $J_m(d)$ jest dzielona przez swoją medianę $\tilde{J}_m$, a następnie wyznaczana jest mediana po oknach $\bar{J}(d) = \text{median}_m(J_m(d)/\tilde{J}_m)$. Dzięki temu pojedyncze okna zdominowane przez duży IMO lub paralaksę nie psują globalnego optimum.
   4. **Bramka pobudzenia #2:** jeśli względna rozpiętość kontrastu $\max \bar{J} - \min \bar{J} < 0{,}03$ (`low_contrast`), również następuje bezpieczny fallback do $d_0$.
   5. **Optymalizacja Coarse-to-Fine z regularyzacją MAP (bayesowski prior):**
@@ -162,6 +163,7 @@ Z tego jednego równania wynikają wprost **trzy moduły naszego potoku**:
 ## 3. Moduł I: Detekcja kandydatów IMO metodą Dual-Channel ON/OFF (Bloki 5–8)
 
 - **Pliki źródłowe:** `python/evimo2/detector.py`, `cpp/include/detector.hpp`.
+- **Kontekst literaturowy:** ogólna idea detekcji obiektów ruchomych jako residuum po kompensacji rotacji z IMU wywodzi się z prac **Falanga, Kleber & Scaramuzza (*Science Robotics*, 2020)** (obraz średniego znacznika czasu + progowanie + klastrowanie + Kalman na kwadrokopterze z DVS+IMU) oraz **Mitrokhin et al. (IROS 2018, EV-IMO)**; kontekst przeglądowy polaryzacji: **Gallego et al. (IEEE TPAMI 2022)**. Sama miara dwukanałowej niespójności dwóch połówek okna $D_{\text{pol}}$ stanowi **autorski wariant** tej idei.
 
 ### Blok 5: Dwukanałowa akumulacja biliniowa połówek okna (ON/OFF Dual-Channel)
 Po de-rotacji $SO(3)$ dzielimy zdarzenia okna względem chwili środkowej $t_c$ na dwie połówki: **wczesną** ($t_i < t_c$, oznaczaną $E$) oraz **późną** ($t_i \ge t_c$, oznaczaną $L$), **osobno dla każdej polaryzacji** (`ON: +`, `OFF: −`). Tworzymy 4 ciągłe mapy gęstości $E^+, E^-, L^+, L^- \in \mathbb{R}^{480 \times 640}$ metodą **akumulacji biliniowej (splattingu)**: zdarzenie w punkcie subpikselowym $(x_w, y_w)$ rozdziela wagę `1.0` na 4 sąsiednie piksele proporcjonalnie do $(1-a_x)(1-a_y)$, $a_x(1-a_y)$, $(1-a_x)a_y$, $a_x a_y$.
@@ -198,13 +200,23 @@ $$S(x, y) = E^+ + E^- + L^+ + L^-, \qquad D_{\text{pol}}(x, y) = \frac{|E^+ - L^
 ## 4. Moduł II: Autonomiczny filtr paralaksy — Normal Flow FOE $S^2$ i Cheiralność (Bloki 9–13)
 
 - **Pliki źródłowe:** `python/evimo2/epipolar.py`, `cpp/include/epipolar.hpp`.
-- **Inspiracja literaturowa:** Ren et al. (ECCV 2024), Hua et al. (`arXiv:2507.14500`, 2025), Benosman et al. (TNNLS 2014).
+- **Fundament teoretyczny i inspiracje literaturowe:**
+  - **Fermüller & Aloimonos (*IJCV*, 1995 — *Qualitative Egomotion*):** właściwy fundament matematyczny wyznaczania kierunku ruchu kamery (FOE) ze wzorców znaków przepływu normalnego i warunku dodatniej głębokości ($Z > 0$).
+  - **Benosman et al. (*IEEE TNNLS*, 2014):** powierzchnia aktywnych zdarzeń (SAE) i estymacja Normal Flow przez dopasowanie lokalnej płaszczyzny.
+  - **Ren et al. (*ECCV*, 2024):** współczesne uzasadnienie użycia event-based Normal Flow do estymacji ruchu i struktury bez pełnego przepływu optycznego.
+  - **Hua, Yuan & Fermüller (`arXiv:2507.14500`, 2025):** inspiracja ideą naprzemiennej segmentacji IMO i estymacji ruchu z Normal Flow + IMU (przy czym nasza implementacja Sobel+Hesjan, Cauchy-IRLS ze strefą martwą i 2-przebiegowy Pass 2 są **autorskimi kompozycjami** zaprojektowanymi pod CPU bez GPU/NN).
 
-### Blok 9: Bramka stacjonarności ZUPT z surowego IMU (ochrona przed *object hijacking*)
-- **Problem:** gdy kamera stoi w miejscu ($\mathbf{v}_{\text{cam}} = 0$), statyczne tło nie generuje zdarzeń — **100% zdarzeń pochodzi z ruchomego obiektu IMO**! Gdybyśmy mimo to uruchomili estymator FOE na zdarzeniach, estymator „uwierzyłby", że ruch obiektu jest ruchem całej kamery (złudzenie *pociągu ruszającego na stacji* / *object hijacking*) i **wyciąłby prawdziwy IMO jako tło**!
-- **Rozwiązanie (ZUPT — Zero-Velocity Update z IMU, bez GT):** w oknie $\pm 100\text{ ms}$ wokół $t_c$ sprawdzamy surowe IMU:
-  $$\text{stationary} \iff \Big(\overline{\|\boldsymbol{\omega}_{\text{cam}}\|} < 0{,}04\text{ rad/s}\Big) \;\land\; \Big(\sigma(\|\mathbf{a}_{\text{raw}}\|) < 0{,}07\text{ m/s}^2\Big)$$
-- Gdy `stationary == true`: **bypass Modułu II** (wszyscy kandydaci z Modułu I przechodzą prosto do Modułu III, bo w spoczynku nie ma paralaksy tła!) oraz **reset stanu filtru FOE $S^2$** (by nie przenosić starego kierunku translacji po zatrzymaniu).
+### Blok 9: Hybrydowa bramka stacjonarności Visual-Inertial ZUPT (ochrona przed *object hijacking* i ruchem jednostajnym)
+- **Problem podwójny:**
+  1. Gdy kamera stoi w miejscu ($\mathbf{v}_{\text{cam}} = 0$), statyczne tło nie generuje zdarzeń — **100% zdarzeń pochodzi z ruchomego obiektu IMO**! Gdybyśmy mimo to uruchomili estymator FOE na zdarzeniach, estymator „uwierzyłby", że ruch obiektu jest ruchem całej kamery (*object hijacking*) i **wyciąłby prawdziwy IMO jako tło**!
+  2. Z I zasady dynamiki Newtona **czysto inercyjna** bramka ZUPT nie odróżnia fizycznego spoczynku od płynnej **translacji ze stałą prędkością** ($\mathbf{v} = \text{const} \implies \boldsymbol{\omega} \approx 0,\; \dot{\mathbf{v}} = 0 \implies \sigma(\|\mathbf{a}\|) \approx 0$) na robocie kołowym lub dronie w równym przelocie!
+- **Rozwiązanie — Hybrydowe Visual-Inertial ZUPT (ZERO GT):**
+  1. Najpierw sprawdzamy warunek inercyjny IMU w oknie $\pm 100\text{ ms}$ wokół $t_c$:
+     $$\text{imu\_stat} \iff \Big(\overline{\|\boldsymbol{\omega}_{\text{cam}}\|} < 0{,}04\text{ rad/s}\Big) \;\land\; \Big(\sigma(\|\mathbf{a}_{\text{raw}}\|) < 0{,}07\text{ m/s}^2\Big)$$
+  2. Gdy `imu_stat == true`, weryfikujemy go wizualnie na wyniku Przebiegu 1 FOE (`visual_motion_overrides_zupt` — w trybie 2-wątkowym liczone równolegle z Modułem I bez narzutu czasu!): **nadpisujemy ZUPT** (`zupt_visual_override = true`), jeśli obraz wykazuje silny, pełnokadrowy, brzegowo spójny globalny przepływ tła:
+     $$\text{override} \iff \text{foe.valid} \;\land\; (\text{tile\_cov} \ge 0{,}72) \;\land\; (\text{border\_cov} \ge 0{,}625) \;\land\; (\text{inlier} \ge 0{,}80) \;\land\; (\text{med\_grad\_t} \ge 0{,}022)$$
+     *(W prawdziwym spoczynku nawet gigantyczny IMO w środku kadru nie pokrywa $\ge 15/24$ zewnętrznych kafelków brzegowych z globalną spójnością $\ge 80\%$, natomiast stała translacja robota aktywuje cały brzeg kadru i natychmiast uruchamia Moduł II).*
+  3. Gdy `stationary = imu_stat && !override == true`: **bypass Modułu II** oraz **reset stanu filtru FOE $S^2$**.
 
 ### Blok 10: Znormalizowane dwukanałowe powierzchnie czasu SAE ON/OFF (`320×240`)
 - Budujemy osobno dla zdarzeń `ON` i `OFF` **znormalizowaną powierzchnię średniego czasu zdarzeń (SAE — Surface of Active Events)** w pół-rozdzielczości (`Ws = 320, Hs = 240`):
@@ -212,11 +224,11 @@ $$S(x, y) = E^+ + E^- + L^+ + L^-, \qquad D_{\text{pol}}(x, y) = \frac{|E^+ - L^
   z maską ważności $\text{valid} \iff \text{cnt}_s \ge \max(\overline{\text{cnt}_s},\; 0{,}5)$ (wykonuje się dwukrotny `BoxBlur(r=2)` na liczniku i mianowniku, tj. znormalizowana konwolucja odporna na dziury).
 - **Dlaczego dzielenie przez `wlen` jest kluczowe?** W trybie adaptacyjnym Dual-Trigger długość okna zmienia się dynamicznie od `15 ms` do `40 ms`. Normalizacja $\Delta t / \text{wlen}$ czyni gradient $\nabla T_{\text{norm}}$ **bezwymiarowym i niezmienniczym względem długości okna**, dzięki czemu stały próg `min_grad_t = 0,0125` działa identycznie dla `15 ms` i `40 ms`!
 
-### Blok 11: Ekstrakcja przepływu normalnego — Sobel 3×3 + Kryterium krzywizny Hesjanu
+### Blok 11: Ekstrakcja przepływu normalnego — autorski filtr płaskości Sobel 3×3 + Hesjan
 - **Fizyka Normal Flow:** gdy krawędź przesuwa się przez matrycę z prędkością $\mathbf{v}_{\text{opt}}$, powierzchnia czasu $T(x, y)$ lokalnie jest nachyloną płaszczyzną, której **gradient wskazuje dokładnie kierunek przepływu normalnego** (prostopadły do krawędzi, w stronę ruchu):
   $$\mathbf{n}(x, y) = \frac{\nabla T(x, y)}{\|\nabla T(x, y)\|} \parallel \mathbf{v}_\perp(x, y)$$
   *(W przeciwieństwie do pełnego przepływu optycznego, kierunek $\mathbf{n}$ nie zależy od składowej stycznej wzdłuż krawędzi — to właśnie **Problem Apertury**!)*
-- **Filtr jakości powierzchni (SOTA #5):** na rzadkiej siatce (`stride = 4` w estymacji FOE, pełna gęstość wewnątrz klastrów) w pół-rozdzielczości `320×240`:
+- **Autorski filtr jakości płaszczyzny (tania aproksymacja dopasowania lokalnej płaszczyzny Benosman et al., TNNLS 2014 pod CPU/ARM):** na rzadkiej siatce (`stride = 4` w estymacji FOE, pełna gęstość wewnątrz klastrów) w pół-rozdzielczości `320×240`:
   1. **Pełne wsparcie `3×3`:** wszystkie 9 sąsiadów musi mieć `valid == true` — eliminuje fałszywe gradienty na granicach okluzji przy pustych pikselach.
   2. **Izotropowy operator Sobela `3×3`** (unormowany przez $1/8$): znacznie mniej zaszumiony i bardziej izotropowy kątowo niż różnica centralna 2-punktowa.
   3. **Minimalna siła gradientu:** $\|\nabla T\| > 0{,}0125$.
@@ -246,8 +258,8 @@ Obiekt poruszający się niezależnie (IMO) może poruszać się w dowolną stro
 4. **Iteracyjne tłumienie outlierów (Cauchy-IRLS, 2 iteracje):** silne naruszenia cheiralności (pochodzące z dużych IMO!) są tłumione wagą Cauchy'ego ze **strefą martwą `deadzone = 0,25`** (chroniącą legalne krawędzie leżące tuż przy brzegu stożka cheiralności $d_i \in [-0,25;\; 0]$) i skalą `0,35`:
    $$r_i = \frac{1}{1 + \left(\frac{\max(0,\; -d_i - 0{,}25)}{0{,}35}\right)^2}, \qquad w_{\text{IRLS},i} = w_{\text{base},i} \cdot r_i$$
    Zbieżność następuje przedwcześnie, jeśli zmiana kierunku jest mniejsza niż $0{,}1^\circ$ ($\cos\Delta\theta > 0{,}9999985$).
-5. **Bezstronna bramka wiarygodności:** odsetek inlierów `inlier_frac` jest **ZAWSZE liczony na pierwotnych wagach `w_base`** (nigdy na `w_irls`, żeby IRLS nie mógł sztucznie zawyżyć swojej pewności!). Estymacja FOE jest uznana za ważną (`valid == true`), gdy:
-   $$\text{tile\_coverage} \ge 0{,}50 \quad\land\quad \text{inlier\_frac} \ge 0{,}72$$
+5. **Bezstronna bramka wiarygodności i obserwowalności translacji:** odsetek inlierów `inlier_frac` jest **ZAWSZE liczony na pierwotnych wagach `w_base`** (nigdy na `w_irls`, żeby IRLS nie mógł sztucznie zawyżyć swojej pewności!). Dodatkowo sprawdzamy **bramkę obserwowalności translacji**: pokrycie 24 zewnętrznych kafelków brzegowych `border_tile_coverage` (odrzuca scentrowane IMO w czystej rotacji, gdzie zderotowane tło na brzegach ma $T \approx 0$) oraz medianę siły gradientu `median_grad_t` (odrzuca płaskie globalne migotanie bez rzeczywistego przesunięcia krawędzi). Estymacja FOE jest uznana za ważną (`valid == true`), gdy:
+   $$\text{tile\_coverage} \ge 0{,}50 \;\land\; \text{border\_tile\_coverage} \ge 0{,}35 \;\land\; \text{median\_grad\_t} \ge 0{,}015 \;\land\; \text{inlier\_frac} \ge 0{,}72$$
 
 #### 12.3. Czasowe wygładzanie FOE na sferze $S^2$ z kompensacją rotacji IMU (`FoeTemporalSmoother`)
 - **Koncept twórczy:** między dwoma sąsiednimi oknami ($15–40\text{ ms}$) kierunek translacji w układzie świata zmienia się płynnie, ale **w układzie kamery obraca się dokładnie o obrót kamery** $\Delta R = R_{wc}(t_{\text{curr}})^T R_{wc}(t_{\text{prev}})$!
@@ -287,7 +299,7 @@ Klaster przechodzi filtr jako **IMO**, gdy:
 $$\text{vfrac} \ge \tau_{\text{viol}} \quad\lor\quad \text{mdot} < \tau_{\text{dot}}$$
 (lub awaryjnie gdy ma `< 4` efektywnych wektorów — zbyt mało danych do bezpiecznego odrzucenia). Dodatkowo oznaczamy silne, pewne detekcje flagą **`strong_imo`**: `sum_w >= 8` oraz (`vfrac >= max(0,25; tau_viol + 0,08)` lub `mdot < min(0,20; tau_dot - 0,10)`).
 
-#### 13.4. Joint Segmentation (Przebieg 2 — Hua et al., `arXiv:2507.14500`, 2025)
+#### 13.4. Joint Segmentation (autorski 2. przebieg inspirowany Hua, Yuan & Fermüller, `arXiv:2507.14500`, 2025)
 Jeśli w Przebiegu 1 silne, **nie-ratowane** klastry IMO zajmują co najmniej **`joint_min_imo_cells = 120` komórek** (`~1920 px²`), budujemy maskę wykluczenia `imo_grid`, **wycinamy z niej wektory Normal Flow**, powtarzamy estymację FOE wyłącznie na czystym statycznym tle i wykonujemy finalną filtrację klastrów względem odszumionego FOE. W testach syntetycznych przy gigantycznym IMO zajmującym `38%` kadru zmniejsza to błąd FOE z **`62,5° → 0,1°`**!
 
 #### 13.5. Pętla zwrotna `M3 → M2`: Track-Assisted Epipolar Gating
@@ -304,6 +316,7 @@ Jeśli w Przebiegu 1 silne, **nie-ratowane** klastry IMO zajmują co najmniej **
 ## 5. Moduł III: Lekki tracker DVS-SORT, konsolidacja i rekonstrukcja masek (Bloki 14–16)
 
 - **Pliki źródłowe:** `python/evimo2/detector.py` (`consolidate_imo_clusters`, `refine_confirmed_mask`), `python/evimo2/tracker.py`, `cpp/include/tracker.hpp`.
+- **Kontekst literaturowy:** adaptacja **SORT** (**Bewley et al., ICIP 2016**) i śledzenia obiektów dynamicznych z DVS+IMU (**Falanga, Kleber & Scaramuzza, *Science Robotics*, 2020**), rozszerzona o autorskie **IMU-CMC z żyroskopu** (zamiast dopasowania cech obrazu jak w BoT-SORT/StrongSORT), centroid ważony zdarzeniami i czas ciągły $\Delta t$.
 
 ### Blok 14: Konsolidacja fragmentów po M2 + Ekstrakcja centroidu + IMU-CMC
 1. **Post-M2 Konsolidacja fragmentów (`consolidate_imo_clusters`, `merge_gap_cells = 2`):**
@@ -350,10 +363,10 @@ Jeśli w Przebiegu 1 silne, **nie-ratowane** klastry IMO zajmują co najmniej **
   3. **Równoległość `Moduł I ‖ Moduł II Pass 1` + leniwe logowanie (`main.cpp`):**
      - Wyłączenie nieużywanego w runtime `iwe_contrast_stats` (przeniesione za flagę `--log-contrast`),
      - Lekki, trwały wątek roboczy `PersistentWorker` (zero narzutu `spawn/join` per okno, `--threads 2` domyślnie): gdy wątek główny liczy Moduł I (`residual_map + CCL`), wątek roboczy **równolegle** buduje powierzchnie czasu `SAE ON/OFF` i wyznacza **FOE Pass 1**! (Oba tory zależą wyłącznie od zdarzeń po `warp()`).
-- **Zmierzona wydajność C++17 (`2 wątki M1 ‖ M2`, `--auto-lag`):**
+- **Zmierzona wydajność C++17 na PC x86 (`Intel Core i5-13500H`, 2 wątki `M1 ‖ M2`, `--auto-lag`):**
   - Tryb **`fixed 40 ms`**: `4,49–17,53 ms/okno` (**`2,28×–8,91×` czasu rzeczywistego**).
-  - Tryb **`adaptive 15–40 ms`**: **`4,76–10,06 ms/okno`** (**`1,49×–8,41×` czasu rzeczywistego** — każda z 10 sekwencji poniżej `10,1 ms/okno`!).
-  - **Projekcja na Raspberry Pi 5 (ARM Cortex-A76, 4 rdzenie):** przy konserwatywnym mnożniku ~`1,8×` względem 1 rdzenia laptopa x86 oznacza to ok. **`10–18 ms/okno`** (real-time w całym zbiorze z dodatkowym zapasem dzięki ARM64 NEON).
+  - Tryb **`adaptive 15–40 ms`**: **`4,76–10,06 ms/okno`** (**`1,49×–8,41×` czasu rzeczywistego** — każda z 10 sekwencji poniżej `10,1 ms/okno`, nie wliczając jednorazowej inicjalizacji Auto-Sync `~180–240 ms`).
+  - **Ekstrapolacja na Raspberry Pi 5 (ARM Cortex-A76, 4 rdzenie — brak pomiaru sprzętowego):** wyniki czasowe zmierzono wyłącznie na x86. Przy orientacyjnym przeliczniku ~`1,8–2,5×` względem 1 rdzenia laptopa x86, wersja 2-wątkowa na matrycy VGA (`640×480`) odpowiada szacunkowo **`~10–25 ms/okno`** — najgęstsze sceny (`6 Mev/s`) mogą wymagać docelowej mniejszej rozdzielczości (`320×320`, Prophesee GenX320) lub optymalizacji ARM64 NEON. Czas rzeczywisty na fizycznym RPi 5 nie jest jeszcze wykazany pomiarem i stanowi punkt kolejnego etapu walidacji.
 
 ---
 
@@ -382,20 +395,40 @@ Jeśli w Przebiegu 1 silne, **nie-ratowane** klastry IMO zajmują co najmniej **
 
 ![Finalny wykres porównawczy jakości fIoU oraz wydajności C++17 na 10 sekwencjach EVIMO2](../results/v2_epipolar_foe/sota_eval/summary_final_m123_10seqs.png)
 
-### 7.1a. Rzetelne porównanie z literaturą SOTA (różnice zbiorów, protokołów IoU i sprzętu)
+### 7.1a. Bezpośredni benchmark SOTA na EVIMO2v2 (Opcja A: EMSGC i VCMax) oraz zestawienie 1:1 `HUA-5` (Opcja B: Hua '25)
 
-W literaturze segmentacji IMO z kamer zdarzeniowych różne prace stosują **różne zbiory danych** (EV-IMO v1 `346×260` vs EVIMO2v2 `640×480`), **różne definicje masek/IoU** oraz **zupełnie inne budżety obliczeniowe** (offline CPU, sieci GPU `VecKM Flow` vs czysty C++17 CPU). Aby uniknąć nieuprawnionego porównywania „jabłek z gruszkami", poniżej zestawiamy zarówno nasze **`fIoU` (`dilate_px = 6`, szybkie IMO `v > 0,3 m/s`, wolne obiekty wykluczone z FP)**, jak i **surowe event-level IoU (`dilate_px = 0`, bez strefy wykluczenia)** na podzbiorach `MOVING 7`, `ALL 10` oraz dokładnie na **5 sekwencjach `HUA-5`** (`13-00, 13-05, 14-03, 14-04, 14-05`) z pracy Hua et al. (`arXiv:2507.14500`, 2025):
+Aby uniknąć porównywania liczb pochodzących z różnych zbiorów (`EV-IMO v1` vs `EVIMO2v2`) i różnych definicji masek, przeprowadzono **bezpośredni, kontrolowany benchmark** (szczegóły i surowe dane: [`docs/sota_baselines_comparison.md`](sota_baselines_comparison.md), [`scripts/benchmark_sota_baselines.py`](../scripts/benchmark_sota_baselines.py)) na **dokładnie tych samych 10 sekwencjach EVIMO2v2 `left_camera` (`640×480`)**, na **100 identycznych oknach `40 ms`** i na **tym samym CPU (`Intel Core i5-13500H`)**:
+1. **EMSGC (Zhou et al., IEEE TNNLS 2021/2023)** — 100% niezmodyfikowane oficjalne jądro C++ (`baselines/emsgc/`, bez IMU, limit `30 000` zdarzeń/okno jak w `table/seq01.yaml`), ocenione zarówno bez GT (`unsupervised`: największy klaster = tło), jak i z wyrocznią doboru klastrów (`oracle-match`).
+2. **VCMax (Yamaki et al., CVPRW 2025, `arXiv:2504.18447`)** — wierna reprodukcja analityczna C++17 (`baselines/vcmax/vcmax_repro.cpp`, bo oficjalne repo zawiera tylko `README.md`), oceniona **bez mapy głębi GT** (w publikacji wynik `0,84 IoU` korzystał z głębi GT + Vicona) w wariantach `VCMax-CMax` (4-DoF, 0 IMU) i `VCMax-IMU` (ten sam żyroskop $SO(3)$ co u nas).
 
-| Metoda / Praca | Zbiór (rozdzielczość) | Architektura i sprzęt | Protokół IoU | Jakość IoU [%] | Czas / okno |
-|---|---|---|---|---:|---:|
-| **EMSGC** (Zhou et al., **IEEE TNNLS 2021/2023**) | EV-IMO v1 (`346×260`) | Klasyczna (CMax + Graph-Cut MRF, CPU, 0 NN) | Oryginalne gęste maski / re-ewal. Zhong ICRA '26 (`box`, `table`) | `76,81%` *(oryg.)* / `38,0%` *(Zhong '26)* | **`~16 500 ms`** *(offline!)* |
-| **EvMotionSeg** (Zhong et al., **IEEE ICRA 2026**) | EV-IMO v1 (`346×260`) | Graph-Cut na Normal Flow z **sieci `VecKM Flow` (GPU)** | Protokół Zhong ICRA '26 (`box`, `table`) | `55,0%` | `47,5 ms` CPU **+ GPU `VecKM`** |
-| **Hua, Yuan & Fermüller** (**`arXiv:2507.14500`, 2025**) | **EVIMO2v2** (`640×480`, `HUA-5`) | IMU + iteracyjna nadsegmentacja + **sieć `VecKM Flow` (GPU)** | Surowe event-level IoU (klatki z ruchomym IMO) | **`77,40%`** (`73,4–82,2%`) | *nie podano (brak RT)* |
-| **Nasz potok `M1+M2+M3` (`adaptive 15–40 ms`)** | **EVIMO2v2** (`640×480`, `HUA-5` / `MOV-7` / `ALL-10`) | **100% klasyczny CPU C++17 STL** (Sobel `3×3` + Hesjan + IMU, **0 NN, 0 GPU**) | Surowe `v > 0,05, d = 0` *(≈ Hua)* / nasze `fIoU (d = 6, excl)` | **`38,11%`** *(HUA-5 raw)* · **`30,11%`** *(MOV-7 raw)* / **`49,22%`** *(HUA-5)* · **`41,75%`** *(MOV-7)* · **`52,06%`** *(ALL-10)* | **`4,8–10,1 ms`** *(2T CPU, 1,5–8,4× RT)* |
+| Metoda (te same 70 okien `MOVING 7` / 100 okien `ALL 10`) | Sensory / GT | `MOV-7` F1 | `MOV-7` FPR | `MOV-7` fIoU (`d=6`) | `MOV-7` IoU raw (`d=0`, pool/frame) | `ALL-10` fIoU | Czas CPU [ms/okno] |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Ours `M1+M2+M3` (`fixed 40 ms`, τ=0,30)** | DVS + IMU (0 GT) | **59,3%** | 7,40% | **48,1%** | **39,0%** / **30,7%** | **59,8%** | **12,1 ms** *(ALL-10: 11,2)* |
+| **Ours `M1+M2+M3` (`fixed 40 ms`, τ=0,50)** | DVS + IMU (0 GT) | 58,4% | **1,65%** | 36,5% | 36,5% / 23,0% | 45,4% | **12,1 ms** |
+| **EMSGC — unsupervised** *(oficjalny C++)* | DVS (0 GT) | 40,4% | 18,78% | 39,9% | 19,3% / 23,8% | 46,8% | `28 208 ms` *(~2 340× wolniej)* |
+| **EMSGC — oracle-match** *(oficjalny C++)* | DVS + *oracle ID* | 47,9% | 20,09% | **48,1%** | 21,8% / 28,4% | 59,6% | `28 208 ms` *(offline)* |
+| **VCMax-CMax** *(4-DoF repro CVPRW '25)* | DVS (0 GT) | 26,0% | 38,64% | 32,0% | 15,6% / 22,3% | 39,1% | `380,7 ms` *(~31× wolniej)* |
+| **VCMax-IMU** *($SO(3)$ repro CVPRW '25)* | DVS + IMU (0 GT) | 26,6% | 34,92% | 31,2% | 14,3% / 21,3% | 38,3% | `20,3 ms` *(RT, wysoki FPR)* |
+| *Kontrola: Ours `adaptive 15–40 ms` (pełne 2,4 s)* | DVS + IMU (0 GT) | *59,7%* | *5,88%* | *41,8%* | *34,8% / 30,2%* | *52,1%* | ***6,6 ms*** *(~4 290× vs EMSGC)* |
 
-> **Uczciwa interpretacja naukowa:**
-> 1. **Dlaczego nie porównujemy wprost `41,75% fIoU` z `38,0%` EMSGC?** Ponieważ EMSGC opublikowano przed powstaniem EVIMO2 (2022) i testowano na mniejszym **EV-IMO v1 (`346×260`)**; w oryginale (gęste maski) EMSGC osiągało `76,81%`, a wynik `38,0%` pochodzi z rzadszej generacji masek w re-ewaluacji Zhong et al. (ICRA 2026). Realną, bezsporną przewagą nad EMSGC jest **ponad `1500×` krótszy czas obliczeń** (`4,8–10,1 ms` na `3,4×` większej matrycy VGA vs `~16,5 s` offline).
-> 2. **Skąd luka względem Hua et al. (2025) na EVIMO2v2 (`38,11%` raw vs `77,40%`)?** Zarówno Hua (2025), jak i Zhong (ICRA 2026) korzystają na wejściu z **nadzorowanej sieci neuronowej `VecKM Flow` na GPU** (gęsty, gładki przepływ normalny na granicach obiektów), a Hua wykonuje dodatkowo kosztowną iteracyjną nadsegmentację i hierarchiczne scalanie bez podanego budżetu czasu rzeczywistego. Nasz potok świadomie rezygnuje z sieci neuronowych i GPU na rzecz **deterministycznego, beztreningowego C++17 STL (`~5–10 ms` na CPU, gotowego na Raspberry Pi 5)**, osiągając w zamian niezawodną detekcję i śledzenie IMO w czasie rzeczywistym (`F1 = 59,67%`, `Recall = 70,95%`, `FPR = 5,89%` na `MOVING 7`).
+#### Zestawienie 1:1 na 5 sekwencjach `HUA-5` (Opcja B: Klasyczne CPU vs Sieć GPU Hua '25, `arXiv:2507.14500`)
+
+Poniższa tabela zestawia **dokładnie te same 5 sekwencji EVIMO2v2** (`13-00, 14-05, 14-04, 14-03, 13-05`) w surowym protokole bez dylatacji (`fIoU d=0, v>0,05`) — łącząc wszystkie metody klasyczne CPU z naszego benchmarku z publikacją **Hua, Yuan & Fermüller (`arXiv:2507.14500`, 2025)** (nadzorowana sieć `VecKM Flow` na GPU, brak budżetu RT):
+
+| Sekwencja `HUA-5` | VCMax-IMU *(CPU, 20 ms)* | EMSGC unsup *(CPU, 27,7 s)* | **Ours adapt** *(CPU, **6,9 ms**, 0 NN)* | EMSGC oracle *(CPU, 27,7 s)* | **Hua '25** *(GPU `VecKM`, brak RT)* |
+|---|---:|---:|---:|---:|---:|
+| `scene13_00` *(ZUPT)* | 48,2% | **74,5%** | 64,2% *(d=6: 78,1%)* | **74,5%** | **82,2%** |
+| `scene14_05` *(Rot.)* | 19,2% | 21,9% | **30,7%** *(d=6: 38,5%)* | 23,2% | **75,7%** |
+| `scene14_04` *(Rot.)* | 19,5% | 21,8% | 25,2% *(d=6: 40,2%)* | **26,3%** | **73,4%** |
+| `scene14_03` *(6-DoF)* | 21,5% | 28,5% | 29,6% *(d=6: 40,4%)* | **38,7%** | **79,6%** |
+| `scene13_05` *(6-DoF)* | 21,1% | 23,3% | **41,0%** *(d=6: 49,0%)* | 35,5% | **76,2%** |
+| **Średnia `HUA-5`** | **25,9%** | **34,0%** | **38,1%** *(pooled: 45,6%, d=6: 49,2%)* | **39,7%** | **77,4%** |
+
+![Zestawienie HUA-5: Klasyczne CPU vs Sieć GPU Hua '25](../results/v2_epipolar_foe/sota_eval/hua5_comparison.png)
+
+> **Uczciwa interpretacja naukowa (bez hurraoptymizmu i bez ukrywania słabości):**
+> 1. **Bezpośrednie starcie z EMSGC i VCMax (Opcja A):** na tych samych 100 oknach EVIMO2v2 nasz potok jest **`~2 340×` szybszy** niż oficjalny EMSGC (`12,1 ms` vs `28 208 ms` na `MOVING 7`, przetwarzając 100% zdarzeń zamiast max `30 tys.`) i **`~31×` szybszy** niż `VCMax-CMax`, przy wyraźnie niższym `FPR` w ruchu (`7,40%` / `1,65%` vs `18,8–38,6%`) i wyższym `F1` (`59,3%` vs `40,4%` EMSGC unsup / `26,0%` VCMax). Uczciwie odnotowujemy jednak, że przy wyroczni ID klastrów (`oracle-match`) EMSGC **remisuje z nami w `fIoU (d=6)` (`48,1%` vs `48,1%`)** i ma wyższy `Recall` (`84,3%` vs `74,0%`, bez użycia IMU), a w scenach statycznych ZUPT nasz próg `τ=0,30` generuje wyższy `FPR` (`31,6%`) niż VCMax (`14,6–16,6%`) i EMSGC oracle (`15,5%`).
+> 2. **Skąd luka względem Hua et al. (`38,1%` vs `77,4%` na `HUA-5`, Opcja B)?** Połączenie Opcji A i B daje rozstrzygającą odpowiedź: **wszystkie** metody bez sieci neuronowych i bez głębi GT na `HUA-5` zamykają się w paśmie **`25,9%–39,7%`** surowego `fIoU (d=0)` (w tym EMSGC w `27,7 s`). Luka do `77,4%` jest zatem kosztem rezygnacji z nadzorowanej sieci gęstego przepływu **`VecKM Flow` na GPU** na rzecz deterministycznego Sobela `3×3` + Hesjanu w czystym C++17 STL (`6,9 ms/okno`, gotowego na Raspberry Pi 5). Na statycznej `scene13_00` lekka nadzorowana sieć CNN **Jiang et al. (VISAPP 2024)** raportuje `77,9%` IoU (wobec naszych `64,2%` raw / `78,1%` `fIoU d=6`). *(Uwaga: w publikacji Hua nie doprecyzowano strumienia `left_camera` vs `samsung_mono`.)*
 
 ### 7.2. Ablacja A/B: Bilinear Voting vs Nearest-Neighbor (wpływ na Auto-Sync, jakość i czas C++17)
 
@@ -409,10 +442,45 @@ W odpowiedzi na pytanie inżynierskie, *czy w naszym potoku warto zastąpić aku
 - **Szczegółowy wpływ na Auto-Sync MAP-CMax (Blok `0b`):** chociaż nie liczymy gradientu analitycznego $\partial J/\partial d$, zaokrąglenie NN niszczy podpikselową ostrość krawędzi, spłaszczając rozpiętość kontrastu `Var(IWE(d))` niemal **dwukrotnie (`0,067 → 0,035`)**! Skutkuje to wypadnięciem poniżej bramki obserwowalności `0,03` na **`scene14_04`** (`−24,03 ms → fallback −15,70 ms`, błąd `8,33 ms`) i **`scene13_05`** (`−18,94 ms → −15,70 ms`, błąd `3,24 ms`) oraz przesunięciem **`scene13_01`** o `8,56 ms` (`−35,29 → −26,73 ms`).
 - **Wpływ na detekcję w Module I i koszt C++17:** w samym Module I kolejne `2× Box Blur` częściowo łagodzi „schodki" NN, ale mimo to `FPR` pogarsza się na **7 z 7 sekwencji ruchomych** (`5,89% → 6,40%`, `Precision −2,27 pp`). Jednocześnie w zoptymalizowanym C++17 różnica czasu samego splattingu wynosi tylko **`0,68 ms`** dla skrajnego okna `200 000` zdarzeń (i **`~0,20 ms`** dla typowego adaptacyjnego okna `60 000` zdarzeń). **Werdykt:** zachowanie **Bilinear Voting** jest jednoznacznie uzasadnione — kosztuje zaledwie `~0,2 ms`, a chroni dokładność Auto-Sync i niższą stopę fałszywych alarmów.
 
-### 7.3. Trzy uczciwe, dobrze zrozumiane ograniczenia metody
-1. **Geometryczna ślepa plama epipolarna (*epipolar blind spot*):** jeśli niezależnie poruszający się obiekt porusza się dokładnie wzdłuż linii epipolarnej od FOE (w tym samym kierunku co pozorna paralaksa tła), to przy braku mapy głębi $Z$ jego przepływ optyczny jest **matematycznie nieodróżnialny** od bliskiego statycznego tła! Pętla zwrotna `M3 → M2` łagodzi ten efekt dla obiektów już wcześniej śledzonych (do 2 okien), ale nie może „wykryć od zera" obiektu, który od początku porusza się czysto radialnie.
-2. **Wolny obiekt IMO w skrajnie gęstym tle (`scene13_01`):** na `scene13_01` (`~6 Mev/s` z gęstej teksturowanej ściany) adaptacyjne okno `15 ms` daje niższe F1 (`24,5%`) niż stałe `40 ms` (`35,9%`), bo wolniejszy obiekt przemieszcza się w `15 ms` tylko o ok. `2 px`. Na pozostałych 6 z 7 sekwencji ruchomych `adaptive 15–40 ms` wyraźnie wygrywa (`+10,4 pp` średnio na `MOVING 7`).
-3. **Pozornie wysoki procentowy `FPR` na sekwencjach statycznych (`scene6_03`: `33,5%`, `scene15_05`: `49,7%`):** w spoczynku tło niemal nie emituje zdarzeń (`N_neg` stanowi tylko `25–28%` zdarzeń, głównie szum sensora i odbicia/cienie tuż przy obiekcie). Mały mianownik `N_neg` sztucznie podbija procent `FPR`, podczas gdy rzeczywista **precyzja przekracza `80–85%`**, **`F1 > 81%`**, a **`fIoU > 73%`**.
+### 7.3. Rzetelna analiza ograniczeń metody
+1. **Geometryczna ślepa plama epipolarna (*epipolar blind spot*, fundamentalne ograniczenie bez głębi $Z$):** jeśli niezależnie poruszający się obiekt porusza się dokładnie wzdłuż linii epipolarnej od FOE (w tym samym kierunku co pozorna paralaksa tła), to przy braku mapy głębi $Z$ jego przepływ optyczny jest **matematycznie nieodróżnialny** od bliskiego statycznego tła (klasyczna niejednoznaczność głębokość $\leftrightarrow$ prędkość). Pętla zwrotna `M3 → M2` łagodzi ten efekt dla obiektów już wcześniej śledzonych (do 2 okien), ale nie może wykryć „od zera” obiektu poruszającego się od początku czysto radialnie.
+2. **Rzeczywisty charakter działania Modułu II przy słabej translacji:** na sekwencjach o dominującej rotacji (`scene14_04`, `scene14_05`) wariant autonomiczny osiąga wynik zbliżony lub wyższy od Oracle GT mimo błędu kierunku FOE rzędu `10–15°` (2D). Wynika to z faktu, że test cheiralności operuje na półpłaszczyznach $180^\circ$, a przy małej translacji solver na $S^2$ dopasowuje **dominujący kierunek globalnego przepływu resztkowego tła** (obejmujący translację oraz drobny resztkowy dryf po kompensacji rotacji). Bramka obserwowalności (`border_tile_coverage >= 0,35` i `median_grad_t >= 0,015`) odcina scentrowane IMO w czystej rotacji oraz płaskie migotanie tła.
+3. **Ruch jednostajny prostoliniowy a ZUPT (rozwiązane hybrydowym Visual-Inertial ZUPT):** czyste IMU nie odróżnia spoczynku od stałej prędkości ($\mathbf{v}=\text{const} \implies \dot{\mathbf{v}}=0$). Wprowadzona bramka wizualna (`visual_motion_overrides_zupt`) nadpisuje ZUPT przy silnym, pełnokadrowym, brzegowo spójnym przepływie tła (`tile_cov >= 0,72`, `border_cov >= 0,625`, `inlier >= 0,80`, `med_grad_t >= 0,022`), zachowując 100% ochrony przed hijackingiem w spoczynku (ograniczenie pozostaje jedynie dla skrajnie nieteksturowanego, gładkiego tła w ruchu jednostajnym).
+4. **Wolny obiekt IMO w skrajnie gęstym tle (`scene13_01`):** na `scene13_01` (`~6 Mev/s` z gęstej teksturowanej ściany) adaptacyjne okno `15 ms` daje niższe F1 (`24,5%`) niż stałe `40 ms` (`35,9%`), bo wolniejszy obiekt przemieszcza się w `15 ms` tylko o ok. `2 px`. Na pozostałych 6 z 7 sekwencji ruchomych `adaptive 15–40 ms` wyraźnie wygrywa (`+10,4 pp` średnio na `MOVING 7`).
+5. **Pozornie wysoki procentowy `FPR` na sekwencjach statycznych (`scene6_03`: `33,5%`, `scene15_05`: `49,7%`):** w spoczynku tło niemal nie emituje zdarzeń (`N_neg` stanowi tylko `25–28%` zdarzeń), a dodatkowo część „FP” w EVIMO2 pochodzi z nieoznaczonych w GT Vicona rąk przesuwających obiekty oraz z szumu/migotania sensora (brak sprzętowego filtra BAF/refrakcji). Mały mianownik `N_neg` podbija procent `FPR`, podczas gdy rzeczywista **precyzja przekracza `80–85%`**, **`F1 > 81%`**, a **`fIoU > 73%`**.
+
+### 7.4. Wkład własny a fundamenty i inspiracje literaturowe
+
+| Element systemu | Status | Odniesienie literaturowe i precyzyjna atrybucja |
+|---|---|---|
+| **Auto-Sync IMU–DVS (MAP-CMax ON/OFF)** | **Autorskie zastosowanie** | CMax (Gallego et al., CVPR 2018 / TPAMI 2022) zastosowane do kalibracji czasowej IMU–DVS (dobór okien po $\|\dot{\boldsymbol{\omega}}\|$, agregacja medianowa, prior MAP). |
+| **Autokalibracja `gyro_bias` przy rozruchu (`ImoPipeline`)** | **Wkład inżynierski** | Estymacja ze wstępnego okna spoczynku `0,5–1,0 s` z bramką bezruchu (gyro + acc) i wstecznym przeliczeniem bufora IMU. |
+| **Derotacja $SO(3)$ z IMU + `UndistortLUT` $O(1)$** | Zgodne z SOTA | Falanga, Kleber & Scaramuzza (*Science Robotics*, 2020), Gallego et al. (CVPR 2018), Mitrokhin et al. (IROS 2018). |
+| **Dwukanałowa mapa niespójności połówek $D_{\text{pol}}$** | **Autorskie** | Wariant idei residuum po derotacji (Falanga 2020; Mitrokhin 2018; przegląd polaryzacji: Gallego TPAMI 2022) z adaptacyjnym promieniem rozmycia. |
+| **Filtr płaskości Sobel `3×3` + norma Hesjanu $\|H_T\|_F$** | **Autorskie** | Szybka aproksymacja dopasowania lokalnej płaszczyzny (Benosman et al., TNNLS 2014) pod CPU/ARM (*nie* pochodzi z Ren ECCV 2024). |
+| **Kompozycja FOE $S^2$ + AdaptNF + Strefa FOE + Pass 2** | **Inspirowane / autorska kompozycja** | Fundament teoretyczny znaków Normal Flow: **Fermüller & Aloimonos (*IJCV*, 1995)**; kontekst nowoczesny: Ren et al. (ECCV 2024); naprzemienność segmentacji inspirowana **Hua, Yuan & Fermüller (`arXiv:2507.14500`, 2025)**. Kafelki 48×, deadzone Cauchy-IRLS, SLERP z $\Delta R$, adaptacyjne progi Z-testu, maska klastra i pętla `M3→M2` są autorskie. |
+| **DVS-SORT (6D Kalman + IMU-CMC + konsolidacja/refine)** | **Adaptacja autorska** | SORT (Bewley et al., ICIP 2016) oraz śledzenie IMO z DVS+IMU (**Falanga et al., *Science Robotics*, 2020**); autorskie IMU-CMC z żyroskopu, centroid ważony zdarzeniami i kolejność `M2→Merge→M3→Close`. |
+| **Dwa silniki (Python $\leftrightarrow$ C++17 STL, 0 zależności)** | **Autorski wkład inżynierski** | 100,000000% parytetu bitowego, równoległość `M1 ‖ M2` na `PersistentWorker`, klasa strumieniowa `ImoPipeline` pod MIPI/ARM. |
+
+### 7.5. Ślepy test generalizacji (Blind Hold-Out — 9 nieużywanych sekwencji EVIMO2v2)
+
+Po całkowitym **zamrożeniu** wszystkich progów oraz przeliczeniu stałych kalibracyjnych wyłącznie na zbiorze DEV-10 (`GYRO_BIAS = [-0,0300; 0,0153; 0,0185]` rad/s, `LAG_CONST_S = -19,3 ms`) przeprowadzono jednorazowy, ślepy test na **wszystkich 9 dotychczas nietkniętych sekwencjach** EVIMO2v2 (`scene13_03`, `14_00`, `14_01`, `14_02`, `15_00`, `15_01`, `15_03`, `15_04`, `15_06`) — w **pełnej długości sekwencji** (`2 669` okien adaptacyjnych, `~169,5 mln` zdarzeń, bez przycinania do `2,4 s`), raportując dodatkowo **pixel-level `mIoU`** (gęsta maska `480×640` bez dylatacji GT), ewaluację **bez wykluczeń** (`AllMov v > 0,05 m/s`), podział **wolne/szybkie** oraz **audyt pustych klatek `P = 0`**:
+
+![Blind Hold-Out — 9 nieużywanych sekwencji EVIMO2v2](../results/v2_epipolar_foe/blind_holdout/blind_holdout_9seqs.png)
+
+| Grupa (pełna długość) | Wariant | Std `F1` | Std `FPR` | Std `fIoU` | `AllMov F1` (0 wykl.) | `SlowRec` | `px-mIoU` Fast (`d=0`) | `px-mIoU` All (`d=0`) | `P=0` (`0FA%` / `FPR`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **MOVING 5** (`13_03`, `14_00`, `14_01`, `15_01`, `15_03`) | Ref A ($R=I$) | 14,0% | 42,3% | 26,4% | 15,7% | 56,6% | 11,2% | 9,9% | 0,4% / 42,7% |
+| **MOVING 5** | Moduł I ($SO(3)$ IMU) | 20,9% | 21,2% | 33,0% | 20,6% | 32,5% | 14,1% | 12,6% | 7,6% / 21,8% |
+| **MOVING 5** | Oracle GT FOE (Vicon) | 32,7% | 4,7% | 34,8% | 30,2% | 21,0% | 18,7% | 14,6% | 12,6% / 5,0% |
+| **MOVING 5** | **M1+M2+M3 Adapt (ZERO GT)** | **43,2%** | **3,5%** | **45,8%** | **40,8%** | 22,7% | **29,4%** | **20,8%** | **24,8%** / **4,2%** |
+| **ALL 9** (5 MOV + 4 STAT) | Oracle GT FOE (Vicon) | 41,0% | 8,3% | 43,5% | 43,2% | 32,6% | 21,7% | 18,1% | 8,7% / 8,3% |
+| **ALL 9** | **M1+M2+M3 Adapt (ZERO GT)** | **49,1%** | **8,0%** | **56,1%** | **49,4%** | 31,8% | **32,3%** | **22,2%** | **15,0%** / **8,5%** |
+| **ALL 9** | M1+M2+M3 Adapt (**100% ZERO-GT cal**) | **49,2%** | **8,0%** | **56,4%** | **49,7%** | 32,0% | **32,6%** | **22,3%** | 14,7% / 8,4% |
+
+- **Brak przeuczenia i przewaga nad Oracle GT:** na 5 ruchomych sekwencjach hold-out zamrożony potok bije **Oracle GT FOE** o **`+10,5 pp` F1**, **`+11,0 pp` fIoU** i **`+10,7 pp` pixel-mIoU**, zbijając FPR 12-krotnie względem Ref A (`42,3% → 3,5%`). Wariant ze stałymi kalibracyjnymi wyznaczonymi w 100% bez Vicona (ze spoczynku i CMax na DEV-10) daje wynik identyczny w granicach `+0,1..+0,3 pp`.
+- **Uczciwa analiza przypadków brzegowych:** na `scene14_00` (`F1 = 1,0%`, Oracle `0,1%`) występuje ekstremalna nierównowaga klas (`P/Tot = 0,08%`, tj. `1 : 1 300`, `429/477` pustych okien), mimo 25-krotnej redukcji FPR (`59,6% → 2,4%`, błąd 2D FOE `7,7°`). Na scenach statycznych (`STAT-4`) puste klatki `P = 0` mają `EmpFPR = 13,9%` (nieoznakowane dłonie + migotanie 100 Hz), natomiast `Visual-Inertial ZUPT` uzyskał **`0,0%` fałszywych nadpisań**.
+- **Wydajność i determinizm C++17 2T (pełne sekwencje):** **`6,2–8,0 ms/okno` (`2,0×–5,1×` czasu rzeczywistego)** oraz **`0` różnic bitowych `1T == 2T`** na wszystkich 9 sekwencjach hold-out. Pełny raport: `results/v2_epipolar_foe/blind_holdout/blind_holdout_report.md`.
 
 ---
 
@@ -421,7 +489,7 @@ W odpowiedzi na pytanie inżynierskie, *czy w naszym potoku warto zastąpić aku
 | Etap / Blok | Parametr | Wartość domyślna | Rola fizyczna / algorytmiczna |
 |---|---|---:|---|
 | Kalibracja (0) | $R_{\text{imu}\to\text{cam}}$ | $\text{diag}(-1, -1, 1)$ | Obrót układu IMU do układu kamery Prophesee |
-| Kalibracja (0) | $\mathbf{b}_g$, $d_0$ | $[-0{,}0295;\,0{,}0154;\,0{,}0180]$, $-15{,}7\text{ ms}$ | Bias żyroskopu i nominalny prior opóźnienia |
+| Kalibracja (0) | $\mathbf{b}_g$, $d_0$ | $[-0{,}0300;\,0{,}0153;\,0{,}0185]$, $-19{,}3\text{ ms}$ | Bias żyroskopu i prior opóźnienia (wyłącznie DEV-10) |
 | Auto-Sync (0b) | `wlen`, `max_windows`, `min_alpha` | `60 ms`, `12`, `2,5 rad/s²` | Okna wysokiej obserwowalności Fishera ($\|\dot{\boldsymbol{\omega}}\|^2$) |
 | Auto-Sync (0b) | `coarse / fine`, `prior_weight` | `4 ms → 1 ms + parabola`, `0,04` | Siatka 1D MAP-CMax ($\sigma_0 = 25\text{ ms}$) |
 | Okienkowanie (1) | `dt_min`, `dt_max`, `N_target`, `N_min` | **`15 ms`**, `40 ms`, `60 000`, `5 000` | Hybrydowy Dual-Trigger (globalne optimum Pareto) |
@@ -429,10 +497,10 @@ W odpowiedzi na pytanie inżynierskie, *czy w naszym potoku warto zastąpić aku
 | Całkowanie (3–4) | krok siatki, próg Taylora | `1 ms`, $\theta^2 < 10^{-3}$ | Całkowanie $SO(3)$ + fuzja `warp` bez `sin/cos` |
 | Moduł I (6–8) | `blur`, `short_wlen`, `tau`, `support` | `3` (`2` dla `<25 ms`), `0,30`, `1,0` | Adaptacyjne rozmycie + próg $D_{\text{pol}}$ i wsparcia $S$ |
 | Moduł I (8) | `CELL`, gęstość, `min_cells` | `4×4 px`, `>=30%`, `8` komórek | Siatka `160×120` + CCL 8-sąsiedztwa |
-| ZUPT (9) | `w_thr`, `acc_std_thr`, `half_win` | `0,04 rad/s`, `0,07 m/s²`, `±100 ms` | Detekcja spoczynku kamery (ochrona przed hijackingiem) |
+| ZUPT (9) | `w_thr`, `acc_std_thr`, `half_win` | `0,04 rad/s`, `0,07 m/s²`, `±100 ms` | Bramka inercyjna spoczynku (Visual-Inertial override: `cov>=0,72`, `bCov>=0,625`, `inl>=0,80`, `gn>=0,022`) |
 | SAE / NF (10–11) | rozdzielczość, `blur_r`, `min_grad_t`, $\kappa$ | `320×240`, `2`, `0,0125`, `0,5` / `1,0` | Znormalizowane SAE ON/OFF + Sobel 3×3 + Hesjan |
 | FOE (12) | kafelki, sfera Fibonacciego, `IRLS` | `8×6=48`, `320 pkt`, `2 iter.` | Równoważenie kafelkowe + Cauchy (`dz=0,25`, `s=0,35`) |
-| FOE (12) | `tile_cov`, `inlier_frac`, `reset_ang` | `>=0,50`, `>=0,72`, `55°` | Bramki wiarygodności FOE + reset SLERP $S^2$ |
+| FOE (12) | `tile_cov`, `border_cov`, `med_gn`, `inlier`, `reset` | `>=0,50`, `>=0,35`, `>=0,015`, `>=0,72`, `55°` | Bramki wiarygodności i obserwowalności FOE + reset SLERP $S^2$ |
 | FOE (12) | $\alpha_{\min}/\alpha_{\max}$, $\delta_{\text{FOE}}$ | `0,35 / 0,75`, `5°..15°` | Adaptacyjne SLERP na $S^2$ + strefa niepewności FOE |
 | AdaptNF (13) | `corr_cell_size`, $\Delta_{\text{dot}}/z$, $\Delta_{\text{viol}}/z$ | `8,0`, `0,26 / 1,5`, `0,08 / 2,0` | Korekta korelacji + progi testu względem tła |
 | JointSeg (13) | `joint_min_imo_cells` | `120` komórek (`~1920 px²`) | Próg uruchomienia 2. przebiegu estymacji FOE |
@@ -496,8 +564,8 @@ W odpowiedzi na pytanie inżynierskie, *czy w naszym potoku warto zastąpić aku
 
 ### Kategoria D: Moduł II (FOE $S^2$, Normal Flow Cheirality, AdaptNF, M3→M2)
 
-**P13: Przed jakim zjawiskiem chroni bramka ZUPT z IMU i jaki ma warunek?**  
-**O:** Chroni przed *object hijacking* (efektem „pociągu na stacji"), gdy kamera spoczywa i wszystkie zdarzenia pochodzą z obiektu IMO. Warunek: $\overline{\|\boldsymbol{\omega}\|} < 0{,}04\text{ rad/s} \land \sigma(\|\mathbf{a}\|) < 0{,}07\text{ m/s}^2$ w oknie $\pm 100\text{ ms}$ → bypass Modułu II i reset FOE $S^2$.
+**P13: Przed jakim zjawiskiem chroni hybrydowa bramka Visual-Inertial ZUPT i jak radzi sobie z ruchem jednostajnym?**  
+**O:** Chroni przed *object hijacking* w spoczynku (warunek IMU: $\overline{\|\boldsymbol{\omega}\|} < 0{,}04\text{ rad/s} \land \sigma(\|\mathbf{a}\|) < 0{,}07\text{ m/s}^2$). Ponieważ z I zasady Newtona akcelerometr nie widzi stałej prędkości $\mathbf{v}=\text{const}$, wprowadzono wizualne nadpisanie (`visual_motion_overrides_zupt`): jeśli obraz wykazuje silny, pełnokadrowy i brzegowo spójny przepływ globalny (`tile_cov >= 0,72`, `border_cov >= 0,625`, `inlier >= 0,80`, `med_grad_t >= 0,022`), bramka ZUPT zostaje nadpisana i Moduł II wycina paralaksę tła.
 
 **P14: Dlaczego powierzchnie czasu SAE normalizuje się wzorem $T_{\text{norm}} = (t - t_c)/\text{wlen}$ i rozdziela na kanały ON/OFF?**  
 **O:** Dzielenie przez `wlen` czyni gradient $\nabla T_{\text{norm}}$ bezwymiarowym i niezależnym od zmiennej długości okna adaptacyjnego (`15–40 ms`). Rozdzielenie ON/OFF eliminuje zaburzenia gradientu na sąsiadujących zboczach przeciwnych polaryzacji.
@@ -557,5 +625,11 @@ W odpowiedzi na pytanie inżynierskie, *czy w naszym potoku warto zastąpić aku
 **P31: Dlaczego w potoku zastosowano dyskretnego Kalmana i całkowanie `1 ms` zamiast ciągłych B-splajnów trajektorii 6-DoF?**  
 **O:** Wewnątrz okna (`15–40 ms`) żyroskop IMU `1000 Hz` + sub-milisekundowy krok $\delta t_i$ dają już efektywnie ciągłą rotację (błąd `3e-5 px` w `0,5–2 ms`), bez kosztownej nieliniowej optymalizacji B-splajnów. Natomiast między asynchronicznymi oknami Dual-Trigger (`15..40 ms`) nasz **6-stanowy Kalman (DVS-SORT)** i **wygładzanie FOE $S^2$** pracują na **rzeczywistym czasie ciągłym $\Delta t$ [s]** ($F(\Delta t)$, $Q(\Delta t)$, $\alpha(\Delta t)$, IMU-CMC), a nie w skwantowanych krokach.
 
-**P32: Czy możemy wprost powiedzieć, że nasze `41,75% fIoU` bije EMSGC (`38,0%`), i jak wypadamy na tle Hua et al. (`arXiv 2025`)?**  
-**O:** **Nie** — nie wolno porównywać 1:1 różnych zbiorów i protokołów! EMSGC (Zhou et al., **IEEE TNNLS 2021/2023**) powstało przed EVIMO2 (2022) i testowano je na **EV-IMO v1 (`346×260`)** (`76,81%` w oryginale; `38,0%` i `~16,5 s/okno` w re-ewaluacji Zhong et al., ICRA 2026). Nasza bezsporna przewaga nad EMSGC to **`>1500×` niższy czas obliczeń** (`4,8–10,1 ms` na `3,4×` większej matrycy VGA). Na tym samym zbiorze **EVIMO2v2 (`HUA-5`)** w surowym protokole bez dylatacji (`d=0, v>0,05`) mamy **`38,11%` IoU** (`49,22%` przy `d=6`) wobec **`77,40%`** Hua (`arXiv:2507.14500`, 2025) — ale Hua używa **nadzorowanej sieci GPU `VecKM Flow`** i nie raportuje czasu real-time, podczas gdy nasz potok to **0 NN, 0 GPU, czysty C++17 STL na CPU (`~10–18 ms` na RPi 5)**, bijący w uczciwej ablacji własny wariant `Oracle GT FOE` (`41,75%` vs `34,20%` fIoU).
+**P32: Jak wypadamy w bezpośrednim porównaniu 1:1 na EVIMO2v2 względem EMSGC, VCMax (CVPRW '25) i Hua et al. (`arXiv 2025`)?**  
+**O:** Zamiast porównywać liczby z różnych zbiorów, uruchomiliśmy oficjalny C++ **EMSGC** (Zhou et al., TNNLS '21/'23) oraz reprodukcję **VCMax** (Yamaki et al., CVPRW '25, bez głębi GT) na **tych samych 10 sekwencjach EVIMO2v2 (`100` okien `40 ms`) i tym samym CPU (`i5-13500H`)**. Na `MOVING 7` nasz potok (`fixed τ=0,30`, `12,1 ms`) osiąga **`59,3%` F1, `7,40%` FPR, `48,1%` fIoU (`39,0%` IoU raw)** wobec **`40,4%` F1, `18,78%` FPR, `39,9%` fIoU (`19,3%` raw)** oficjalnego EMSGC (unsupervised) w **`28 208 ms`** (`~2 340×` wolniej!) oraz **`26,0–26,6%` F1, `34,9–38,6%` FPR, `31,2–32,0%` fIoU** VCMax (`381 ms` CMax / `20,3 ms` IMU). Uczciwe zastrzeżenie: przy wyroczni ID klastrów (`oracle-match`) EMSGC remisuje z nami w `fIoU (d=6)` (`48,1%`), a w trybie ZUPT nasz `τ=0,30` ma wyższy `FPR` (`31,6%` vs `14,6–16,6%` VCMax). Z kolei na 5 sekwencjach **`HUA-5`** w surowym protokole (`d=0, v>0,05`) **wszystkie** metody bez NN/GPU mieszczą się w `25,9–39,7%` (`Ours adapt`: **`38,1%`** w `6,9 ms`, `EMSGC unsup/oracle`: `34,0% / 39,7%` w `27,7 s`) wobec **`77,4%`** Hua (`arXiv:2507.14500`, sieć GPU `VecKM Flow`, brak RT).
+
+**P33: Jakie dwie klasyczne prace stanowią właściwy fundament teoretyczny i referencyjny dla naszych Modułów I–III?**  
+**O:** (1) **Falanga, Kleber & Scaramuzza (*Science Robotics*, 2020 — *Dynamic obstacle avoidance for quadrotors with event cameras*)**: najbliższa nam praca referencyjna dla Modułów I i III (derotacja z IMU, mapa czasu zdarzeń, progowanie, klastrowanie i filtr Kalmana do omijania przeszkód w czasie rzeczywistym); (2) **Fermüller & Aloimonos (*IJCV*, 1995 — *Qualitative Egomotion*)**: właściwy fundament matematyczny Modułu II — wyznaczanie kierunku ruchu kamery (FOE) wyłącznie ze wzorców znaków przepływu normalnego na podstawie warunku dodatniej głębokości ($Z > 0$).
+
+**P34: Jak wdrożony system radzi sobie bez Vicona przy wyznaczaniu `gyro_bias` na realnym robocie?**  
+**O:** W klasie strumieniowej `ImoPipeline` (`cpp/include/pipeline.hpp`) udostępniono opcję `auto_gyro_bias_online` (funkcja `estimate_static_gyro_bias` w `calibration.hpp`), która zbiera początkowe okno spoczynku `0,5–1,0 s`, weryfikuje bezruch bramką odchyleń standardowych żyroskopu i akcelerometru ($\max\sigma(\omega)\le 0{,}03\text{ rad/s}$, $\sigma(\|\mathbf{a}\|)\le 0{,}15\text{ m/s}^2$, $\|\mathbf{b}_g\|\le 0{,}5\text{ rad/s}$), a po zatwierdzeniu wstecznie przelicza zbuforowane próbki IMU. W przypadku wykrycia ruchu podczas rozruchu bezpiecznie pozostawia wartość bazową bez blokowania potoku.

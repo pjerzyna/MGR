@@ -8,6 +8,8 @@
 //   std::string err;
 //   evimo2::load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err);
 //   cfg.apply_sensor_defaults();
+//   cfg.auto_gyro_bias_online = true;       // Opcjonalna kalibracja biasu IMU z 0.5-1.0 s spoczynku na starcie
+//   cfg.auto_gyro_bias_window_s = 0.8;
 //   evimo2::ImoPipeline pipe(cfg);
 //
 //   // From IMU I2C/SPI reader thread (400-1000 Hz):
@@ -151,11 +153,17 @@ struct PipelineConfig {
     std::string detector_mode = "residual"; // "residual" (D_pol) lub "iwe_peak" (Ref B)
     float peak_ratio = 1.5f;
 
-    // Synchronizacja czasowa IMU-DVS
+    // Synchronizacja czasowa IMU-DVS oraz opcjonalna autokalibracja biasu żyroskopu na starcie robota
     bool auto_lag = true;
     bool auto_lag_online = false;           // Automatyczna kalibracja opóźnienia na starcie strumienia LIVE
     double auto_lag_warmup_s = 1.0;         // Horyzont bufora przed auto-kalibracją w trybie LIVE [s]
     double lag_s = LAG_CONST_S;
+    bool auto_gyro_bias_online = false;     // Pomiar gyro_bias z początkowego okna spoczynku (0.5-1.0 s, ZERO GT)
+    double auto_gyro_bias_window_s = 1.0;   // Czas zbierania próbek spoczynku na starcie [s]
+    size_t auto_gyro_bias_min_samples = 20; // Minimalna liczba próbek IMU w oknie estymacji biasu
+    double auto_gyro_bias_max_gyro_std = 0.03; // Maks. odchylenie std na osi żyroskopu [rad/s] (bramka bezruchu)
+    double auto_gyro_bias_max_acc_std = 0.15;  // Maks. odchylenie std ||a|| [m/s^2] (bramka bezruchu)
+    double auto_gyro_bias_max_norm = 0.50;     // Limit fizyczny ||bias|| [rad/s] przeciw stałemu obrotowi na starcie
 
     // Moduł II (FOE S^2 + Normal Flow Cheirality + JointSeg + AdaptNF)
     bool epipolar = true;
@@ -203,6 +211,8 @@ struct PipelineConfig {
         if (d.has_joint_min_imo_cells) joint_min_imo_cells = d.joint_min_imo_cells;
         if (d.has_threads) threads = std::max(1, d.threads);
         if (d.has_auto_lag) auto_lag = d.auto_lag;
+        if (d.has_auto_gyro_bias_online) auto_gyro_bias_online = d.auto_gyro_bias_online;
+        if (d.has_auto_gyro_bias_window_s) auto_gyro_bias_window_s = d.auto_gyro_bias_window_s;
         if (d.has_use_lut) use_lut = d.use_lut;
         if (d.has_use_polarity) use_polarity = d.use_polarity;
         if (d.has_epipolar) epipolar = d.epipolar;
@@ -223,6 +233,7 @@ struct PipelineOutput {
     IweContrastStats iwe_stats;
 
     bool imu_stationary = false;
+    bool zupt_visual_override = false; // True = IMU widział spoczynek, ale obraz wykrył translację v=const (W1)
     bool used_short_blur = false;
     int v1_clusters = 0;
     int merged_fragments = 0;
@@ -242,7 +253,11 @@ struct PipelineOutput {
 class ImoPipeline {
 public:
     explicit ImoPipeline(const PipelineConfig& cfg)
-        : cfg_(cfg), lag_s_(cfg.lag_s), online_sync_done_(!cfg.auto_lag_online) {
+        : cfg_(cfg),
+          initial_gyro_bias_(cfg.sensor.imu.gyro_bias),
+          lag_s_(cfg.lag_s),
+          online_sync_done_(!cfg.auto_lag_online),
+          online_bias_done_(!cfg.auto_gyro_bias_online) {
         std::string err;
         if (!cfg_.sensor.validate(&err)) {
             throw std::invalid_argument("ImoPipeline: nieprawidłowa konfiguracja sensora: " + err);
@@ -288,6 +303,48 @@ public:
     const UndistortLUT& lut() const { return lut_; }
     const LagSyncResult& last_lag_sync() const { return last_lag_sync_; }
 
+    Vec3 gyro_bias() const {
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        return cfg_.sensor.imu.gyro_bias;
+    }
+
+    bool is_gyro_bias_calibrated() const {
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        return online_bias_done_;
+    }
+
+    GyroBiasEstResult last_gyro_bias_est() const {
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        return last_gyro_bias_est_;
+    }
+
+    // Ręczne ustawienie biasu żyroskopu w układzie surowego IMU (przeskalowuje już zbuforowane próbki)
+    void set_gyro_bias(const Vec3& bias) {
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        apply_gyro_bias_locked(bias);
+        online_bias_done_ = true;
+        clear_bias_init_buffers_locked();
+    }
+
+    // Jawna kalibracja biasu żyroskopu z podanego wycinka spoczynku (np. 0.5-1.0 s przed startem robota)
+    GyroBiasEstResult calibrate_gyro_bias_static(
+        const double* imu_ts,
+        const Vec3* raw_gyro,
+        const Vec3* raw_acc,
+        size_t n_imu,
+        const GyroBiasEstParams& params = GyroBiasEstParams{}
+    ) {
+        GyroBiasEstResult res = estimate_static_gyro_bias(imu_ts, raw_gyro, raw_acc, n_imu, params);
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        last_gyro_bias_est_ = res;
+        if (res.valid) {
+            apply_gyro_bias_locked(res.bias);
+            online_bias_done_ = true;
+            clear_bias_init_buffers_locked();
+        }
+        return res;
+    }
+
     // Dostęp bez kopiowania do buforów ostatniego okna (np. dla wizualizacji lub diagnostyki)
     const std::vector<float>& last_xs() const { return xs_; }
     const std::vector<float>& last_ys() const { return ys_; }
@@ -304,6 +361,10 @@ public:
         stream_win_start_set_ = false;
         stream_win_start_t_ = 0.0;
         online_sync_done_ = !cfg_.auto_lag_online;
+        online_bias_done_ = !cfg_.auto_gyro_bias_online;
+        cfg_.sensor.imu.gyro_bias = initial_gyro_bias_;
+        last_gyro_bias_est_ = GyroBiasEstResult{};
+        clear_bias_init_buffers_locked();
         tracker_.reset();
         foe_smoother_.reset();
     }
@@ -328,6 +389,16 @@ public:
             imu_ts_.push_back(s.t);
             imu_cal_w_.push_back(cfg_.sensor.imu.calibrate_gyro(s.gyro));
             imu_raw_acc_.push_back(s.acc);
+
+            if (cfg_.auto_gyro_bias_online && !online_bias_done_) {
+                bias_init_ts_.push_back(s.t);
+                bias_init_raw_w_.push_back(s.gyro);
+                bias_init_raw_acc_.push_back(s.acc);
+                if (bias_init_ts_.size() >= cfg_.auto_gyro_bias_min_samples &&
+                    (bias_init_ts_.back() - bias_init_ts_.front()) >= cfg_.auto_gyro_bias_window_s) {
+                    finalize_online_gyro_bias_locked();
+                }
+            }
         }
         trim_imu_locked();
     }
@@ -446,6 +517,14 @@ public:
         double t_start_win = 0.0;
         double t_end_win = 0.0;
         bool triggered_by_count = false;
+
+        // Opcjonalna jednorazowa autokalibracja biasu żyroskopu z początkowego okna spoczynku (0.5-1.0 s)
+        if (cfg_.auto_gyro_bias_online && !cfg_.no_comp) {
+            std::lock_guard<std::mutex> lk(ingest_mu_);
+            if (!online_bias_done_) {
+                return false;
+            }
+        }
 
         // Opcjonalna jednorazowa auto-kalibracja opóźnienia na starcie strumienia LIVE
         if (cfg_.auto_lag_online && !online_sync_done_ && !cfg_.no_comp) {
@@ -707,6 +786,7 @@ public:
         const size_t sm_n_imu = cfg_.no_comp ? 0 : n_imu;
 
         bool par_stationary = false;
+        bool par_zupt_override = false;
         PolarityTimeSurface par_pts;
         TimeSurface par_ts;
         FoePrediction par_pred;
@@ -714,34 +794,38 @@ public:
         FoeEstParams foe_params;
         foe_params.irls_iters = cfg_.irls_iters;
 
-        if (use_parallel) {
-            worker_->submit([&, sm_imu_ts, sm_cal_w, sm_n_imu]() {
-                par_stationary = (n_imu > 0 && raw_acc != nullptr)
-                                     ? imu_is_stationary(imu_ts, cal_w, raw_acc, n_imu, tc)
-                                     : false;
-                if (par_stationary) return;
-                if (cfg_.use_foe_smooth) {
-                    par_pred = foe_smoother_.predict(tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_);
-                }
-                const Vec3* vp = par_pred.has_pred ? &par_pred.v_pred : nullptr;
-                if (cfg_.use_polarity) {
-                    par_pts = build_polarity_time_surfaces(
-                        xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H
+        auto run_foe_pass1_and_zupt = [&]() {
+            bool imu_stat = (n_imu > 0 && raw_acc != nullptr)
+                                ? imu_is_stationary(imu_ts, cal_w, raw_acc, n_imu, tc)
+                                : false;
+            if (cfg_.use_foe_smooth) {
+                par_pred = foe_smoother_.predict(tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_);
+            }
+            const Vec3* vp = par_pred.has_pred ? &par_pred.v_pred : nullptr;
+            if (cfg_.use_polarity) {
+                par_pts = build_polarity_time_surfaces(
+                    xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H
+                );
+                if (!par_pts.empty()) {
+                    par_foe1 = estimate_foe_normal_flow(
+                        par_pts, intr, foe_params, nullptr, 0, 0, vp
                     );
-                    if (!par_pts.empty()) {
-                        par_foe1 = estimate_foe_normal_flow(
-                            par_pts, intr, foe_params, nullptr, 0, 0, vp
-                        );
-                    }
-                } else {
-                    par_ts = build_time_surface(xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H);
-                    if (!par_ts.empty()) {
-                        par_foe1 = estimate_foe_normal_flow(
-                            par_ts, intr, foe_params, nullptr, 0, 0, vp
-                        );
-                    }
                 }
-            });
+            } else {
+                par_ts = build_time_surface(xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H);
+                if (!par_ts.empty()) {
+                    par_foe1 = estimate_foe_normal_flow(
+                        par_ts, intr, foe_params, nullptr, 0, 0, vp
+                    );
+                }
+            }
+            // Hybrydowa bramka Visual-Inertial ZUPT (naprawa luki W1: stała prędkość translacji v=const)
+            par_zupt_override = imu_stat && visual_motion_overrides_zupt(par_foe1);
+            par_stationary = imu_stat && !par_zupt_override;
+        };
+
+        if (use_parallel) {
+            worker_->submit(run_foe_pass1_and_zupt);
         }
 
         if (cfg_.detector_mode == "iwe_peak") {
@@ -779,9 +863,34 @@ public:
                 }
             }
 
-            if (use_parallel) {
-                worker_->wait();
+            if (vcam_override != nullptr) {
+                // Tryb Oracle / ręczne v_cam
+                if (vcam_override->norm() >= cfg_.epipolar_min_speed) {
+                    std::vector<ClusterCheiralityInfo> cinfo;
+                    if (cfg_.use_polarity) {
+                        PolarityTimeSurface pts = build_polarity_time_surfaces(
+                            xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H
+                        );
+                        cinfo = filter_clusters_normal_flow(out.detect, pts, *vcam_override, intr, nf_params, priors_ptr);
+                    } else {
+                        TimeSurface ts = build_time_surface(xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H);
+                        cinfo = filter_clusters_normal_flow(out.detect, ts, *vcam_override, intr, nf_params, priors_ptr);
+                    }
+                    out.foe.valid = true;
+                    out.foe.v_dir = (*vcam_override) / vcam_override->norm();
+                    for (const auto& ci : cinfo) {
+                        if (ci.track_rescued) ++out.foe.n_track_rescued;
+                    }
+                }
+            } else {
+                // Tryb autonomiczny (wspólna ścieżka 2T i 1T gwarantuje 100% parytetu bitowego)
+                if (use_parallel) {
+                    worker_->wait();
+                } else {
+                    run_foe_pass1_and_zupt();
+                }
                 out.imu_stationary = par_stationary;
+                out.zupt_visual_override = par_zupt_override;
                 if (!par_stationary) {
                     FoeTemporalSmoother* sm_ptr = cfg_.use_foe_smooth ? &foe_smoother_ : nullptr;
                     const FoePrediction* pred_ptr = cfg_.use_foe_smooth ? &par_pred : nullptr;
@@ -804,60 +913,6 @@ public:
                                 cfg_.use_joint_seg, cfg_.joint_min_imo_cells,
                                 sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_, priors_ptr,
                                 nullptr, &par_foe1, pred_ptr
-                            );
-                        } else if (sm_ptr) {
-                            sm_ptr->reset();
-                        }
-                    }
-                } else if (cfg_.use_foe_smooth) {
-                    foe_smoother_.reset();
-                }
-            } else if (vcam_override != nullptr) {
-                // Tryb Oracle / ręczne v_cam
-                if (vcam_override->norm() >= cfg_.epipolar_min_speed) {
-                    std::vector<ClusterCheiralityInfo> cinfo;
-                    if (cfg_.use_polarity) {
-                        PolarityTimeSurface pts = build_polarity_time_surfaces(
-                            xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H
-                        );
-                        cinfo = filter_clusters_normal_flow(out.detect, pts, *vcam_override, intr, nf_params, priors_ptr);
-                    } else {
-                        TimeSurface ts = build_time_surface(xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H);
-                        cinfo = filter_clusters_normal_flow(out.detect, ts, *vcam_override, intr, nf_params, priors_ptr);
-                    }
-                    out.foe.valid = true;
-                    out.foe.v_dir = (*vcam_override) / vcam_override->norm();
-                    for (const auto& ci : cinfo) {
-                        if (ci.track_rescued) ++out.foe.n_track_rescued;
-                    }
-                }
-            } else {
-                // Tryb autonomiczny 1-wątkowy (bit-do-bitu identyczny z 2-wątkowym)
-                out.imu_stationary = (n_imu > 0 && raw_acc != nullptr)
-                                         ? imu_is_stationary(imu_ts, cal_w, raw_acc, n_imu, tc)
-                                         : false;
-                if (!out.imu_stationary) {
-                    FoeTemporalSmoother* sm_ptr = cfg_.use_foe_smooth ? &foe_smoother_ : nullptr;
-                    if (cfg_.use_polarity) {
-                        PolarityTimeSurface pts = build_polarity_time_surfaces(
-                            xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H
-                        );
-                        if (!pts.empty()) {
-                            out.foe = joint_foe_and_filter(
-                                out.detect, pts, intr, foe_params, nf_params,
-                                cfg_.use_joint_seg, cfg_.joint_min_imo_cells,
-                                sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_, priors_ptr
-                            );
-                        } else if (sm_ptr) {
-                            sm_ptr->reset();
-                        }
-                    } else {
-                        TimeSurface ts = build_time_surface(xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H);
-                        if (!ts.empty()) {
-                            out.foe = joint_foe_and_filter(
-                                out.detect, ts, intr, foe_params, nf_params,
-                                cfg_.use_joint_seg, cfg_.joint_min_imo_cells,
-                                sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_, priors_ptr
                             );
                         } else if (sm_ptr) {
                             sm_ptr->reset();
@@ -957,10 +1012,55 @@ private:
         }
     }
 
+    void apply_gyro_bias_locked(const Vec3& new_bias) {
+        const Vec3 old_bias = cfg_.sensor.imu.gyro_bias;
+        const Vec3 delta_cal = cfg_.sensor.imu.R_imu2cam * (new_bias - old_bias);
+        cfg_.sensor.imu.gyro_bias = new_bias;
+        for (auto& w : imu_cal_w_) {
+            w = w - delta_cal;
+        }
+    }
+
+    void clear_bias_init_buffers_locked() {
+        bias_init_ts_.clear();
+        bias_init_raw_w_.clear();
+        bias_init_raw_acc_.clear();
+        bias_init_ts_.shrink_to_fit();
+        bias_init_raw_w_.shrink_to_fit();
+        bias_init_raw_acc_.shrink_to_fit();
+    }
+
+    void finalize_online_gyro_bias_locked() {
+        GyroBiasEstParams bp;
+        bp.window_s = cfg_.auto_gyro_bias_window_s;
+        bp.min_samples = cfg_.auto_gyro_bias_min_samples;
+        bp.max_gyro_std = cfg_.auto_gyro_bias_max_gyro_std;
+        bp.max_acc_std = cfg_.auto_gyro_bias_max_acc_std;
+        bp.max_bias_norm = cfg_.auto_gyro_bias_max_norm;
+        bp.check_acc = true;
+
+        last_gyro_bias_est_ = estimate_static_gyro_bias(
+            bias_init_ts_.data(),
+            bias_init_raw_w_.data(),
+            bias_init_raw_acc_.data(),
+            bias_init_ts_.size(),
+            bp
+        );
+        if (last_gyro_bias_est_.valid) {
+            apply_gyro_bias_locked(last_gyro_bias_est_.bias);
+        }
+        // Zawsze zamykamy fazę startową po upływie okna, aby ruch przy rozruchu nigdy nie zablokował potoku
+        online_bias_done_ = true;
+        clear_bias_init_buffers_locked();
+    }
+
     PipelineConfig cfg_;
+    Vec3 initial_gyro_bias_{0.0, 0.0, 0.0};
     double lag_s_ = LAG_CONST_S;
     bool online_sync_done_ = true;
+    bool online_bias_done_ = true;
     LagSyncResult last_lag_sync_;
+    GyroBiasEstResult last_gyro_bias_est_;
 
     UndistortLUT lut_;
     DetectParams det_params_;
@@ -981,6 +1081,9 @@ private:
     std::vector<double> imu_ts_;
     std::vector<Vec3> imu_cal_w_;
     std::vector<Vec3> imu_raw_acc_;
+    std::vector<double> bias_init_ts_;
+    std::vector<Vec3> bias_init_raw_w_;
+    std::vector<Vec3> bias_init_raw_acc_;
     bool stream_win_start_set_ = false;
     double stream_win_start_t_ = 0.0;
 };

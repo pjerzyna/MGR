@@ -51,7 +51,7 @@ struct AppArgs {
     size_t n_target = 60000;             // docelowa liczba zdarzeń w oknie
     size_t n_min = 5000;                 // minimalna liczba zdarzeń w oknie
 
-    // Filtr epipolarny FOE (Moduł II: Normal Flow Cheirality — Hua et al., arXiv 2025 / Ren ECCV 2024)
+    // Filtr epipolarny FOE (Moduł II: Normal Flow Cheirality — Fermüller & Aloimonos IJCV 1995; Ren ECCV 2024; insp. Hua arXiv:2507.14500)
     bool epipolar = false;
     std::string foe_source = "events";   // "events" (autonomiczny SOTA bez Vicona!) lub "oracle" (GT upper bound)
     double epipolar_min_speed = 0.05;    // [m/s] (dla trybu oracle)

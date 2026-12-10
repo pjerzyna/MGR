@@ -1,4 +1,8 @@
-"""Detektor niezależnie poruszających się obiektów (IMO v0): mapa niespójności i klasteryzacja."""
+"""Detektor kandydatów IMO (Moduł I): autorska dwukanałowa mapa niespójności D_pol i klasteryzacja CCL.
+
+Kontekst literaturowy (detekcja residuów po kompensacji rotacji z IMU):
+Falanga, Kleber & Scaramuzza (Science Robotics 2020), Mitrokhin et al. (IROS 2018), Gallego et al. (TPAMI 2022).
+"""
 from collections import deque
 from typing import Any, Dict, List, Optional, Set, Tuple
 

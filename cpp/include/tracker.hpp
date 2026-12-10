@@ -1,4 +1,5 @@
 // tracker.hpp: Module III — Lightweight DVS-SORT (6-state Event-Centroid Kalman + Hungarian + IMU-CMC)
+// Adaptacja: Bewley et al. (ICIP 2016, SORT) oraz Falanga, Kleber & Scaramuzza (Science Robotics 2020, śledzenie IMO z DVS+IMU).
 // Zero external dependencies (pure C++17 STL), 100% numerical parity with `python/evimo2/tracker.py`.
 #pragma once
 

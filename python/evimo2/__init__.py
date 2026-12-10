@@ -1,6 +1,6 @@
 """EVIMO2 Processing Pipeline: Fuzja danych z kamer zdarzeniowych i IMU do detekcji IMO."""
 
-from .calibration import GYRO_BIAS, LAG_CONST_S, R_IMU2CAM, calibrated_gyro
+from .calibration import GYRO_BIAS, LAG_CONST_S, R_IMU2CAM, calibrated_gyro, estimate_static_gyro_bias
 from .common import event_index_at_time, load_events, load_info
 from .detector import (
     adaptive_blur_radius,
@@ -30,6 +30,7 @@ from .epipolar import (
     filter_clusters_normal_flow,
     imu_is_stationary,
     slerp_s2,
+    visual_motion_overrides_zupt,
 )
 from .geometry import UndistortLUT, nlerp, rodrigues_batch, undistort
 from .kinematics import CLASSES, kinematics, world_pose, load_tracks, pose_series
@@ -66,6 +67,7 @@ __all__ = [
     "GYRO_BIAS",
     "LAG_CONST_S",
     "calibrated_gyro",
+    "estimate_static_gyro_bias",
     "undistort",
     "UndistortLUT",
     "rodrigues_batch",
@@ -110,6 +112,7 @@ __all__ = [
     "TrackPrior",
     "slerp_s2",
     "imu_is_stationary",
+    "visual_motion_overrides_zupt",
     "filter_clusters_normal_flow",
     "ClusterDetection",
     "TrackerParams",

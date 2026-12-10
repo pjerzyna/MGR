@@ -1,4 +1,5 @@
-// detector.hpp: IMO detection pipeline (residual map, box blur via SAT, CCL, morphological ops)
+// detector.hpp: Moduł I — autorska dwukanałowa mapa niespójności D_pol, box blur SIMD, CCL i morfologia
+// Kontekst literaturowy (detekcja residuów po derotacji IMU): Falanga, Kleber & Scaramuzza (Science Robotics 2020), Mitrokhin et al. (IROS 2018).
 #pragma once
 
 #include <cmath>
@@ -196,8 +197,8 @@ inline void box_blur(const float* img, float* out, int W, int H, int r) {
     }
 }
 
-// Generuje mapę niespójności D pomiędzy wczesną i późną połówką okna (1-przebiegowa akumulacja bez kopii wektorów).
-// Gdy podano `pol != nullptr` (SOTA Dual-Channel ON/OFF, Gallego TPAMI 2022):
+// Generuje autorską mapę niespójności D pomiędzy wczesną i późną połówką okna (1-przebiegowa akumulacja bez kopii wektorów).
+// Gdy podano `pol != nullptr` (rozdzielenie kanałów ON/OFF — tło przeglądowe: Gallego et al., IEEE TPAMI 2022):
 //   D_pol = (|E+ - L+| + |E- - L-|) / (E+ + E- + L+ + L- + eps),
 // co zapobiega znoszeniu się krawędzi ON/OFF na ruchomych obiektach IMO przy zachowaniu S = E + L.
 inline bool residual_map(const float* xs, const float* ys, const double* te,
@@ -665,7 +666,7 @@ inline DetectResult detect_imo(const float* xs, const float* ys,
     return result;
 }
 
-// Statystyki kontrastu i koncentracji pikseli w obrazie IWE (Gallego TPAMI 2018)
+// Statystyki kontrastu i koncentracji pikseli w obrazie IWE (Gallego et al., CVPR 2018 / TPAMI 2022)
 struct IweContrastStats {
     double variance = 0.0; // Wariancja populacyjna IWE (ostrość krawędzi tła po warpingu)
     float max_peak = 0.0f; // Maksymalna liczba zdarzeń w pojedynczym pikselu

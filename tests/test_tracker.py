@@ -123,3 +123,101 @@ def test_extract_cluster_detections_event_weighted_centroid():
     assert abs(dets[0].cx - 100.5) < 1e-9
     assert abs(dets[0].cy - 100.5) < 1e-9
     assert compute_iou((0, 0, 10, 10), (5, 0, 10, 10)) > 0.33
+
+
+def test_imu_cmc_independent_analytical_rodrigues():
+    """Niezależny (nie-cykliczny) test konwencji znaku IMU-CMC wyprowadzony wprost z geometrii 3D R_wc(t)."""
+    # Wyliczamy analityczną pozę kamery w świecie R_wc(t) = exp([omega * t]_x) bez wywoływania integrate_delta_rotation!
+    intr = {"fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0}
+    omega = np.array([0.0, 2.5, 0.0], dtype=np.float64)  # obrót kamery w prawo wokół osi Y (+2.5 rad/s)
+    dt = 0.04
+    theta = omega[1] * dt  # +0.10 rad
+    # Analityczna macierz obrotu R_wc(t1) względem R_wc(t0)=I dla obrotu wokół osi Y o +theta:
+    c, s = np.cos(theta), np.sin(theta)
+    R_wc_t1 = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+
+    # Statyczny punkt 3D P_w = [0, 0, 5] leżący na osi optycznej w t0 -> w kamerze w t1: P_c1 = R_wc(t1)^T @ P_w
+    P_w = np.array([0.0, 0.0, 5.0])
+    P_c0 = P_w
+    P_c1 = R_wc_t1.T @ P_w
+    u0 = intr["fx"] * (P_c0[0] / P_c0[2]) + intr["cx"]
+    v0 = intr["fy"] * (P_c0[1] / P_c0[2]) + intr["cy"]
+    u1 = intr["fx"] * (P_c1[0] / P_c1[2]) + intr["cx"]
+    v1 = intr["fy"] * (P_c1[1] / P_c1[2]) + intr["cy"]
+    # Gdy kamera obraca się w prawo (+omega_y), punkt na wprost ucieka w LEWO (u1 < u0 o ~50 px)!
+    assert u1 < u0 - 45.0
+
+    # Sprawdź, czy DvsSortTracker + IMU-CMC przewiduje dokładnie (u1, v1) i zachowuje ID (odwrócenie znaku zerwałoby test!)
+    cal_ts = np.linspace(0.0, 0.5, 501)
+    cal_w = np.tile(omega, (len(cal_ts), 1))
+    tr = DvsSortTracker(TrackerParams(min_hits=1, max_age=2, iou_threshold=0.2, max_dist_px=10.0))
+    r0 = tr.step([ClusterDetection(cid=1, cx=u0, cy=v0, x0=u0 - 15, y0=v0 - 15, w=30, h=30, n_events=400)],
+                 t_curr=0.10, intr=intr, cal_ts=cal_ts, cal_w=cal_w)
+    r1 = tr.step([ClusterDetection(cid=2, cx=u1, cy=v1, x0=u1 - 15, y0=v1 - 15, w=30, h=30, n_events=400)],
+                 t_curr=0.10 + dt, intr=intr, cal_ts=cal_ts, cal_w=cal_w)
+    assert r1["tracks"][0].id == r0["tracks"][0].id
+
+
+def test_imu_cmc_independent_real_evimo2_iwe_correlation():
+    """Niezależny test IMU-CMC na prawdziwych danych EVIMO2: korelacja IWE(k-1 -> k) dla dR vs I vs dR^T."""
+    import json
+    from pathlib import Path
+    import pytest
+    import evimo2 as ev
+    from evimo2.detector import box_blur
+
+    sp = Path("data/npz_left_camera_imo/left_camera/imo/eval/scene14_dyn_test_05_000000")
+    if not sp.exists():
+        pytest.skip("Brak lokalnych danych EVIMO2 (scene14_dyn_test_05)")
+
+    with open(sp / "dataset_intrinsics.json") as f:
+        intr = json.load(f)
+    t_ev, xy_ev, p_ev = ev.load_events(sp)
+    lut = ev.UndistortLUT(intr)
+    raw_imu = np.load(sp / "dataset_imu.npy")
+    cal_ts, cal_w = raw_imu[:, 0], ev.calibrated_gyro(raw_imu[:, 1:4])
+    lag_s = -0.022  # stały przybliżony lag z Auto-Sync dla szybkiego testu
+
+    def derot_win(tc_val):
+        i0 = int(np.searchsorted(t_ev, tc_val - 0.015))
+        i1 = int(np.searchsorted(t_ev, tc_val + 0.015))
+        te = t_ev[i0:i1].astype(np.float64)
+        xy = xy_ev[i0:i1]
+        bx, by = lut.lookup(xy[:, 0].astype(np.int32), xy[:, 1].astype(np.int32))
+        wlen = float(te[-1] - te[0])
+        nst = max(2, int(round(wlen / 0.001)))
+        grid = np.linspace(te[0], te[-1], nst + 1)
+        win = {
+            "tc": tc_val, "wlen": wlen, "te": te,
+            "bearing": np.column_stack([bx, by, np.ones(len(te))]),
+            "grid": grid, "kref": int(np.argmin(np.abs(grid - tc_val))), "intr": intr,
+        }
+        return ev.warp(win, cal_ts, cal_w, lag_s)
+
+    t_prev, t_curr = 2.13, 2.17  # moment szybkiej rotacji (~1.95 rad/s)
+    xs_p, ys_p = derot_win(t_prev)
+    xs_c, ys_c = derot_win(t_curr)
+    dR = integrate_delta_rotation(t_prev, t_curr, cal_ts, cal_w, lag_s)
+
+    def rot_pts(xs, ys, R):
+        r = np.column_stack([(xs - intr["cx"]) / intr["fx"], (ys - intr["cy"]) / intr["fy"], np.ones_like(xs)])
+        rp = r @ R.T
+        ok = rp[:, 2] > 1e-3
+        return intr["fx"] * (rp[ok, 0] / rp[ok, 2]) + intr["cx"], intr["fy"] * (rp[ok, 1] / rp[ok, 2]) + intr["cy"]
+
+    def ncc(u1, v1, u2, v2):
+        I1 = box_blur(ev.iwe(u1, v1, 640, 480).astype(np.float64), 2)
+        I2 = box_blur(ev.iwe(u2, v2, 640, 480).astype(np.float64), 2)
+        a, b = I1 - I1.mean(), I2 - I2.mean()
+        return float((a * b).sum() / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+
+    u_dR, v_dR = rot_pts(xs_p, ys_p, dR)
+    u_dRT, v_dRT = rot_pts(xs_p, ys_p, dR.T)
+    ncc_dR = ncc(u_dR, v_dR, xs_c, ys_c)
+    ncc_I = ncc(xs_p, ys_p, xs_c, ys_c)
+    ncc_dRT = ncc(u_dRT, v_dRT, xs_c, ys_c)
+
+    # Prawdziwa korelacja między oknami z dR musi zdecydowanie bić zarówno brak obrotu I, jak i odwrotny znak dR^T!
+    assert ncc_dR > 0.25
+    assert ncc_dR > 2.5 * ncc_I
+    assert ncc_dR > 2.5 * ncc_dRT

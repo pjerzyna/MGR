@@ -283,4 +283,38 @@ def test_estimate_imu_lag_synthetic_and_stationary():
     assert np.isclose(res_stat["lag_s"], -0.0157)
 
 
+def test_estimate_static_gyro_bias():
+    """Weryfikacja estymatora biasu żyroskopu z początkowego okna spoczynku (1:1 z C++ calibration.hpp)."""
+    true_bias = np.array([-0.031, 0.017, 0.022], dtype=np.float64)
+    i = np.arange(401, dtype=np.float64)
+    ts = 2.0 + i * 0.002
+    raw_g = np.column_stack([
+        true_bias[0] + 0.003 * np.sin(0.7 * i),
+        true_bias[1] + 0.003 * np.cos(1.1 * i),
+        true_bias[2] + 0.002 * np.sin(1.7 * i),
+    ])
+    raw_a = np.column_stack([
+        0.02 * np.sin(0.5 * i),
+        -0.02 * np.cos(0.9 * i),
+        9.81 + 0.015 * np.sin(1.3 * i),
+    ])
+
+    r_ok = calibration.estimate_static_gyro_bias(ts, raw_g, raw_a, window_s=0.8)
+    assert r_ok["valid"] is True and r_ok["reason"] == "ok"
+    assert np.allclose(r_ok["bias"], true_bias, atol=1e-3)
+
+    # Bramka bezruchu odrzuca ruch podczas rozruchu
+    raw_g_mov = raw_g.copy()
+    raw_g_mov[:, 2] += 0.25 * np.sin(0.05 * i)
+    r_mov = calibration.estimate_static_gyro_bias(ts, raw_g_mov, raw_a, window_s=0.8)
+    assert r_mov["valid"] is False and r_mov["reason"] == "motion_detected"
+
+    # Bezpiecznik fizyczny odrzuca stały szybki obrót
+    raw_g_spin = raw_g.copy()
+    raw_g_spin[:, 2] += 1.2
+    r_spin = calibration.estimate_static_gyro_bias(ts, raw_g_spin, raw_a, window_s=0.8)
+    assert r_spin["valid"] is False and r_spin["reason"] == "excessive_bias"
+
+
+
 

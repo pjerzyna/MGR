@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generator 13-slajdowej prezentacji statusu prac magisterskich (16:9) w formatach PPTX oraz PDF.
+"""Generator 17-slajdowej prezentacji statusu prac magisterskich (16:9) w formatach PPTX oraz PDF.
 
 Zapisuje:
   * docs/presentation_status_prac.pptx  (w pełni edytowalny PowerPoint 16:9)
@@ -48,7 +48,7 @@ WHITE = RGBColor(255, 255, 255)
 LIGHT_TEXT = RGBColor(226, 232, 240)
 ACCENT_CYAN = RGBColor(56, 189, 248)
 
-TOTAL_SLIDES = 13
+TOTAL_SLIDES = 18
 
 
 def set_bg(slide, color: RGBColor) -> None:
@@ -374,7 +374,7 @@ def build_presentation() -> None:
         ("59,67% F1 / 41,75% fIoU", "MOVING 7 (adaptive 15–40 ms)\n> Oracle GT FOE (34,20% fIoU)", VIOLET),
         ("4,8 – 10,1 ms / okno", "C++17 (2 wątki M1 ‖ M2)\n1,49× – 8,41× czasu rzecz.", GREEN),
         ("100% ZERO GT & 0 dep.", "Wyłącznie DVS + IMU w runtime\nCzysty C++17 STL pod RPi 5", ACCENT_CYAN),
-        ("100,000% Parytetu", "0 różnic na 19,34 mln zdarzeń\n22/22 C++17 + 32/32 Python", AMBER),
+        ("100,000% Parytetu", "0 różnic na 19,34 mln zdarzeń\n29/29 C++17 + 37/37 Python", AMBER),
     ]
     for i, (big, sub, col) in enumerate(kpis):
         x = 0.85 + i * 2.98
@@ -476,6 +476,12 @@ def build_presentation() -> None:
     sota_headers = ["Nurt / Praca SOTA", "Mechanizm filtracji ego-motion", "Główne ograniczenia", "Czas / Platforma"]
     sota_rows = [
         [
+            "IMU Derotacja + Mapa Czasu\nFalanga et al., Science Robotics '20",
+            "Kompensacja ego-rotacji z IMU, obraz średniego czasu, progowanie, CCL i Kalman (kwadrokopter)",
+            "Najbliższa nam praca (Moduł I+III), ale nie filtruje geometrycznie paralaksy translacyjnej tła 6-DoF",
+            "~3,5 ms / okno\nOnboard CPU (dron)",
+        ],
+        [
             "Contrast Maximization (CMax)\nGallego CVPR '18, TPAMI '22",
             "Iteracyjna optymalizacja parametrów ruchu przez maks. wariancji IWE",
             "Kosztowne gradientowe iteracje; słaba separacja paralaksy 3D przy translacji (jeden model ruchu)",
@@ -484,8 +490,8 @@ def build_presentation() -> None:
         [
             "EMSGC (Graph-Cut MRF)\nZhou et al., IEEE TNNLS '21/'23",
             "Wielomodelowa segmentacja ruchem na grafie MRF + iteracyjny EM (EV-IMO v1, 346×260)",
-            "Wyłącznie OFFLINE (~16,5 s/okno w re-ewal. Zhong ICRA '26!); bezużyteczne w robotyce RT",
-            "~16 500 ms / okno\nOffline CPU (346×260)",
+            "Wyłącznie OFFLINE (~25,9 s/okno na VGA w naszym benchmarku!); bezużyteczne w robotyce RT",
+            "~25 900 ms / okno\nOffline CPU (VGA)",
         ],
         [
             "Sieci neuronowe (DL / SNN)\nEV-IMO '19, EVDodge '20, SpikeMS '21",
@@ -494,22 +500,22 @@ def build_presentation() -> None:
             "15–60 ms\nGPU (RTX / Jetson)",
         ],
         [
-            "Normal Flow + FOE / Graph-Cut\nRen ECCV '24, Hua '25, Zhong ICRA '26",
-            "Cheiralność / Graph-Cut na gęstym Normal Flow z sieci VecKM Flow (+ IMU w Hua '25)",
-            "Hua '25 (77,4% IoU EVIMO2v2) i Zhong '26 wymagają GPU (VecKM Flow); Hua bez czasu RT",
-            "47,5 ms + GPU (Zhong)\nBrak RT (Hua arXiv '25)",
+            "Normal Flow + Cheiralność / FOE\nFermüller IJCV '95, Ren ECCV '24, Hua arXiv '25",
+            "Znak przepływu normalnego (Z>0) / gęsty Normal Flow z sieci VecKM Flow (+ IMU w Hua arXiv:2507.14500)",
+            "Hua arXiv '25 (77,4% IoU EVIMO2v2) wymaga GPU (VecKM Flow) i jest offline (brak budżetu RT)",
+            "Brak RT + GPU\n(Hua arXiv:2507.14500)",
         ],
         [
             "NASZ POTOK (DVS + IMU)\nM1 + M2 + M3 (ZERO GT)",
-            "SO(3) IMU + Auto-Sync + ON/OFF D_pol + ZUPT + FOE S² + AdaptNF + DVS-SORT + M3→M2",
-            "Niższe surowe IoU (38,1% na HUA-5) niż GPU VecKM; ślepa plama epipolarna bez głębi Z",
-            "4,8–10,1 ms (CPU)\nC++17 STL (0 NN/GPU)",
+            "SO(3) IMU + Auto-Sync + ON/OFF D_pol + ZUPT + Sobel/Hesjan + FOE S² + AdaptNF + DVS-SORT",
+            "Niższe surowe IoU (38,1% HUA-5) niż GPU VecKM; ślepa plama FOE; pomiar RT dotąd tylko na x86",
+            "4,8–10,1 ms (x86)\nC++17 STL (0 NN/GPU)",
         ],
     ]
     add_styled_table(
-        s3, 0.50, 1.24, 12.33, 4.45,
-        sota_headers, sota_rows, [2.75, 3.65, 3.93, 2.00],
-        font_size=8.6, highlight_rows={4}, highlight_bg=SOFT_VIOLET, highlight_color=VIOLET,
+        s3, 0.50, 1.20, 12.33, 4.55,
+        sota_headers, sota_rows, [2.85, 3.60, 3.93, 1.95],
+        font_size=7.9, highlight_rows={5}, highlight_bg=SOFT_VIOLET, highlight_color=VIOLET,
     )
 
     add_rect(s3, 0.50, 5.88, 12.33, 1.05, fill=SOFT_BLUE, border=BLUE, border_pt=1.0, rounded=True)
@@ -615,7 +621,7 @@ def build_presentation() -> None:
     add_header_footer(
         s6, 6, "5. Moduł II — Filtr paralaksy translacyjnej (Bloki 9–13)",
         "Dlaczego samo SO(3) nie wystarcza? Dowód Oracle 3D i filtr FOE Normal Flow",
-        "Odrzucanie paralaksy tła bez znajomości głębi Z(u,v) i bez Vicona (Ren ECCV '24, Hua arXiv '25 + rozszerzenia S² i AdaptNF)",
+        "Odrzucanie paralaksy bez głębi Z(u,v) i bez Vicona (Fermüller & Aloimonos IJCV '95; insp. Hua arXiv '25; autorskie Sobel/Hesjan, S² i AdaptNF)",
     )
 
     add_picture_fit(
@@ -626,8 +632,8 @@ def build_presentation() -> None:
 
     # 4 kafelki opisujące Moduł II
     m2_cards = [
-        ("9. Bramka IMU ZUPT", "Spoczynek kamery (|ω|<0,04 rad/s, σ(|a|)<0,07 m/s²) → bypass M2 + reset FOE. Chroni przed „object hijacking” na statycznych scenach.", SKY),
-        ("10–11. SAE + Sobel/Hesjan", "Znormalizowane SAE ON/OFF T=(t−t_c)/wlen (niezmiennicze na 15–40 ms). Sobel 3×3 + filtr krzywizny ‖H_T‖_F ≤ κ‖∇T‖ usuwa narożniki.", GREEN),
+        ("9. Visual-Inertial ZUPT", "Spoczynek IMU (|ω|<0,04, σ(|a|)<0,07) + weryfikacja wizualna (bramka brzegowa bCov≥0,625) odróżnia spoczynek od stałej prędkości v=const!", SKY),
+        ("10–11. SAE + Sobel/Hesjan", "Znormalizowane SAE ON/OFF T=(t−t_c)/wlen (Benosman '14). Autorski filtr płaskości Sobel 3×3 + ‖H_T‖_F ≤ κ‖∇T‖ usuwa narożniki.", GREEN),
         ("12. FOE S² + Cauchy-IRLS", "48 makrokafelków + 320 pkt Fibonacciego + Cauchy-IRLS (strefa martwa 0,25) + JointSeg Pass 2 (błąd FOE 62,5°→0,1°) + SLERP z IMU ΔR.", BLUE),
         ("13. AdaptNF + Strefa FOE", "Progi τ_dot, τ_viol wyznaczane z rozkładu tła okna (μ, σ, p_bg; n_ind=W/8) + waga wiarygodności cos(Δφ) wyciszająca okolice FOE.", VIOLET),
     ]
@@ -762,8 +768,8 @@ def build_presentation() -> None:
     )
     perf_cards = [
         ("Optymalizacje C++17 (2,1–2,5× szybciej)", "Fuzja warp() bez alokacji Mat3 (5× szybciej) • SIMD 5/7-tap box_blur • SoA float Fibonacci • −fno-math-errno • ROI refine (<0,7 ms).", BLUE),
-        ("Równoległość M1 ‖ M2 (2 wątki, czysty STL)", "Trwały wątek PersistentWorker liczy SAE+FOE Pass 1 równolegle z Modułem I. Adapt 15–40 ms: 4,76–10,06 ms/okno (1,49–8,41× RT; RPi 5: ~10–18 ms).", GREEN),
-        ("100,000000% parytetu i rygor testowy", "0 różnic na 19 342 381 zdarzeń (200 okien, 1T == 2T == Python) • 22/22 testy C++17 + 32/32 Python • ASan + UBSan bez błędów.", VIOLET),
+        ("Równoległość M1 ‖ M2 (2 wątki, czysty STL)", "Trwały wątek PersistentWorker liczy SAE+FOE Pass 1 równolegle z Modułem I. PC x86 (adapt): 4,76–10,06 ms (1,49–8,41× RT). RPi 5: ekstrapolacja ~10–25 ms (do pomiaru).", GREEN),
+        ("100,000000% parytetu i rygor testowy", "0 różnic na 19 342 381 zdarzeń (1T == 2T == Python) • 29/29 testów C++17 + 37/37 Python (w tym niezal. IMU-CMC) • ASan + UBSan czysto.", VIOLET),
     ]
     for i, (ttl, body, col) in enumerate(perf_cards):
         x = 0.50 + i * 4.18
@@ -857,13 +863,13 @@ def build_presentation() -> None:
     # Lewa kolumna: ograniczenia + obrazek ślepej plamy
     add_card(
         s12, 0.50, 0.98, 5.55, 2.88,
-        "3 rzetelnie zidentyfikowane ograniczenia",
+        "Rzetelnie zidentyfikowane ograniczenia metody",
         [
-            ("1. Ślepa plama epipolarna:", "obiekt lecący dokładnie wzdłuż promienia FOE (bez mapy Z) jest matematycznie nierozróżnialny od bliskiego tła; pętla M3→M2 ratuje go do 2 okien po wcześniejszym wykryciu."),
-            ("2. Wolny IMO w gęstym tle (scene13_01):", "przy ~6 Mev/s okno 15 ms daje 24,5% F1 vs 35,9% dla 40 ms (obiekt przesuwa się o ~2 px); na 6/7 pozostałych scen 15–40 ms wygrywa."),
-            ("3. Mały mianownik N_neg w ZUPT:", "na statycznych scene6_03/15_05 tło to tylko 25–28% zdarzeń → wysoki % FPR mimo F1 > 81% i precyzji > 80%."),
+            ("1. Ślepa plama epipolarna (W2):", "obiekt lecący dokładnie wzdłuż promienia FOE (bez mapy Z) jest nierozróżnialny od bliskiego tła; M3→M2 ratuje go do 2 okien po wcześniejszym wykryciu."),
+            ("2. Charakter M2 (W3) i Visual-Inertial ZUPT (W1):", "w scenach rotacyjnych M2 filtruje dominujący ruch resztkowy (bramka bCov≥0,35 i med_gn≥0,015 odcina szum); ZUPT nadpisywany wizualnie przy v=const."),
+            ("3. Gęste tło (13_01) i mały N_neg w ZUPT:", "w 13_01 (~6 Mev/s) 15 ms daje 24,5% vs 35,9% (40 ms); w statycznych 6_03/15_05 mały N_neg + nieoznakowane dłonie podbijają % FPR (mimo F1 > 81%)."),
         ],
-        accent=RED, bg=SOFT_RED, title_size=10.3, body_size=8.7, space_after=3.5,
+        accent=RED, bg=SOFT_RED, title_size=10.1, body_size=8.3, space_after=3.0,
     )
     add_picture_fit(
         s12, REPO / "results/v2_epipolar_foe/sota_eval/foe_diag_scene13_01_f60.png",
@@ -891,7 +897,273 @@ def build_presentation() -> None:
     )
 
     # =========================================================================
-    # SLAJD 13: PODSUMOWANIE I KOLEJNE KROKI (DARK NAVY CLOSING)
+    # SLAJD 13: BEZPOŚREDNI BENCHMARK SOTA — PRZEBIEG I FORMA EKSPERYMENTU
+    # =========================================================================
+    s13_b = prs.slides.add_slide(blank)
+    add_header_footer(
+        s13_b, 13, "12a. Bezpośredni benchmark SOTA na EVIMO2v2 — Przebieg i forma eksperymentu",
+        "Porównanie 1:1 z EMSGC (TNNLS '21/'23) i VCMax (CVPRW '25) na tych samych danych i CPU",
+        "Koniec z porównywaniem liczb z różnych zbiorów: wszystkie 3 algorytmy uruchomiono na tych samych 10 sekwencjach i 100 oknach 40 ms",
+    )
+
+    # Górny pasek protokołu (4 kafelki KPI)
+    proto_kpis = [
+        ("10 sekwencji EVIMO2v2", "VGA 640×480 (left_camera)\n7 ruchomych + 3 ZUPT (w tym HUA-5)", BLUE),
+        ("100 identycznych okien", "10 równomiernych okien 40 ms / sekw.\nDokładnie te same indeksy [i0, i1)", VIOLET),
+        ("2 protokoły metryk", "d=6, excl (F1, Rec, Prec, FPR, fIoU)\noraz surowy d=0, v>0,05 (IoU raw)", GREEN),
+        ("1 zegar CPU (i5-13500H)", "std::chrono::high_resolution_clock\nSekwencyjnie (zero rywalizacji wątków)", AMBER),
+    ]
+    for i, (ttl, sub, col) in enumerate(proto_kpis):
+        x = 0.50 + i * 3.12
+        add_rect(s13_b, x, 1.15, 2.97, 1.05, fill=CARD_BG, border=BORDER, rounded=True)
+        add_rect(s13_b, x, 1.15, 2.97, 0.08, fill=col)
+        add_text(s13_b, x + 0.12, 1.29, 2.73, 0.28, ttl, size=10.2, bold=True, color=col)
+        add_text(s13_b, x + 0.12, 1.59, 2.73, 0.52, sub, size=8.5, color=SLATE_DARK)
+
+    # 3 główne karty opisujące formę uruchomienia każdego algorytmu
+    add_card(
+        s13_b, 0.50, 2.38, 3.96, 3.55,
+        "1. Nasz potok M1+M2+M3 (C++17 STL)",
+        [
+            ("Wejście i stan:", "DVS + skalibrowany żyroskop IMU (Auto-Sync, ZERO GT), 100% zdarzeń w oknie, ciągły stan przyczynowy przez 2,4 s."),
+            ("Warianty oceniane:", "fixed 40 ms dla τ=0,30 (balans) oraz τ=0,50 (niski FPR), plus wiersze kontrolne: pełne 2,4 s (~510 okien) i adaptive 15–40 ms."),
+            ("Pomiar czasu:", "natywna binarka ./cpp/bin/imo_detect (2T M1 ‖ M2 oraz 1T), izolowana od Pythona."),
+        ],
+        accent=BLUE, bg=SOFT_BLUE, title_size=10.1, body_size=9.2, space_after=6.5,
+    )
+    add_card(
+        s13_b, 4.68, 2.38, 3.96, 3.55,
+        "2. EMSGC — oficjalny C++ (Zhou '21/'23)",
+        [
+            ("Kod źródłowy:", "100% niezmodyfikowane jądro HKUST-Aerial-Robotics/EMSGC (bez ROS, środowisko emsgc_bench; obejście data race std::map w adapterze)."),
+            ("Konfiguracja EVIMO:", "oficjalny box/seq00.yaml (siatka 6×6, 4-DoF, λ_smooth=30, λ_label=8000, N_max=30 tys. jak w table/seq01.yaml; bez IMU)."),
+            ("2 tryby oceny masek:", "unsupervised (największy klaster = tło, ZERO GT) oraz oracle-match (wyrocznia ID klastra — pełna uczciwość dla wieloruchu!)."),
+        ],
+        accent=VIOLET, bg=SOFT_VIOLET, title_size=10.1, body_size=9.2, space_after=6.5,
+    )
+    add_card(
+        s13_b, 8.87, 2.38, 3.96, 3.55,
+        "3. VCMax — repro C++17 (Yamaki '25)",
+        [
+            ("Transparentność kodu:", "oficjalne repo aoki-media-lab zawiera wyłącznie README.md (brak kodu) → wierna reprodukcja analityczna C++17 z arXiv:2504.18447."),
+            ("Algorytm:", "dokładna 1. wariacja Var(IWE) (równ. 6, odpowiednik autograd) + próg Otsu (Alg. 1) + odszumianie Gaussa IWE residuów (Sekcja 8 / Rys. 9, σ=5)."),
+            ("2 warianty bez głębi GT:", "VCMax-CMax (4-DoF Adam lr=0,5, 0 IMU) oraz VCMax-IMU (ten sam żyroskop SO(3) co u nas — izoluje samą metodę segmentacji)."),
+        ],
+        accent=AMBER, bg=SOFT_AMBER, title_size=10.1, body_size=9.2, space_after=6.5,
+    )
+
+    # Dolny pasek transparentności metodologicznej
+    add_rect(s13_b, 0.50, 6.10, 12.33, 0.88, fill=SOFT_RED, border=RED, border_pt=0.9, rounded=True)
+    add_text(
+        s13_b, 0.68, 6.17, 11.98, 0.24,
+        "KLUCZOWE ZASTRZEŻENIA METODOLOGICZNE (PEŁNA UCZCIWOŚĆ PORÓWNANIA):",
+        size=9.2, bold=True, color=RED,
+    )
+    add_text(
+        s13_b, 0.68, 6.42, 11.98, 0.52,
+        "1) EMSGC i VCMax-CMax nie dostają IMU (trudniejsze warunki przy rotacji 3D), stąd dodano VCMax-IMU z naszym żyroskopem.   "
+        "2) W pracy CVPRW '25 wynik 0,84 IoU VCMax uzyskał z wyrocznią mapy głębi GT + Vicona (tu bez GT).   "
+        "3) Podzbiór 100 okien zawyża bezwzględne fIoU o ~10 pp równomiernie dla wszystkich metod (głównie scene13_02) — relacja między metodami jest 1:1.",
+        size=8.4, color=SLATE_DARK,
+    )
+
+    # =========================================================================
+    # SLAJD 14: BEZPOŚREDNI BENCHMARK SOTA — REZULTATY ILOŚCIOWE I WYKRES PARETO
+    # =========================================================================
+    s14_b = prs.slides.add_slide(blank)
+    add_header_footer(
+        s14_b, 14, "12b. Bezpośredni benchmark SOTA — Rezultaty ilościowe i czas CPU",
+        "Wyniki na tych samych 100 oknach EVIMO2v2 (MOVING 7, ALL 10, HUA-5) i krzywa Pareto",
+        "Bezpośrednie zestawienie jakości segmentacji (F1, FPR, fIoU d=6, IoU raw d=0) oraz czasu CPU na Intel Core i5-13500H",
+    )
+
+    # Górny obraz: 2-panelowy wykres Pareto + fIoU wg kategorii
+    add_picture_fit(
+        s14_b, REPO / "results/v2_epipolar_foe/sota_eval/sota_baselines_summary.png",
+        0.50, 1.10, 12.33, 3.18, border=BORDER,
+    )
+
+    # Dolna tabela zbiorcza MOVING 7 + ALL 10
+    sota_headers = [
+        "Metoda (te same 70 okien MOVING 7 / 100 okien ALL 10)",
+        "Sensory", "MOV-7 F1", "MOV-7 FPR", "MOV-7 fIoU", "MOV-7 IoU raw",
+        "ALL-10 fIoU", "Czas CPU", "RT (40 ms)",
+    ]
+    sota_rows = [
+        ["Ours M1+M2+M3 (fixed 40 ms, τ=0,30)",        "DVS+IMU",   "59,3%", "7,40%",  "48,1%", "39,0%", "59,8%", "12,1 ms",    "0,30×"],
+        ["Ours M1+M2+M3 (fixed 40 ms, τ=0,50)",        "DVS+IMU",   "58,4%", "1,65%",  "36,5%", "36,5%", "45,4%", "12,1 ms",    "0,30×"],
+        ["EMSGC — unsupervised (oficjalny C++)",       "DVS (0 GT)","40,4%", "18,78%", "39,9%", "19,3%", "46,8%", "28 208 ms",  "705,2×"],
+        ["EMSGC — oracle-match (oficjalny C++)",       "DVS+orc.",  "47,9%", "20,09%", "48,1%", "21,8%", "59,6%", "28 208 ms",  "705,2×"],
+        ["VCMax-CMax (4-DoF repro CVPRW '25)",         "DVS (0 GT)","26,0%", "38,64%", "32,0%", "15,6%", "39,1%", "380,7 ms",   "9,52×"],
+        ["VCMax-IMU (SO(3) repro CVPRW '25)",          "DVS+IMU",   "26,6%", "34,92%", "31,2%", "14,3%", "38,3%", "20,3 ms",    "0,51×"],
+        ["Kontrola: Ours adaptive 15–40 ms (pełne 2,4 s)", "DVS+IMU", "59,7%", "5,88%", "41,8%", "34,8%", "52,1%", "6,6 ms",    "0,16×"],
+    ]
+    add_styled_table(
+        s14_b, 0.50, 4.38, 12.33, 2.58,
+        sota_headers, sota_rows,
+        [3.88, 1.00, 0.92, 0.98, 1.02, 1.18, 1.02, 1.25, 1.08],
+        font_size=8.2, highlight_rows={0, 6}, highlight_bg=SOFT_BLUE, highlight_color=BLUE,
+        right_align_cols={2, 3, 4, 5, 6, 7, 8},
+    )
+
+    # =========================================================================
+    # SLAJD 15: WNIOSKI Z EKSPERYMENTU — CO BYŁO LEPSZE, A CO BYŁO GORSZE?
+    # =========================================================================
+    s15_b = prs.slides.add_slide(blank)
+    add_header_footer(
+        s15_b, 15, "12c. Wnioski z benchmarku SOTA — Bilans przewag i słabości",
+        "Obiektywna ocena rezultatów: co wypadło lepiej, a gdzie rywale byli równi lub lepsi?",
+        "Chłodne wnioski na podstawie faktów z 10 sekwencji EVIMO2v2 — bez hurraoptymizmu i bez zatajania słabszych punktów",
+    )
+
+    # Lewa kolumna: CO BYŁO LEPSZE (zielona karta)
+    add_card(
+        s15_b, 0.50, 1.18, 6.00, 4.78,
+        "CO BYŁO LEPSZE W NASZYM POTOKU (M1+M2+M3)",
+        [
+            ("Czas CPU — przewaga 31× do 2 340×:",
+             "12,1 ms (fixed) i 6,6 ms (adapt) na MOVING 7 vs 381 ms (VCMax-CMax) i 28 208 ms (EMSGC: 81% czasu to inicjalizacja 36 modeli 4-DoF). Przetwarzamy 100% zdarzeń (do 235 tys./okno), gdy EMSGC obcina okno do 30 tys."),
+            ("FPR i precyzja w ruchu (MOVING 7):",
+             "FPR = 7,40% (1,65% przy τ=0,50) i F1 = 59,3% wobec 18,8–20,1% FPR (F1 40,4–47,9%) w EMSGC oraz 34,9–38,6% FPR (F1 26,0–26,6%) w VCMax."),
+            ("Surowe IoU raw (d=0, v>0,05 — zero dylatacji):",
+             "39,0% na MOVING 7 (47,9% ALL-10) wobec 19,3–21,8% w EMSGC i 14,3–15,6% w VCMax — nasze maski są wyraźnie bardziej zwarte bez sztucznej dylatacji."),
+            ("Trudna paralaksa 6-DoF (Kat. III):",
+             "najsilniejsza przewaga na scene13_01 (37,1% vs 20,0% EMSGC unsup / 15,5% VCMax) oraz scene13_05 (48,4% przy τ=0,50 vs 25,9% / 25,3%) — empirycznie potwierdza przewagę geometrii epipolarnej FOE nad 4-DoF CMax bez głębi."),
+        ],
+        accent=GREEN, bg=SOFT_GREEN, title_size=10.8, body_size=9.5, space_after=8.0,
+    )
+
+    # Prawa kolumna: CO BYŁO GORSZE / GDZIE RYWALE WYGRALI (czerwono-bursztynowa karta)
+    add_card(
+        s15_b, 6.83, 1.18, 6.00, 4.78,
+        "CO BYŁO GORSZE / GDZIE RYWALE BYLI RÓWNI LUB LEPSI",
+        [
+            ("Remis w fIoU (d=6) z EMSGC (oracle) i wyższy Recall EMSGC:",
+             "przy wyroczni ID klastrów EMSGC wyrównuje fIoU (48,1% vs 48,1% na MOV-7; 59,6% vs 59,8% ALL-10), ma wyższy Recall (84,3% vs 74,0%), a na HUA-5 lekko wyprzedza nas w fIoU (50,2% vs 48,6% fixed / 49,2% adapt)."),
+            ("Pojedyncze sekwencje wygrane przez EMSGC:",
+             "scene14_04 (EMSGC unsup 36,6% / oracle 42,0% vs nasze 31,3% fIoU), scene13_00 (IoU raw 75,2% vs 69,2%), oraz w trybie oracle: scene15_05 (88,9% vs 80,7% fIoU) i scene15_02 (81,5% vs 77,1% F1)."),
+            ("Wyższy FPR w spoczynku (STATIC 3 ZUPT) dla τ=0,30:",
+             "nasz potok ma 31,6% FPR (scene15_05: 51,0%, scene6_03: 39,9%), podczas gdy VCMax uzyskuje 14,6–16,6% FPR, a EMSGC oracle 15,5% — wyraźne pole do strojenia progu w ZUPT."),
+            ("Kontekst sensoryczny i ograniczenia baz:",
+             "EMSGC osiąga te wyniki bez IMU (trudniejsze zadanie czysto wizyjne), a VCMax bez mapy głębi GT traci przy paralaksie 6-DoF (w CVPRW '25 korzystał z głębi GT + Vicona)."),
+        ],
+        accent=RED, bg=SOFT_RED, title_size=10.8, body_size=9.5, space_after=8.0,
+    )
+
+    # Dolny pasek syntezy (wniosek ogólny)
+    add_rect(s15_b, 0.50, 6.12, 12.33, 0.86, fill=SOFT_BLUE, border=BLUE, border_pt=1.0, rounded=True)
+    add_text(
+        s15_b, 0.68, 6.19, 11.98, 0.24,
+        "WNIOSEK OGÓLNY Z EKSPERYMENTU:",
+        size=9.3, bold=True, color=BLUE,
+    )
+    add_text(
+        s15_b, 0.68, 6.44, 11.98, 0.48,
+        "Żadna z badanych klasycznych metod CMax nie łączy jednocześnie odporności na paralaksę 6-DoF z czasem rzeczywistym na CPU: "
+        "EMSGC dorównuje jakością fIoU wyłącznie przy wyroczni klastrów kosztem ~28 s/okno (offline), VCMax bez głębi GT generuje ~35–39% FPR w ruchu, "
+        "natomiast nasz potok M1+M2+M3 daje najlepszy bilans F1/FPR/IoU raw w 6,6–12,1 ms — przy jasno wskazanym zadaniu obniżenia FPR w trybie ZUPT.",
+        size=8.6, color=SLATE_DARK,
+    )
+
+    # =========================================================================
+    # SLAJD 16: OPCJA B — ZESTAWIENIE 1:1 NA HUA-5 (KLASYCZNE CPU VS GPU HUA '25)
+    # =========================================================================
+    s16_b = prs.slides.add_slide(blank)
+    add_header_footer(
+        s16_b, 16, "12d. Opcja B — Zestawienie 1:1 na HUA-5 (EVIMO2v2: Klasyczne CPU vs Sieć GPU)",
+        "HUA-5 per sekwencja: klasyczne algorytmy CPU (0 NN) vs Hua '25 (GPU)",
+        "Surowy protokół event-level fIoU (d=0, v>0,05 — zero dylatacji) na tych samych 5 sekwencjach co Hua, Yuan & Fermüller (arXiv:2507.14500)",
+    )
+
+    # Górna połowa: wykres per-sekwencyjny HUA-5
+    add_picture_fit(
+        s16_b, REPO / "results/v2_epipolar_foe/sota_eval/hua5_comparison.png",
+        0.50, 1.09, 12.33, 3.22, border=BORDER,
+    )
+
+    # Dolna lewa kolumna: kompaktowa tabela per sekwencja HUA-5
+    h5_headers = ["Sekw. HUA-5", "VCMax-IMU", "EMSGC unsup", "Ours adapt", "EMSGC orc.", "Hua '25 GPU"]
+    h5_rows = [
+        ["13-00 (ZUPT)",   "48,2%", "74,5%", "64,2% (8,2 ms)", "74,5%", "82,2%"],
+        ["14-05 (Rot.)",   "19,2%", "21,9%", "30,7% (6,5 ms)", "23,2%", "75,7%"],
+        ["14-04 (Rot.)",   "19,5%", "21,8%", "25,2% (6,4 ms)", "26,3%", "73,4%"],
+        ["14-03 (6-DoF)",  "21,5%", "28,5%", "29,6% (4,3 ms)", "38,7%", "79,6%"],
+        ["13-05 (6-DoF)",  "21,1%", "23,3%", "41,0% (9,1 ms)", "35,5%", "76,2%"],
+        ["Średnia HUA-5",  "25,9%", "34,0%", "38,1% (6,9 ms)", "39,7%", "77,4%"],
+    ]
+    add_styled_table(
+        s16_b, 0.50, 4.42, 7.42, 2.52,
+        h5_headers, h5_rows,
+        [1.36, 1.05, 1.22, 1.54, 1.15, 1.10],
+        font_size=8.2, highlight_rows={5}, highlight_bg=SOFT_BLUE, highlight_color=BLUE,
+        right_align_cols={1, 2, 3, 4, 5},
+    )
+
+    # Dolna prawa kolumna: uczciwa interpretacja luki CPU vs GPU
+    add_card(
+        s16_b, 8.10, 4.42, 4.73, 2.52,
+        "Co wyjaśnia lukę 38,1% vs 77,4% Hua '25?",
+        [
+            ("Pasmo metod 0 NN / 0 GPU:",
+             "wszystkie klasyczne algorytmy CPU lądują w 25,9–39,7% (nawet EMSGC w 27,7 s: 34,0% unsup / 39,7% oracle) — nasz potok jest na górnej granicy metod bez sieci w 6,9 ms."),
+            ("Cena braku GPU VecKM Flow:",
+             "Hua używa nadzorowanej sieci gęstego przepływu na GPU i iteracyjnego scalania offline (brak RT); my stawiamy na determinizm i ARM/RPi 5."),
+            ("Uczciwe zastrzeżenie:",
+             "liczby Hua pochodzą z publikacji (nie podano wprost left_camera vs samsung_mono); na 13-00 CNN Jiang (VISAPP '24) ma 77,9% IoU (u nas d=6: 78,1%)."),
+        ],
+        accent=VIOLET, bg=SOFT_VIOLET, title_size=10.1, body_size=8.3, space_after=3.5,
+    )
+
+    # =========================================================================
+    # SLAJD 17: BLIND HOLD-OUT TEST (9 NIEUŻYWANYCH SEKWENCJI EVIMO2v2)
+    # =========================================================================
+    s17_ho = prs.slides.add_slide(blank)
+    add_header_footer(
+        s17_ho, 17, "13. WERYFIKACJA GENERALIZACJI — BLIND HOLD-OUT (PAKIET C)",
+        "Blind Hold-Out na 9 nietkniętych sekwencjach EVIMO2v2 (zamrożony potok)",
+        "Pełna długość sekwencji (2 669 okien, ~169,5 mln zdarzeń) • Kalibracja wyłącznie z DEV-10 • Event-level + pixel-level mIoU (d=0) + P=0",
+    )
+
+    add_picture_fit(
+        s17_ho, REPO / "results/v2_epipolar_foe/blind_holdout/blind_holdout_9seqs.png",
+        0.50, 1.07, 12.33, 3.28, border=BORDER,
+    )
+
+    # Dolna lewa kolumna: kompaktowa tabela agregatów Blind Hold-Out
+    ho_headers = ["Grupa (pełna dł.)", "Wariant", "Std F1", "FPR", "ev-fIoU", "AllMov F1", "px-mIoU"]
+    ho_rows = [
+        ["MOV-5 Hold-Out", "Ref A (R=I) / Moduł I", "14,0 / 20,9%", "42,3 / 21,2%", "26,4 / 33,0%", "15,7 / 20,6%", "11,2 / 14,1%"],
+        ["MOV-5 Hold-Out", "Oracle GT FOE (Vicon)", "32,7%", "4,7%", "34,8%", "30,2%", "18,7%"],
+        ["MOV-5 Hold-Out", "M1+M2+M3 Adapt (ZERO GT)", "43,2%", "3,5%", "45,8%", "40,8%", "29,4%"],
+        ["ALL-9 Hold-Out", "Oracle GT FOE (Vicon)", "41,0%", "8,3%", "43,5%", "43,2%", "21,7%"],
+        ["ALL-9 Hold-Out", "M1+M2+M3 Adapt (ZERO GT)", "49,1%", "8,0%", "56,1%", "49,4%", "32,3%"],
+        ["ALL-9 Hold-Out", "Adapt (100% ZERO-GT cal)", "49,2%", "8,0%", "56,4%", "49,7%", "32,6%"],
+    ]
+    add_styled_table(
+        s17_ho, 0.50, 4.46, 7.58, 2.50,
+        ho_headers, ho_rows,
+        [1.30, 1.98, 1.00, 0.94, 0.88, 0.78, 0.70],
+        font_size=7.9, highlight_rows={2, 4}, highlight_bg=SOFT_BLUE, highlight_color=BLUE,
+        right_align_cols={2, 3, 4, 5, 6},
+    )
+
+    # Dolna prawa kolumna: rzetelne wnioski i przypadki brzegowe
+    add_card(
+        s17_ho, 8.24, 4.46, 4.59, 2.50,
+        "Wnioski z Blind Hold-Out (zero przeuczenia)",
+        [
+            ("Wygrana z Oracle GT na 9/9 nieznanych scenach:",
+             "MOV-5: +10,5 pp F1, +11,0 pp fIoU, +10,7 pp px-mIoU (FPR 3,5% vs 42,3% Ref A). Kalibracja 100% ZERO-GT daje identyczny wynik (+0,1..+0,3 pp)."),
+            ("Audyt P=0, AllMov i przypadek scene14_00:",
+             "bez wykluczeń AllMov F1=49,4% (brak inflacji); w MOV-5 EmpFPR=4,2% (40,7% 0-FA na 13_03). Niskie F1 na 14_00 (1,0% vs Oracle 0,1%) wynika z P=0,08% (1:1300) przy FPR=2,4%."),
+            ("C++17 2T & Visual-Inertial ZUPT:",
+             "6,2–8,0 ms/okno (2,0–5,1× RT), 0 różnic 1T==2T, 0,0% fałszywych nadpisań ZUPT na STAT-4."),
+        ],
+        accent=GREEN, bg=SOFT_GREEN, title_size=9.8, body_size=8.0, space_after=3.2,
+    )
+
+    # =========================================================================
+    # SLAJD 18: PODSUMOWANIE I KOLEJNE KROKI (DARK NAVY CLOSING)
     # =========================================================================
     s13 = prs.slides.add_slide(blank)
     set_bg(s13, NAVY)
@@ -908,12 +1180,12 @@ def build_presentation() -> None:
     add_bullets(
         s13, 1.10, 2.55, 5.15, 2.85,
         [
-            ("Pełny autonomiczny potok M1+M2+M3 (ZERO GT):", "MOV-7 F1 = 59,67%, fIoU = 41,75%, FPR = 5,89% (ALL-10: F1 = 66,36%, fIoU = 52,06%) — bije Oracle GT (34,2%), >1500× szybciej od EMSGC."),
-            ("Produkcyjny silnik C++17 STL (2 wątki M1 ‖ M2):", "4,76–10,06 ms/okno (1,5–8,4× RT), 100,000% parytetu bitowego (0 różnic na 19,34 mln zdarzeń), ASan+UBSan czysto."),
-            ("Kompletna dokumentacja i ablacje:", "Ref A, Ref B (pik IWE), Bilinear vs NN, sweep dt_min, Oracle 3D, kompendium 23 str. (MD/PDF)."),
-            ("Wizualizacja:", "interaktywny odtwarzacz PyQt6 (play_imo_live.py), generator 3-panelowy (visualize_imo.py) i C++ --viz."),
+            ("Pełny autonomiczny potok M1+M2+M3 (DEV-10, ZERO GT):", "MOV-7 F1 = 59,64%, fIoU = 41,47%, FPR = 5,92% (ALL-10: F1 = 66,34%, fIoU = 51,86%) — bije Oracle GT (34,2%)."),
+            ("Ślepy Blind Hold-Out (9 nietkniętych sekwencji, pełna dł.):", "MOV-5 fIoU = 45,8% (vs 34,8% Oracle), ALL-9 fIoU = 56,1%, px-mIoU = 32,3%, 6,2–8,0 ms (2,0–5,1× RT), 0 różnic 1T==2T."),
+            ("Bezpośredni benchmark SOTA (100 okien EVIMO2v2):", "F1 = 59,3% (vs 40,4% EMSGC unsup / 26,0% VCMax), FPR = 7,4%, ~2 340× szybciej od EMSGC (12,1 ms vs 28,2 s)."),
+            ("Produkcyjny silnik C++17 STL (ImoPipeline, 2T M1 ‖ M2):", "autokalibracja gyro_bias, Visual-Inertial ZUPT, bramka W3, 29/29 C++17 + 37/37 Python (ASan+UBSan czysto), 100% parytetu."),
         ],
-        size=10.2, color=LIGHT_TEXT, lead_color=WHITE, space_after=7.0,
+        size=9.9, color=LIGHT_TEXT, lead_color=WHITE, space_after=6.5,
     )
 
     # Prawa karta: Kolejne kroki
@@ -923,11 +1195,11 @@ def build_presentation() -> None:
     add_bullets(
         s13, 7.10, 2.55, 5.15, 2.85,
         [
-            ("1. Benchmark na fizycznym Raspberry Pi 5:", "pomiar realnych czasów na ARM64 Cortex-A76 (4 rdzenie + NEON), zużycia RAM i temperatury w trybie 2T."),
-            ("2. Walidacja generalizacji poza EVIMO2:", "uruchomienie potoku ZERO GT na dodatkowym nagraniu / zbiorze z inną kamerą DVS + IMU (potwierdzenie braku overfittingu)."),
-            ("3. Redakcja tekstu pracy magisterskiej:", "przeniesienie gotowych tabel, wykresów, ablacji i rzetelnej dyskusji ograniczeń (ślepa plama epipolarna) do rozdziałów pracy."),
+            ("1. Benchmark na fizycznym Raspberry Pi 5 + GenX320:", "rzeczywisty pomiar na ARM64 Cortex-A76 (VGA + docelowy GenX320 320×320 po MIPI CSI-2, wraz z Auto-Sync i autokalibracją biasu) — zastąpi ekstrapolację."),
+            ("2. Walidacja na żywo z własnym nagraniem / robotem:", "test w ruchu jednostajnym (Visual-Inertial ZUPT) oraz rozruch ze spoczynku bez zewnętrznej kalibracji."),
+            ("3. Redakcja tekstu pracy magisterskiej:", "przeniesienie gotowych tabel (DEV-10 + Blind Hold-Out 9/9 + SOTA), wykresów, ablacji, przeglądu literatury i analizy ograniczeń."),
         ],
-        size=10.2, color=LIGHT_TEXT, lead_color=WHITE, space_after=10.0,
+        size=10.1, color=LIGHT_TEXT, lead_color=WHITE, space_after=10.0,
     )
 
     # Dolny pasek demo na żywo

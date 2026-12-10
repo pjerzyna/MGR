@@ -2,10 +2,10 @@
 """Kompleksowa ewaluacja finalnego potoku SOTA (Moduł I + II + III, ZERO GT) i diagnostyka wizualna FOE.
 
 Finalny stos SOTA (100,000% parytetu Python <-> C++17, zero Vicona / Ground Truth w detekcji):
-  - Auto-Sync IMU-DVS: automatyczna synchronizacja czasowa MAP-CMax (Gallego 2018/2022)
-  - Polaryzacja ON/OFF: dwukanałowa mapa residuów D_pol (z adaptacyjnym blur r=2 dla wlen < 25 ms) i SAE
-  - Sobel 3x3 + Hesjan: filtr płaskości/krzywizny płaszczyzny czasowej (Ren ECCV 2024)
-  - Cauchy-IRLS + JointSeg + FOE S^2 (IMU ΔR + SLERP): odporna i stabilna estymacja FOE (Hua et al., arXiv 2025)
+  - Auto-Sync IMU-DVS: autorskie zastosowanie MAP-CMax do synchronizacji czasowej (por. Gallego CVPR 2018)
+  - Polaryzacja ON/OFF: autorska dwukanałowa mapa residuów D_pol (z adaptacyjnym blur r=2 dla wlen < 25 ms) i SAE
+  - Sobel 3x3 + Hesjan: autorski filtr płaskości/krzywizny powierzchni czasu (aproksymacja płaszczyzny, por. Benosman TNNLS 2014)
+  - Cauchy-IRLS + JointSeg + FOE S^2 (IMU ΔR + SLERP): kompozycja FOE (Fermüller & Aloimonos IJCV 1995; insp. Hua arXiv:2507.14500)
   - AdaptNF + Strefa FOE: statystycznie adaptacyjne progi (test Z / 2σ) i ważenie kątem do FOE
   - Moduł III (DVS-SORT) + pętla M3->M2 (Track-Assisted Gating) + konsolidacja po M2 i domknięcie po M3
   - Silnik C++17 z równoległością M1 || M2 Pass 1 (2 wątki, zero zewn. zależności)
@@ -945,7 +945,7 @@ def write_markdown_report(qual_rows, cpp_rows, save_path):
         "",
         "1. **Wysoki procentowy `FPR` na sekwencjach statycznych (`scene6_03`, `scene15_05`)**: kamera spoczywa, więc tło niemal nie generuje zdarzeń (udział `N_neg` to zaledwie ułamek aktywności sceny, głównie szum sensora i odbicia/cienie wokół obiektu). W efekcie niewielka liczba zdarzeń na obrzeżu obiektu dzielona przez bardzo małe `N_neg` daje wysoki procent `FPR` mimo **wysokiej precyzji (`>80–85%`)** i bardzo wysokiego `F1` (`82–87%`).",
         "2. **Sekwencja `scene13_01` (gęste teksturowane tło ~6 Mev/s + wolniejszy IMO)**: podniesienie `dt_min` z `10 ms` do `15 ms` poprawiło F1 z `17,1% → 24,5%` (FPR `2,6% → 1,5%`, RT `1,32× → 1,60×`), ale na tej pojedynczej sekwencji stałe okno `40 ms` nadal daje wyższe F1 (`35,9%`), ponieważ w `15 ms` wolniejszy obiekt przemieszcza się tylko o ok. 2 px. Na wszystkich pozostałych 6 sekwencjach ruchomych tryb adaptacyjny `15–40 ms` wyraźnie wygrywa z `40 ms` (`MOVING 7` średnio `+10 pp` F1, `−42%` FPR, `2×` niższa latencja).",
-        "3. **Projekcja na Raspberry Pi 5 (ARM Cortex-A76, 4 rdzenie)**: przy konserwatywnym przeliczniku ~`1,8×` względem pojedynczego rdzenia laptopa x86, wersja 2-wątkowa `M1 ‖ M2` osiąga szacunkowo `~10–18 ms/okno` w trybie adaptacyjnym `15–40 ms` (real-time na wszystkich sekwencjach, z dodatkowym przyspieszeniem sprzętowym ARM64 NEON).",
+        "3. **Ekstrapolacja na Raspberry Pi 5 (ARM Cortex-A76, 4 rdzenie — brak pomiaru fizycznego)**: wyniki czasowe pochodzą wyłącznie z laptopa x86 (`i5-13500H`). Przy orientacyjnym przeliczniku ~`1,8–2,5×` względem 1 rdzenia x86 wersja 2-wątkowa `M1 ‖ M2` daje szacunkowo `~10–25 ms/okno` na VGA `640×480` (dla najgęstszych scen `6 Mev/s` osiągnięcie RT na RPi 5 może wymagać docelowego sensora `320×320` GenX320 lub optymalizacji ARM64 NEON; wymaga weryfikacji sprzętowej).",
         "4. **Porównanie z referencją `Ref B` ($SO(3)$ + progowanie piku kontrastu IWE, `peak_ratio=1,5`)**: sama gęstość zalignowanego obrazu IWE nie odróżnia słabszych krawędzi tła i ich obrzeży od rozmytych obiektów IMO (`MOVING 7`: `FPR = 70,86%`, `F1 = 13,34%`, `fIoU = 13,09%`), ponieważ kontrast krawędzi tła w rzeczywistej scenie ma ogromną rozpiętość. Czasowa spójność połówek okna $D_{\text{pol}}$ (Moduł I) redukuje `FPR` do `27,41%`, a pełny potok `M1+M2+M3 (adaptive 15–40 ms)` obniża `FPR` **12-krotnie** (`70,86% → 5,89%`) i podnosi `F1` **4,5-krotnie** (`13,34% → 59,67%`).",
     ]
     save_path.write_text("\n".join(lines) + "\n", encoding="utf-8")

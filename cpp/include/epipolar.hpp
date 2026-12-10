@@ -1,5 +1,6 @@
 // epipolar.hpp: Geometria epipolarna, autonomiczna estymacja FOE i filtracja Normal Flow Cheirality (Moduł II)
-// Wzorowane na: Ren et al. (ECCV 2024) oraz Hua et al. (arXiv:2507.14500, 2025) — ZERO zależności zewnętrznych, ZERO GT!
+// Fundament teoretyczny: Fermüller & Aloimonos (IJCV 1995), Benosman et al. (TNNLS 2014);
+// kontekst i inspiracja: Ren et al. (ECCV 2024), Hua, Yuan & Fermüller (arXiv:2507.14500, 2025) — ZERO zależności, ZERO GT!
 #pragma once
 
 #include <cmath>
@@ -38,11 +39,13 @@ struct FoeEstParams {
     int stride = 4;                  // Krok siatki próbkowania w pół-rozdzielczości (odpowiednik 8 px)
     float min_grad_t = 0.0125f;      // Bezwymiarowy min. gradient T_norm = (t - tc) / wlen [1/px_half]
     double min_tile_coverage = 0.50; // Min. pokrycie 48 makrokafelków (ochrona przed IMO hijacking)
+    double min_border_coverage = 0.35; // Min. pokrycie 24 zewnętrznych kafelków brzegowych (bramka obserwowalności translacji W3)
+    double min_median_grad_t = 0.015;  // Min. mediana ||grad T_norm|| (odrzuca płaskie migotanie T≈0 bez przycinania okien 15 ms)
     double min_inlier_frac = 0.72;   // Min. udział zgodności cheiralnej (n . u_epi > 0)
-    int irls_iters = 2;              // Iteracje tłumienia outlierów Cauchy-IRLS (Hua et al., arXiv 2025; 0 = 1-pass)
+    int irls_iters = 2;              // Iteracje tłumienia outlierów Cauchy-IRLS ze strefą martwą (autorskie, insp. Hua arXiv:2507.14500; 0 = 1-pass)
     double irls_deadzone = 0.25;     // Strefa martwa chroniąca brzeg stożka cheiralności (c_i in [-0.25, 0])
     double irls_scale = 0.35;        // Skala wagi Cauchy'ego dla silnych naruszeń cheiralności (outliery IMO)
-    bool use_sobel_planarity = true; // SOTA (Ren ECCV 2024): gradient Sobela 3x3 + filtr krzywizny Hesjanu
+    bool use_sobel_planarity = true; // Autorski filtr płaskości: Sobel 3x3 + norma Hesjanu (aproksymacja płaszczyzny, por. Benosman TNNLS 2014)
     float max_curv_ratio = 0.5f;     // Max ||H_T||_F / ||grad T|| dla płaskich krawędzi tła (<= 0 wyłącza)
 };
 
@@ -63,6 +66,8 @@ struct FoeEstimate {
     double inlier_frac = 0.0;        // Odsetek wektorów tła spełniających cheiralność
     double prior_inlier_frac = 0.0;  // Bezstronna zgodność priora FOE (v_pred) w bieżącym oknie
     double tile_coverage = 0.0;      // Odsetek aktywnych makrokafelków (8x6)
+    double border_tile_coverage = 0.0; // Odsetek aktywnych 24 zewnętrznych kafelków brzegowych (obserwowalność W3/W1)
+    double median_grad_t = 0.0;      // Mediana ||grad T_norm|| [1/px_half] (odrzuca płaskie migotanie T≈0)
     int n_vectors = 0;               // Liczba użytych wektorów przepływu normalnego
     int irls_steps_done = 0;         // Wykonane kroki Cauchy-IRLS (early-stop przy < 0.1 deg)
     bool joint_refined = false;      // True = zastosowano 2. przebieg Joint Segmentation po wykluczeniu IMO
@@ -260,7 +265,7 @@ inline double epipolar_bbox_iou(double x1, double y1, double w1, double h1,
     return inter / std::max(uni, 1e-9);
 }
 
-// Parametry SOTA filtru epipolarnego opartego o Normal Flow Cheirality (Hua et al., arXiv 2025 / Ren ECCV 2024)
+// Parametry filtru epipolarnego opartego o cheiralność Normal Flow (Fermüller & Aloimonos IJCV 1995; insp. Hua arXiv:2507.14500)
 struct NormalFlowFilterParams {
     double min_speed = 0.05;             // Min. długość wektora v_cam do aktywacji filtru
     double min_viol_frac = 0.12;         // Min. odsetek wektorów łamiących cheiralność (n . u_epi < -0.05) -> IMO
@@ -271,7 +276,7 @@ struct NormalFlowFilterParams {
     int margin = 4;                      // Margines rozszerzenia bounding boxa klastra [px]
     bool use_cluster_mask = true;        // Dokładna maska komórek klastra zamiast prostokątnego bboxa (eliminuje tło z narożników)
     int mask_dilate_cells = 1;           // Dylatacja maski klastra w komórkach 4x4 (1 = margines 4 px, 8-sąsiedztwo)
-    bool use_sobel_planarity = true;     // SOTA (Ren ECCV 2024): gradient Sobela 3x3 + filtr krzywizny Hesjanu
+    bool use_sobel_planarity = true;     // Autorski filtr płaskości: Sobel 3x3 + norma Hesjanu (aproksymacja płaszczyzny, por. Benosman TNNLS 2014)
     float max_curv_ratio = 1.0f;         // Max ||H_T||_F / ||grad T|| dla klastrów (odrzuca skrzyżowania/okluzje, zachowuje kontury IMO)
     bool enabled = true;
 
@@ -366,6 +371,23 @@ inline bool imu_is_stationary(
     double a_var = std::max(0.0, a_sq_sum / static_cast<double>(cnt) - a_mean * a_mean);
     double acc_std = std::sqrt(a_var);
     return (w_mean < w_thr) && (acc_std < acc_std_thr);
+}
+
+// Wizualne nadpisanie bramki ZUPT (naprawa luki W1: stała prędkość translacji v=const, w≈0, a≈g).
+// Zwraca true WYŁĄCZNIE wtedy, gdy obraz wykazuje silny, pełnokadrowy, brzegowo spójny przepływ
+// globalny tła (nie lokalny obiekt IMO ani płaskie migotanie T≈0), więc kamera na pewno się transluje!
+inline bool visual_motion_overrides_zupt(
+    const FoeEstimate& foe,
+    double min_tile_cov = 0.72,
+    double min_border_cov = 0.625,
+    double min_inlier = 0.80,
+    double min_med_grad_t = 0.022
+) {
+    return foe.valid &&
+           (foe.tile_coverage >= min_tile_cov) &&
+           (foe.border_tile_coverage >= min_border_cov) &&
+           (foe.inlier_frac >= min_inlier) &&
+           (foe.median_grad_t >= min_med_grad_t);
 }
 
 // Prekomputowana siatka 320 kierunków Fibonacciego na sferze jednostkowej S^2
@@ -581,10 +603,11 @@ inline FoeEstimate estimate_foe_from_surfaces(
     FoeEstimate est;
     // Structure-of-Arrays (SoA) dla automatycznej wektoryzacji SIMD (AVX2 / ARM NEON) w pętli score_dir
     const size_t cap = static_cast<size_t>(n_surfaces) * 2048;
-    std::vector<double> s_xn, s_yn, s_nx, s_ny, s_w_base, s_w;
+    std::vector<double> s_xn, s_yn, s_nx, s_ny, s_gn, s_w_base, s_w;
     std::vector<int> s_tid;
     s_xn.reserve(cap); s_yn.reserve(cap);
     s_nx.reserve(cap); s_ny.reserve(cap);
+    s_gn.reserve(cap);
     s_w_base.reserve(cap); s_w.reserve(cap);
     s_tid.reserve(cap);
 
@@ -660,6 +683,7 @@ inline FoeEstimate estimate_foe_from_surfaces(
                 s_yn.push_back((yf - intr.cy) / intr.fy);
                 s_nx.push_back(static_cast<double>(dTx) / static_cast<double>(gn));
                 s_ny.push_back(static_cast<double>(dTy) / static_cast<double>(gn));
+                s_gn.push_back(static_cast<double>(gn));
                 s_tid.push_back(tid);
             }
         }
@@ -670,10 +694,23 @@ inline FoeEstimate estimate_foe_from_surfaces(
     if (est.n_vectors < 30) return est;
 
     int active_tiles = 0;
+    int border_active = 0;
     for (int t = 0; t < 48; ++t) {
-        if (tile_counts[t] >= 3) ++active_tiles;
+        if (tile_counts[t] >= 3) {
+            ++active_tiles;
+            int ty_t = t / 8;
+            int tx_t = t % 8;
+            if (ty_t == 0 || ty_t == 5 || tx_t == 0 || tx_t == 7) {
+                ++border_active;
+            }
+        }
     }
     est.tile_coverage = static_cast<double>(active_tiles) / 48.0;
+    est.border_tile_coverage = static_cast<double>(border_active) / 24.0;
+    std::sort(s_gn.begin(), s_gn.end());
+    est.median_grad_t = (n_samp & 1)
+        ? s_gn[n_samp / 2]
+        : 0.5 * (s_gn[n_samp / 2 - 1] + s_gn[n_samp / 2]);
 
     s_w_base.resize(n_samp);
     s_w.resize(n_samp);
@@ -790,7 +827,7 @@ inline FoeEstimate estimate_foe_from_surfaces(
     }
     v_best = refine_tangent(v_best, 0.12, 3);
 
-    // Przebieg IRLS (Hua et al., arXiv 2025): tłumienie silnych outlierów cheiralności wagą Cauchy'ego ze strefą martwą
+    // Przebieg IRLS (autorska kompozycja z wagą Cauchy'ego i strefą martwą): tłumienie silnych outlierów cheiralności
     const double inv_scale = 1.0 / std::max(params.irls_scale, 1e-6);
     int irls_done = 0;
     for (int it = 0; it < params.irls_iters; ++it) {
@@ -852,6 +889,8 @@ inline FoeEstimate estimate_foe_from_surfaces(
     est.inlier_frac = (total_w > 1e-12) ? (pos_w / total_w) : 0.0;
     est.prior_inlier_frac = (total_w > 1e-12) ? (prior_pos_w / total_w) : 0.0;
     est.valid = (est.tile_coverage >= params.min_tile_coverage) &&
+                (est.border_tile_coverage >= params.min_border_coverage) &&
+                (est.median_grad_t >= params.min_median_grad_t) &&
                 (est.inlier_frac >= params.min_inlier_frac);
     est.v_dir = est.valid ? v_best : Vec3{0.0, 0.0, 0.0};
     est.irls_steps_done = irls_done;
@@ -1319,7 +1358,7 @@ inline FoeEstimate estimate_foe_normal_flow(
     return detail::estimate_foe_from_surfaces(arr, 1, intr, params, ts.W, ts.H, exclude_grid, grid_w, grid_h, v_prior);
 }
 
-// Dual-Channel ON/OFF estymacja FOE z niezależnych powierzchni czasu (Benosman 2014; Hua et al., arXiv 2025)
+// Dual-Channel ON/OFF estymacja FOE z niezależnych powierzchni czasu (Fermüller & Aloimonos IJCV 1995; Benosman TNNLS 2014)
 inline FoeEstimate estimate_foe_normal_flow(
     const PolarityTimeSurface& pts,
     const CameraIntrinsics& intr,
@@ -1336,7 +1375,7 @@ inline FoeEstimate estimate_foe_normal_flow(
     return detail::estimate_foe_from_surfaces(arr, 2, intr, params, W, H, exclude_grid, grid_w, grid_h, v_prior);
 }
 
-// SOTA filtr epipolarny Normal Flow Cheirality (Hua et al., arXiv 2025 / Ren ECCV 2024):
+// Filtr epipolarny Normal Flow Cheirality (Fermüller & Aloimonos IJCV 1995; Ren ECCV 2024; insp. Hua arXiv:2507.14500):
 // Odporny na Problem Apertury na krawędziach prostoliniowych oraz niezmienniczy względem długości okna!
 inline std::vector<ClusterCheiralityInfo> filter_clusters_normal_flow(
     DetectResult& result,
@@ -1365,7 +1404,7 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_normal_flow(
     return detail::filter_clusters_from_surfaces(result, arr, 2, v_cam, intr, params, track_priors, bg_stats);
 }
 
-// Wspólna naprzemienna estymacja FOE i segmentacja IMO (Joint Segmentation + Cauchy-IRLS, Hua et al., arXiv 2025)
+// Wspólna naprzemienna estymacja FOE i segmentacja IMO (autorski 2-przebiegowy Pass 2 + Cauchy-IRLS, insp. Hua et al., arXiv:2507.14500)
 // z opcjonalnym czasowym wygładzaniem FOE na S^2 (IMU dR + SLERP) oraz Track-Assisted Epipolar Gating (M3 -> M2).
 inline FoeEstimate joint_foe_and_filter(
     DetectResult& result,

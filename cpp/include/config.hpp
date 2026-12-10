@@ -280,6 +280,8 @@ struct PipelineConfigDefaults {
     bool has_joint_min_imo_cells = false; int joint_min_imo_cells = 120;
     bool has_threads = false;          int threads = 2;
     bool has_auto_lag = false;         bool auto_lag = true;
+    bool has_auto_gyro_bias_online = false;   bool auto_gyro_bias_online = false;
+    bool has_auto_gyro_bias_window_s = false; double auto_gyro_bias_window_s = 1.0;
     bool has_use_lut = false;          bool use_lut = true;
     bool has_use_polarity = false;     bool use_polarity = true;
     bool has_epipolar = false;         bool epipolar = true;
@@ -506,6 +508,9 @@ inline bool load_sensor_config_json(const std::string& path,
         if (const auto* v = pipe->find("joint_min_imo_cells"); v && v->is_number()) { d.has_joint_min_imo_cells = true; d.joint_min_imo_cells = static_cast<int>(std::llround(v->num)); }
         if (const auto* v = pipe->find("threads"); v && v->is_number()) { d.has_threads = true; d.threads = static_cast<int>(std::llround(v->num)); }
         if (const auto* v = pipe->find("auto_lag"); v && v->is_bool()) { d.has_auto_lag = true; d.auto_lag = v->b; }
+        if (const auto* v = pipe->find("auto_gyro_bias_online"); v && v->is_bool()) { d.has_auto_gyro_bias_online = true; d.auto_gyro_bias_online = v->b; }
+        if (const auto* v = pipe->find("auto_gyro_bias_window_s"); v && v->is_number()) { d.has_auto_gyro_bias_window_s = true; d.auto_gyro_bias_window_s = v->num; }
+        else if (const auto* v_ms = pipe->find("auto_gyro_bias_window_ms"); v_ms && v_ms->is_number()) { d.has_auto_gyro_bias_window_s = true; d.auto_gyro_bias_window_s = v_ms->num * 1e-3; }
         if (const auto* v = pipe->find("use_lut"); v && v->is_bool()) { d.has_use_lut = true; d.use_lut = v->b; }
         if (const auto* v = pipe->find("use_polarity"); v && v->is_bool()) { d.has_use_polarity = true; d.use_polarity = v->b; }
         if (const auto* v = pipe->find("epipolar"); v && v->is_bool()) { d.has_epipolar = true; d.epipolar = v->b; }
