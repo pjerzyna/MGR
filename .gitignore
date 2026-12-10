@@ -39,3 +39,9 @@ python/scripts/quick.py
 /results/v2_epipolar_foe/sota_eval/comparisons/*.gif
 /results/v2_epipolar_foe/sota_eval/comparisons/*.webp
 /results/**/cpp_scene*.json
+/results/v2_epipolar_foe/sota_eval/sota_cache/
+
+# SOTA baselines build & upstream sample artifacts
+/baselines/emsgc/result/
+/baselines/emsgc_runner/build/
+/baselines/vcmax/build/
