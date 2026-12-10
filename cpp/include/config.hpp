@@ -278,6 +278,11 @@ struct PipelineConfigDefaults {
     bool has_support = false;          float support = 1.0f;
     bool has_min_cells = false;        int min_cells = 8;
     bool has_joint_min_imo_cells = false; int joint_min_imo_cells = 120;
+    bool has_foe_min_median_grad_t = false; double foe_min_median_grad_t = 0.015;
+    bool has_gate_max_dist_px = false; double gate_max_dist_px = 36.0;
+    bool has_track_instant_events = false; int track_instant_events = 3500;
+    bool has_track_max_dist_px = false; double track_max_dist_px = 48.0;
+    bool has_merge_gap_cells = false;  int merge_gap_cells = 2;
     bool has_threads = false;          int threads = 2;
     bool has_auto_lag = false;         bool auto_lag = true;
     bool has_auto_gyro_bias_online = false;   bool auto_gyro_bias_online = false;
@@ -320,10 +325,22 @@ struct SensorConfig {
         cfg.pipeline_defaults.n_target = 20000;
         cfg.pipeline_defaults.has_n_min = true;
         cfg.pipeline_defaults.n_min = 1500;
+        cfg.pipeline_defaults.has_blur = true;
+        cfg.pipeline_defaults.blur = 2;
         cfg.pipeline_defaults.has_min_cells = true;
         cfg.pipeline_defaults.min_cells = 6;
         cfg.pipeline_defaults.has_joint_min_imo_cells = true;
         cfg.pipeline_defaults.joint_min_imo_cells = 40;
+        cfg.pipeline_defaults.has_foe_min_median_grad_t = true;
+        cfg.pipeline_defaults.foe_min_median_grad_t = 0.015;
+        cfg.pipeline_defaults.has_gate_max_dist_px = true;
+        cfg.pipeline_defaults.gate_max_dist_px = 18.0;
+        cfg.pipeline_defaults.has_track_instant_events = true;
+        cfg.pipeline_defaults.track_instant_events = 1200;
+        cfg.pipeline_defaults.has_track_max_dist_px = true;
+        cfg.pipeline_defaults.track_max_dist_px = 24.0;
+        cfg.pipeline_defaults.has_merge_gap_cells = true;
+        cfg.pipeline_defaults.merge_gap_cells = 1;
         return cfg;
     }
 
@@ -506,6 +523,11 @@ inline bool load_sensor_config_json(const std::string& path,
         if (const auto* v = pipe->find("support"); v && v->is_number()) { d.has_support = true; d.support = static_cast<float>(v->num); }
         if (const auto* v = pipe->find("min_cells"); v && v->is_number()) { d.has_min_cells = true; d.min_cells = static_cast<int>(std::llround(v->num)); }
         if (const auto* v = pipe->find("joint_min_imo_cells"); v && v->is_number()) { d.has_joint_min_imo_cells = true; d.joint_min_imo_cells = static_cast<int>(std::llround(v->num)); }
+        if (const auto* v = pipe->find("foe_min_median_grad_t"); v && v->is_number()) { d.has_foe_min_median_grad_t = true; d.foe_min_median_grad_t = v->num; }
+        if (const auto* v = pipe->find("gate_max_dist_px"); v && v->is_number()) { d.has_gate_max_dist_px = true; d.gate_max_dist_px = v->num; }
+        if (const auto* v = pipe->find("track_instant_events"); v && v->is_number()) { d.has_track_instant_events = true; d.track_instant_events = static_cast<int>(std::llround(v->num)); }
+        if (const auto* v = pipe->find("track_max_dist_px"); v && v->is_number()) { d.has_track_max_dist_px = true; d.track_max_dist_px = v->num; }
+        if (const auto* v = pipe->find("merge_gap_cells"); v && v->is_number()) { d.has_merge_gap_cells = true; d.merge_gap_cells = static_cast<int>(std::llround(v->num)); }
         if (const auto* v = pipe->find("threads"); v && v->is_number()) { d.has_threads = true; d.threads = static_cast<int>(std::llround(v->num)); }
         if (const auto* v = pipe->find("auto_lag"); v && v->is_bool()) { d.has_auto_lag = true; d.auto_lag = v->b; }
         if (const auto* v = pipe->find("auto_gyro_bias_online"); v && v->is_bool()) { d.has_auto_gyro_bias_online = true; d.auto_gyro_bias_online = v->b; }

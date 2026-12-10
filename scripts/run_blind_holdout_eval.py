@@ -338,7 +338,7 @@ def eval_holdout_sequence(item: Tuple[str, str]) -> Dict[str, Any]:
     adapt_slices = ev.generate_adaptive_windows(t_ev, t_lo, t_hi, adapt_cfg, max_windows=-1)
 
     stage_keys_fixed = ("ref_a", "mod1", "full_fixed", "mod2_oracle")
-    stage_keys_adp = ("full_adaptive", "full_adaptive_zerogt")
+    stage_keys_adp = ("full_adaptive", "full_adaptive_zerogt", "full_adaptive_oracle")
 
     acc_full = {k: _empty_acc() for k in stage_keys_fixed + stage_keys_adp}
     acc_24 = {k: _empty_acc() for k in stage_keys_fixed + stage_keys_adp}
@@ -416,11 +416,12 @@ def eval_holdout_sequence(item: Tuple[str, str]) -> Dict[str, Any]:
             if in_24:
                 _update_acc(acc_24[key], pev, ppx, gt, px_ev, py_ev)
 
-    # --- 2. ADAPTIVE 15-40 ms primary (DEV-10 Kabsch) + pure ZERO-GT DEV-10 calibration ---
+    # --- 2. ADAPTIVE 15-40 ms primary (DEV-10 Kabsch) + pure ZERO-GT DEV-10 calibration + 1:1 Oracle GT FOE ---
     sm_adp = ev.FoeTemporalSmoother()
     tr_adp = ev.DvsSortTracker()
     sm_zgt = ev.FoeTemporalSmoother()
     tr_zgt = ev.DvsSortTracker()
+    tr_orc_adp = ev.DvsSortTracker()
 
     for sl in adapt_slices:
         tc, wlen = sl["tc"], sl["wlen"]
@@ -506,6 +507,29 @@ def eval_holdout_sequence(item: Tuple[str, str]) -> Dict[str, Any]:
         _update_acc(acc_full["full_adaptive_zerogt"], pred_z, px_m_z, gt, px_ev, py_ev)
         if in_24:
             _update_acc(acc_24["full_adaptive_zerogt"], pred_z, px_m_z, gt, px_ev, py_ev)
+
+        # 2c. 1:1 uczciwa górna granica Oracle: IDENTYCZNY M1+M2+M3 Adaptive, tylko kierunek FOE z Vicona!
+        idx_vo = np.clip(np.searchsorted(vel_gt[:, 0], tc), 0, len(vel_gt) - 1)
+        v_gt_o = vel_gt[idx_vo, 1:4]
+        priors_o = tr_orc_adp.predict_confirmed_priors(tc, intr=intr, cal_ts=cal_ts, cal_w=cal_w, lag_s=lag_s)
+        res_o = ev.detect_imo_v2(
+            xs_c, ys_c, te, tc, intr, wlen=wlen, blur=3, tau=0.3,
+            v_cam_override=v_gt_o, pe=pe,
+            track_priors=priors_o, adaptive_thresholds=True, adaptive_blur=True,
+        )
+        cc_o, sc_o, rc_o = ev.consolidate_imo_clusters(
+            res_o["cell_cluster_v2"], res_o["strong_cids"], res_o["rescued_cids"], merge_gap_cells=2
+        )
+        pv2_o, ecl_o = ev.apply_cell_mask_to_events(xs_c, ys_c, cc_o)
+        dets_o = ev.extract_cluster_detections(xs_c, ys_c, pv2_o, ecl_o, min_events=10, rescued_cids=rc_o, strong_cids=sc_o)
+        tres_o = tr_orc_adp.step(dets_o, tc, intr=intr, cal_ts=cal_ts, cal_w=cal_w, lag_s=lag_s)
+        ref_cell_o = ev.refine_confirmed_mask(cc_o, tres_o["confirmed_cids"], close_r=1, fill=True)
+        pred_o, _ = ev.apply_cell_mask_to_events(xs_c, ys_c, ref_cell_o)
+        px_m_o = _cell_to_sensor_px_mask(ref_cell_o, cx_lut, cy_lut, valid_lut)
+
+        _update_acc(acc_full["full_adaptive_oracle"], pred_o, px_m_o, gt, px_ev, py_ev)
+        if in_24:
+            _update_acc(acc_24["full_adaptive_oracle"], pred_o, px_m_o, gt, px_ev, py_ev)
 
     return {
         "sequence": seq_name,
@@ -644,7 +668,7 @@ def main() -> None:
             if not sub:
                 continue
             grp_d: Dict[str, Any] = {"n_seqs": len(sub), "seqs": [r["short"] for r in sub]}
-            for sk in ("ref_a", "mod1", "full_fixed", "full_adaptive", "full_adaptive_zerogt", "mod2_oracle"):
+            for sk in ("ref_a", "mod1", "full_fixed", "full_adaptive", "full_adaptive_zerogt", "mod2_oracle", "full_adaptive_oracle"):
                 def _nanmean(field: str) -> float:
                     vals = [r[span_key][sk][field] for r in sub if np.isfinite(r[span_key][sk][field])]
                     return float(np.mean(vals)) if vals else float("nan")
@@ -673,7 +697,7 @@ def main() -> None:
         print(f"\n=== AGGREGATES: {span_lbl} ===")
         for grp_name, gd in aggregates[span_key].items():
             print(f"  [{grp_name} (n={gd['n_seqs']}: {', '.join(gd['seqs'])})]")
-            for sk in ("ref_a", "mod1", "full_fixed", "full_adaptive", "full_adaptive_zerogt", "mod2_oracle"):
+            for sk in ("ref_a", "mod1", "full_fixed", "full_adaptive", "full_adaptive_zerogt", "mod2_oracle", "full_adaptive_oracle"):
                 m = gd[sk]
                 print(
                     f"    {sk:<21} | Std F1={_fmt_pct(m['f1'])} FPR={_fmt_pct(m['fpr'])} fIoU={_fmt_pct(m['fiou'])} | "
@@ -708,6 +732,7 @@ def main() -> None:
             "adp_f1", "adp_fpr", "adp_fiou",
             "adp_zgt_f1", "adp_zgt_fpr", "adp_zgt_fiou",
             "oracle_f1", "oracle_fpr", "oracle_fiou",
+            "adp_oracle_f1", "adp_oracle_fpr", "adp_oracle_fiou", "adp_oracle_px_miou_fast",
             "adp_allmov_f1", "adp_allmov_rec", "adp_slow_rec",
             "adp_px_miou_fast", "adp_px_miou_allmov", "adp_px_miou_dil6",
             "n_win_pos_fast", "n_win_empty_fast", "empty_fast_zero_fa_rate", "empty_fast_fpr",
@@ -719,6 +744,7 @@ def main() -> None:
             az = fs["full_adaptive_zerogt"]
             fx = fs["full_fixed"]
             oc = fs["mod2_oracle"]
+            oa = fs["full_adaptive_oracle"]
             ra = fs["ref_a"]
             m1 = fs["mod1"]
             dg = r["diag"]
@@ -734,6 +760,8 @@ def main() -> None:
                 f"{ad['f1']:.4f}", f"{ad['fpr']:.4f}", f"{ad['fiou']:.4f}" if np.isfinite(ad["fiou"]) else "",
                 f"{az['f1']:.4f}", f"{az['fpr']:.4f}", f"{az['fiou']:.4f}" if np.isfinite(az["fiou"]) else "",
                 f"{oc['f1']:.4f}", f"{oc['fpr']:.4f}", f"{oc['fiou']:.4f}" if np.isfinite(oc["fiou"]) else "",
+                f"{oa['f1']:.4f}", f"{oa['fpr']:.4f}", f"{oa['fiou']:.4f}" if np.isfinite(oa["fiou"]) else "",
+                f"{oa['px_miou_fast']:.4f}" if np.isfinite(oa["px_miou_fast"]) else "",
                 f"{ad['f1_all_mov']:.4f}", f"{ad['rec_all_mov']:.4f}",
                 f"{ad['rec_slow_only']:.4f}" if np.isfinite(ad["rec_slow_only"]) else "",
                 f"{ad['px_miou_fast']:.4f}" if np.isfinite(ad["px_miou_fast"]) else "",

@@ -157,9 +157,13 @@ struct PipelineConfig {
     bool auto_lag = true;
     bool auto_lag_online = false;           // Automatyczna kalibracja opóźnienia na starcie strumienia LIVE
     double auto_lag_warmup_s = 1.0;         // Horyzont bufora przed auto-kalibracją w trybie LIVE [s]
+    double auto_lag_retry_interval_s = 1.0; // Minimalny odstęp ponowienia Auto-Sync po low_excitation [s]
+    int auto_lag_max_retries = 3;           // Maks. liczba prób Auto-Sync przy obecnej rotacji przed fallbackiem
+    double auto_lag_retry_min_omega = 0.4;  // Min. szczytowa ||omega|| w buforze IMU, aby ponowić Auto-Sync [rad/s]
     double lag_s = LAG_CONST_S;
     bool auto_gyro_bias_online = false;     // Pomiar gyro_bias z początkowego okna spoczynku (0.5-1.0 s, ZERO GT)
     double auto_gyro_bias_window_s = 1.0;   // Czas zbierania próbek spoczynku na starcie [s]
+    bool auto_gyro_bias_flush_events = true;// Czyść stare zdarzenia z fazy statycznego rozruchu po estymacji biasu
     size_t auto_gyro_bias_min_samples = 20; // Minimalna liczba próbek IMU w oknie estymacji biasu
     double auto_gyro_bias_max_gyro_std = 0.03; // Maks. odchylenie std na osi żyroskopu [rad/s] (bramka bezruchu)
     double auto_gyro_bias_max_acc_std = 0.15;  // Maks. odchylenie std ||a|| [m/s^2] (bramka bezruchu)
@@ -170,6 +174,8 @@ struct PipelineConfig {
     double epipolar_min_speed = 0.05;
     double nf_min_viol_frac = 0.12;
     double nf_max_mean_dot = 0.37;
+    double foe_min_median_grad_t = 0.015;   // Bramka obserwowalności W3 (skalowalna per sensor)
+    double gate_max_dist_px = 36.0;         // Próg odległości centroidów bramki M3->M2 [px] (VGA: 36, GenX320: 18)
     int irls_iters = 2;
     bool use_joint_seg = true;
     int joint_min_imo_cells = 120;
@@ -181,7 +187,8 @@ struct PipelineConfig {
     bool use_track = true;
     int track_min_hits = 2;
     int track_max_age = 3;
-    int track_instant_events = 3500;
+    int track_instant_events = 3500;        // Natychmiastowe potwierdzenie dużych klastrów (VGA: 3500, GenX320: 1200)
+    double track_max_dist_px = 48.0;        // Bramka odległości centroidów DVS-SORT [px] (VGA: 48, GenX320: 24)
     bool use_consolidate = true;
     int merge_gap_cells = 2;
     int refine_close = 1;
@@ -209,6 +216,11 @@ struct PipelineConfig {
         if (d.has_support) support = d.support;
         if (d.has_min_cells) min_cells = d.min_cells;
         if (d.has_joint_min_imo_cells) joint_min_imo_cells = d.joint_min_imo_cells;
+        if (d.has_foe_min_median_grad_t) foe_min_median_grad_t = d.foe_min_median_grad_t;
+        if (d.has_gate_max_dist_px) gate_max_dist_px = d.gate_max_dist_px;
+        if (d.has_track_instant_events) track_instant_events = d.track_instant_events;
+        if (d.has_track_max_dist_px) track_max_dist_px = d.track_max_dist_px;
+        if (d.has_merge_gap_cells) merge_gap_cells = d.merge_gap_cells;
         if (d.has_threads) threads = std::max(1, d.threads);
         if (d.has_auto_lag) auto_lag = d.auto_lag;
         if (d.has_auto_gyro_bias_online) auto_gyro_bias_online = d.auto_gyro_bias_online;
@@ -277,6 +289,7 @@ public:
         TrackerParams tr_p;
         tr_p.min_hits = cfg_.track_min_hits;
         tr_p.max_age = cfg_.track_max_age;
+        tr_p.max_dist_px = cfg_.track_max_dist_px;
         tr_p.instant_confirm_events = cfg_.track_instant_events;
         tracker_ = DvsSortTracker(tr_p);
 
@@ -298,7 +311,21 @@ public:
     int width() const { return cfg_.sensor.width; }
     int height() const { return cfg_.sensor.height; }
     double lag_s() const { return lag_s_; }
-    void set_lag_s(double lag_s) { lag_s_ = lag_s; online_sync_done_ = true; }
+    void set_lag_s(double lag_s) {
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        lag_s_ = lag_s;
+        online_sync_done_ = true;
+        online_sync_nonblocking_ = false;
+        clear_sync_buffers_locked();
+    }
+    bool is_auto_lag_done() const {
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        return online_sync_done_;
+    }
+    bool is_auto_lag_nonblocking() const {
+        std::lock_guard<std::mutex> lk(ingest_mu_);
+        return online_sync_nonblocking_;
+    }
     bool is_parallel_m1_m2() const { return worker_ != nullptr; }
     const UndistortLUT& lut() const { return lut_; }
     const LagSyncResult& last_lag_sync() const { return last_lag_sync_; }
@@ -361,6 +388,11 @@ public:
         stream_win_start_set_ = false;
         stream_win_start_t_ = 0.0;
         online_sync_done_ = !cfg_.auto_lag_online;
+        online_sync_nonblocking_ = false;
+        online_sync_motion_attempts_ = 0;
+        auto_lag_ready_after_t_ = -std::numeric_limits<double>::infinity();
+        next_auto_lag_retry_t_ = -std::numeric_limits<double>::infinity();
+        clear_sync_buffers_locked();
         online_bias_done_ = !cfg_.auto_gyro_bias_online;
         cfg_.sensor.imu.gyro_bias = initial_gyro_bias_;
         last_gyro_bias_est_ = GyroBiasEstResult{};
@@ -434,11 +466,18 @@ public:
         }
 
         ev_buf_.reserve(ev_buf_.size() + count);
+        const bool track_sync = (cfg_.auto_lag_online && !online_sync_done_ && !cfg_.no_comp && online_bias_done_);
         for (size_t i = 0; i < count; ++i) {
             RawEvent e = events[i];
             if (e.x >= max_x || e.y >= max_y) continue;
             e.p = inv_pol ? (e.p ? 0 : 1) : (e.p ? 1 : 0);
             ev_buf_.push_back(e);
+            if (track_sync && e.t >= auto_lag_ready_after_t_) {
+                sync_ev_buf_.push_back(e);
+            }
+        }
+        if (track_sync) {
+            trim_sync_events_locked();
         }
         if (!stream_win_start_set_ && ev_head_ < ev_buf_.size()) {
             stream_win_start_t_ = ev_buf_[ev_head_].t;
@@ -465,12 +504,18 @@ public:
     template <typename GetTime, typename GetX, typename GetY, typename GetP>
     LagSyncResult run_auto_sync(size_t total_events,
                                 GetTime get_time, GetX get_x, GetY get_y, GetP get_p,
-                                const double* cal_ts, const Vec3* cal_w, size_t n_imu) {
+                                const double* cal_ts, const Vec3* cal_w, size_t n_imu,
+                                bool mark_done = true) {
         LagSyncParams sp;
         sp.use_polarity = cfg_.use_polarity;
         sp.prior_lag_s = cfg_.sensor.imu.nominal_lag_s;
         sp.W = cfg_.sensor.width;
         sp.H = cfg_.sensor.height;
+        // Skalowanie progu liczby zdarzeń Auto-Sync z powierzchnią matrycy (VGA 640x480 -> dokładnie 4000; GenX320 320x320 -> ~1333)
+        const double area_ratio = (static_cast<double>(sp.W) * static_cast<double>(sp.H)) / (640.0 * 480.0);
+        if (area_ratio < 0.99) {
+            sp.min_events_per_win = std::max<size_t>(1000, static_cast<size_t>(std::llround(4000.0 * area_ratio)));
+        }
 
         last_lag_sync_ = estimate_imu_lag(
             total_events, get_time, get_x, get_y, get_p,
@@ -480,19 +525,38 @@ public:
             sp
         );
         lag_s_ = last_lag_sync_.lag_s;
-        online_sync_done_ = true;
+        if (mark_done) {
+            std::lock_guard<std::mutex> lk(ingest_mu_);
+            online_sync_done_ = true;
+            online_sync_nonblocking_ = false;
+            clear_sync_buffers_locked();
+        }
         return last_lag_sync_;
     }
 
     // Uruchamia Auto-Sync MAP-CMax na aktualnie zgromadzonych buforach strumieniowych (np. rozruch RPi 5)
-    LagSyncResult run_auto_sync_from_buffers() {
+    LagSyncResult run_auto_sync_from_buffers(
+        double min_event_t = -std::numeric_limits<double>::infinity(),
+        bool mark_done = true
+    ) {
         std::vector<RawEvent> ev_snap;
         std::vector<double> imu_t_snap;
         std::vector<Vec3> imu_w_snap;
         {
             std::lock_guard<std::mutex> lk(ingest_mu_);
-            if (ev_head_ < ev_buf_.size()) {
-                ev_snap.assign(ev_buf_.begin() + static_cast<std::ptrdiff_t>(ev_head_), ev_buf_.end());
+            if (sync_ev_head_ < sync_ev_buf_.size()) {
+                auto it = std::lower_bound(
+                    sync_ev_buf_.begin() + static_cast<std::ptrdiff_t>(sync_ev_head_),
+                    sync_ev_buf_.end(),
+                    min_event_t,
+                    [](const RawEvent& e, double val) { return e.t < val; }
+                );
+                ev_snap.assign(it, sync_ev_buf_.end());
+            } else if (ev_head_ < ev_buf_.size()) {
+                size_t start_idx = std::max(ev_head_, find_ev_lower_locked(min_event_t));
+                if (start_idx < ev_buf_.size()) {
+                    ev_snap.assign(ev_buf_.begin() + static_cast<std::ptrdiff_t>(start_idx), ev_buf_.end());
+                }
             }
             imu_t_snap = imu_ts_;
             imu_w_snap = imu_cal_w_;
@@ -503,7 +567,8 @@ public:
             [&](size_t i) { return static_cast<float>(ev_snap[i].x); },
             [&](size_t i) { return static_cast<float>(ev_snap[i].y); },
             [&](size_t i) { return ev_snap[i].p; },
-            imu_t_snap.data(), imu_w_snap.data(), imu_t_snap.size()
+            imu_t_snap.data(), imu_w_snap.data(), imu_t_snap.size(),
+            mark_done
         );
     }
 
@@ -526,22 +591,87 @@ public:
             }
         }
 
-        // Opcjonalna jednorazowa auto-kalibracja opóźnienia na starcie strumienia LIVE
-        if (cfg_.auto_lag_online && !online_sync_done_ && !cfg_.no_comp) {
-            bool ready_for_sync = false;
+        // Opcjonalna jednorazowa auto-kalibracja opóźnienia na starcie strumienia LIVE.
+        // Po kalibracji gyro_bias liczy horyzont dopiero od świeżych zdarzeń (>= auto_lag_ready_after_t_),
+        // a przy low_excitation (robot stoi lub jedzie prosto) przechodzi w tryb nieblokujący i ponawia
+        // próbę automatycznie po pierwszym wyraźnym obrocie (||omega|| >= auto_lag_retry_min_omega).
+        if (cfg_.auto_lag_online && !cfg_.no_comp) {
+            bool need_check = false;
+            bool trigger_sync = false;
+            bool blocking_wait = false;
+            double t_now_ev = 0.0;
+            double min_sync_t = -std::numeric_limits<double>::infinity();
             {
                 std::lock_guard<std::mutex> lk(ingest_mu_);
-                if (ev_head_ + 4000 < ev_buf_.size() && imu_ts_.size() >= 20) {
-                    double span = ev_buf_.back().t - ev_buf_[ev_head_].t;
-                    if (span >= cfg_.auto_lag_warmup_s) {
-                        ready_for_sync = true;
+                need_check = !online_sync_done_;
+                if (need_check) {
+                    min_sync_t = auto_lag_ready_after_t_;
+                    blocking_wait = !online_sync_nonblocking_;
+                    // Preferuj rolling sync_ev_buf_ (aktywny podczas nonblocking), fallback do ev_buf_
+                    const std::vector<RawEvent>& src_buf =
+                        (sync_ev_head_ < sync_ev_buf_.size()) ? sync_ev_buf_ : ev_buf_;
+                    const size_t src_head =
+                        (sync_ev_head_ < sync_ev_buf_.size()) ? sync_ev_head_ : ev_head_;
+                    if (src_head < src_buf.size() && imu_ts_.size() >= 20) {
+                        auto it_start = std::lower_bound(
+                            src_buf.begin() + static_cast<std::ptrdiff_t>(src_head),
+                            src_buf.end(),
+                            min_sync_t,
+                            [](const RawEvent& e, double val) { return e.t < val; }
+                        );
+                        size_t avail_sync = static_cast<size_t>(std::distance(it_start, src_buf.end()));
+                        if (avail_sync >= 4000) {
+                            t_now_ev = src_buf.back().t;
+                            double span = t_now_ev - it_start->t;
+                            if (!online_sync_nonblocking_) {
+                                if (span >= cfg_.auto_lag_warmup_s) {
+                                    trigger_sync = true;
+                                }
+                            } else if (t_now_ev >= next_auto_lag_retry_t_ &&
+                                       span >= std::min(0.4, cfg_.auto_lag_warmup_s)) {
+                                double max_w = 0.0;
+                                const double t_lo = it_start->t;
+                                for (size_t i = 0; i < imu_ts_.size(); ++i) {
+                                    if (imu_ts_[i] >= t_lo) {
+                                        max_w = std::max(max_w, imu_cal_w_[i].norm());
+                                    }
+                                }
+                                if (max_w >= cfg_.auto_lag_retry_min_omega) {
+                                    trigger_sync = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if (ready_for_sync) {
-                run_auto_sync_from_buffers();
-            } else {
-                return false;
+            if (need_check) {
+                if (trigger_sync) {
+                    LagSyncResult sr = run_auto_sync_from_buffers(min_sync_t, false);
+                    std::lock_guard<std::mutex> lk(ingest_mu_);
+                    if (sr.valid) {
+                        online_sync_done_ = true;
+                        online_sync_nonblocking_ = false;
+                        clear_sync_buffers_locked();
+                    } else if (sr.reason == "low_excitation") {
+                        // Brak rotacji: nie blokujemy pracy robota, czekamy na przyszły manewr obrotowy
+                        online_sync_done_ = false;
+                        online_sync_nonblocking_ = true;
+                        next_auto_lag_retry_t_ = t_now_ev + cfg_.auto_lag_retry_interval_s;
+                    } else {
+                        ++online_sync_motion_attempts_;
+                        if (online_sync_motion_attempts_ >= std::max(1, cfg_.auto_lag_max_retries)) {
+                            online_sync_done_ = true;
+                            online_sync_nonblocking_ = false;
+                            clear_sync_buffers_locked();
+                        } else {
+                            online_sync_done_ = false;
+                            online_sync_nonblocking_ = true;
+                            next_auto_lag_retry_t_ = t_now_ev + cfg_.auto_lag_retry_interval_s;
+                        }
+                    }
+                } else if (blocking_wait) {
+                    return false;
+                }
             }
         }
 
@@ -603,9 +733,10 @@ public:
 
             if (!ready) return false;
 
-            // Sprawdź, czy próbki IMU pokrywają koniec okna (z bezpiecznym limitem oczekiwania przeciw zakleszczeniu)
+            // Sprawdź, czy próbki IMU pokrywają koniec okna (rotcomp.hpp próbkuje IMU w chwili t_ev + lag_s_!).
+            // max(t_end_win, t_end_win + lag_s_) zapewnia interpolację dla lag_s_ > 0 bez dokładania zbędnej latencji dla lag_s_ <= 0.
             if (!cfg_.no_comp && !imu_ts_.empty()) {
-                double need_imu_t = t_end_win - lag_s_;
+                double need_imu_t = std::max(t_end_win, t_end_win + lag_s_);
                 if (imu_ts_.back() < need_imu_t && (t_newest_ev - t_end_win) < cfg_.imu_wait_grace_s) {
                     return false; // Poczekaj jeszcze chwilę na paczkę IMU z magistrali I2C/SPI
                 }
@@ -793,6 +924,7 @@ public:
         FoeEstimate par_foe1;
         FoeEstParams foe_params;
         foe_params.irls_iters = cfg_.irls_iters;
+        foe_params.min_median_grad_t = cfg_.foe_min_median_grad_t;
 
         auto run_foe_pass1_and_zupt = [&]() {
             bool imu_stat = (n_imu > 0 && raw_acc != nullptr)
@@ -848,6 +980,7 @@ public:
             nf_params.min_speed = cfg_.epipolar_min_speed;
             nf_params.min_viol_frac = cfg_.nf_min_viol_frac;
             nf_params.max_mean_dot = cfg_.nf_max_mean_dot;
+            nf_params.gate_max_dist_px = cfg_.gate_max_dist_px;
             nf_params.adaptive_thresholds = cfg_.use_adaptive_nf;
             nf_params.enabled = true;
 
@@ -1030,7 +1163,41 @@ private:
         bias_init_raw_acc_.shrink_to_fit();
     }
 
+    void clear_sync_buffers_locked() {
+        sync_ev_buf_.clear();
+        sync_ev_buf_.shrink_to_fit();
+        sync_ev_head_ = 0;
+    }
+
+    void trim_sync_events_locked() {
+        if (sync_ev_head_ >= sync_ev_buf_.size()) {
+            sync_ev_buf_.clear();
+            sync_ev_head_ = 0;
+            return;
+        }
+        const double horizon = std::max(1.2, cfg_.auto_lag_warmup_s + 0.25);
+        const double cutoff = sync_ev_buf_.back().t - horizon;
+        if (sync_ev_buf_[sync_ev_head_].t < cutoff) {
+            auto it = std::lower_bound(
+                sync_ev_buf_.begin() + static_cast<std::ptrdiff_t>(sync_ev_head_),
+                sync_ev_buf_.end(),
+                cutoff,
+                [](const RawEvent& e, double val) { return e.t < val; }
+            );
+            sync_ev_head_ = static_cast<size_t>(std::distance(sync_ev_buf_.begin(), it));
+        }
+        constexpr size_t MAX_SYNC_EV = 120000;
+        if (sync_ev_buf_.size() - sync_ev_head_ > MAX_SYNC_EV) {
+            sync_ev_head_ = sync_ev_buf_.size() - MAX_SYNC_EV;
+        }
+        if (sync_ev_head_ >= 32768 || sync_ev_head_ * 2 >= sync_ev_buf_.size()) {
+            sync_ev_buf_.erase(sync_ev_buf_.begin(), sync_ev_buf_.begin() + static_cast<std::ptrdiff_t>(sync_ev_head_));
+            sync_ev_head_ = 0;
+        }
+    }
+
     void finalize_online_gyro_bias_locked() {
+        const double t_bias_end = bias_init_ts_.empty() ? 0.0 : bias_init_ts_.back();
         GyroBiasEstParams bp;
         bp.window_s = cfg_.auto_gyro_bias_window_s;
         bp.min_samples = cfg_.auto_gyro_bias_min_samples;
@@ -1052,12 +1219,42 @@ private:
         // Zawsze zamykamy fazę startową po upływie okna, aby ruch przy rozruchu nigdy nie zablokował potoku
         online_bias_done_ = true;
         clear_bias_init_buffers_locked();
+        // Zapobiegaj kolizji z auto_lag_online: okno rozgrzewki Auto-Sync zaczyna się dopiero PO estymacji biasu
+        auto_lag_ready_after_t_ = t_bias_end;
+        clear_sync_buffers_locked();
+        // Oczyść stary backlog zdarzeń z fazy statycznego rozruchu (t < t_bias_end), aby nie przetwarzać starego ogona
+        if (cfg_.auto_gyro_bias_flush_events && ev_head_ < ev_buf_.size()) {
+            size_t new_head = find_ev_lower_locked(t_bias_end);
+            if (new_head > ev_head_) {
+                ev_head_ = new_head;
+                compact_events_locked(true);
+                if (ev_head_ < ev_buf_.size()) {
+                    stream_win_start_t_ = ev_buf_[ev_head_].t;
+                    stream_win_start_set_ = true;
+                } else {
+                    stream_win_start_set_ = false;
+                }
+            }
+        }
+        // Jeśli zostały już świeże zdarzenia >= t_bias_end i włączono auto_lag_online, przenieś je do sync_ev_buf_
+        if (cfg_.auto_lag_online && !online_sync_done_ && !cfg_.no_comp && ev_head_ < ev_buf_.size()) {
+            size_t start_sync = std::max(ev_head_, find_ev_lower_locked(auto_lag_ready_after_t_));
+            if (start_sync < ev_buf_.size()) {
+                sync_ev_buf_.assign(ev_buf_.begin() + static_cast<std::ptrdiff_t>(start_sync), ev_buf_.end());
+                sync_ev_head_ = 0;
+                trim_sync_events_locked();
+            }
+        }
     }
 
     PipelineConfig cfg_;
     Vec3 initial_gyro_bias_{0.0, 0.0, 0.0};
     double lag_s_ = LAG_CONST_S;
     bool online_sync_done_ = true;
+    bool online_sync_nonblocking_ = false;
+    int online_sync_motion_attempts_ = 0;
+    double auto_lag_ready_after_t_ = -std::numeric_limits<double>::infinity();
+    double next_auto_lag_retry_t_ = -std::numeric_limits<double>::infinity();
     bool online_bias_done_ = true;
     LagSyncResult last_lag_sync_;
     GyroBiasEstResult last_gyro_bias_est_;
@@ -1078,6 +1275,8 @@ private:
     mutable std::mutex ingest_mu_;
     std::vector<RawEvent> ev_buf_;
     size_t ev_head_ = 0;
+    std::vector<RawEvent> sync_ev_buf_;
+    size_t sync_ev_head_ = 0;
     std::vector<double> imu_ts_;
     std::vector<Vec3> imu_cal_w_;
     std::vector<Vec3> imu_raw_acc_;

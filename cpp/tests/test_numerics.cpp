@@ -1533,7 +1533,16 @@ void test_auto_gyro_bias_static_startup() {
     assert(std::abs(got.x - true_bias.x) < 1e-3);
     assert(std::abs(got.y - true_bias.y) < 1e-3);
     assert(std::abs(got.z - true_bias.z) < 1e-3);
+    // Stare statyczne zdarzenia zebrane w fazie rozruchu (< 10.6 s) muszą zostać wyczyszczone (brak backlogu!)
+    assert(pipe.buffered_events() == 0);
+    // Dopiero świeże zdarzenia po kalibracji (t >= 10.61 s) dają okno w czasie rzeczywistym
+    std::vector<RawEvent> fresh_ev;
+    for (int k = 0; k < 400; ++k) {
+        fresh_ev.push_back(RawEvent{10.61 + k * 0.00015, static_cast<uint16_t>(80 + (k % 120)), static_cast<uint16_t>(100 + (k % 80)), 1});
+    }
+    pipe.push_events(fresh_ev.data(), fresh_ev.size());
     assert(pipe.try_pop_window(out));
+    assert(out.tc >= 10.61);
     assert(out.imu_stationary); // Po odjęciu prawdziwego biasu żyroskop w spoczynku daje ~0 rad/s!
 
     // 5. Rozruch w ruchu NIE może zablokować potoku (bezpieczny fallback do biasu z konfiguracji)
@@ -1708,6 +1717,228 @@ void test_translation_observability_gate_w3() {
               << " (<0.35 -> odrzucone), flat_gn=" << f_flat.median_grad_t << " (<0.015 -> odrzucone) OK\n";
 }
 
+void test_imu_wait_lag_sign_live() {
+    std::cout << "[30/32] Test znaku lag_s w strażniku IMU strumienia LIVE (lag>0 vs lag<0)... ";
+    PipelineConfig cfg;
+    std::string err;
+    assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err));
+    cfg.apply_sensor_defaults();
+    cfg.auto_lag = false;
+    cfg.auto_lag_online = false;
+    cfg.auto_gyro_bias_online = false;
+    cfg.slice_mode = SliceMode::Fixed;
+    cfg.window_s = 0.040;
+    cfg.step_s = 0.040;
+    cfg.n_min = 200;
+    cfg.imu_wait_grace_s = 0.050;
+    cfg.threads = 1;
+
+    // 1. Przypadek lag_s = +25 ms: rotcomp.hpp próbkuje IMU w t_ev + 0.025 s -> strażnik MUSI czekać do t_end + 0.025!
+    cfg.lag_s = 0.025;
+    ImoPipeline pipe_pos(cfg);
+    std::vector<RawEvent> evs;
+    for (int k = 0; k < 320; ++k) {
+        evs.push_back(RawEvent{1.000 + k * 0.00014, static_cast<uint16_t>(60 + (k % 120)), static_cast<uint16_t>(60 + (k % 120)), 1});
+    }
+    // t_end_win = 1.040, t_newest_ev ≈ 1.0447 (diff 4.7 ms < grace 50 ms)
+    pipe_pos.push_events(evs.data(), evs.size());
+    for (int i = 0; i <= 25; ++i) {
+        pipe_pos.push_imu(ImuSample{1.000 + i * 0.002, Vec3{0.0, 0.0, 0.5}, Vec3{0.0, 0.0, 9.81}}); // do 1.050 (< 1.065!)
+    }
+    PipelineOutput out;
+    // W starym kodzie (t_end - lag = 1.015) okno wyskakiwało błędnie za wcześnie! Teraz musi poczekać.
+    assert(!pipe_pos.try_pop_window(out));
+
+    // Dołożenie IMU do 1.068 (>= t_end_win + 0.025 = 1.065): okno natychmiast się przetwarza
+    for (int i = 26; i <= 34; ++i) {
+        pipe_pos.push_imu(ImuSample{1.000 + i * 0.002, Vec3{0.0, 0.0, 0.5}, Vec3{0.0, 0.0, 9.81}});
+    }
+    assert(pipe_pos.try_pop_window(out));
+    assert(std::abs(out.tc - 1.020) < 1e-3);
+
+    // 2. Przypadek lag_s = -25 ms (jak EVIMO2): strażnik potrzebuje tylko t_end_win (1.040), ZERO zbędnego czekania!
+    cfg.lag_s = -0.025;
+    ImoPipeline pipe_neg(cfg);
+    pipe_neg.push_events(evs.data(), evs.size());
+    for (int i = 0; i <= 21; ++i) {
+        pipe_neg.push_imu(ImuSample{1.000 + i * 0.002, Vec3{0.0, 0.0, 0.5}, Vec3{0.0, 0.0, 9.81}}); // do 1.042 (>= 1.040, < 1.065)
+    }
+    // W starym kodzie (t_end - (-0.025) = 1.065) czekałoby zbędne 25 ms! Teraz wyskakuje od razu.
+    assert(pipe_neg.try_pop_window(out));
+    assert(std::abs(out.tc - 1.020) < 1e-3);
+
+    std::cout << "lag=+25ms (waits->pops OK), lag=-25ms (zero extra wait OK)\n";
+}
+
+void test_live_startup_bias_and_auto_lag_no_collision() {
+    std::cout << "[31/32] Test rozruchu LIVE (auto_gyro_bias + auto_lag + retry po wzbudzeniu)... ";
+    PipelineConfig cfg;
+    std::string err;
+    assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err));
+    cfg.apply_sensor_defaults();
+    cfg.auto_gyro_bias_online = true;
+    cfg.auto_gyro_bias_window_s = 0.5;
+    cfg.auto_gyro_bias_flush_events = true;
+    cfg.auto_lag_online = true;
+    cfg.auto_lag_warmup_s = 0.5;
+    cfg.auto_lag_retry_interval_s = 0.4;
+    cfg.auto_lag_retry_min_omega = 0.4;
+    cfg.sensor.imu.nominal_lag_s = 0.0;
+    cfg.lag_s = 0.0;
+    cfg.slice_mode = SliceMode::Fixed;
+    cfg.window_s = 0.040;
+    cfg.step_s = 0.040;
+    cfg.n_min = 200;
+    cfg.threads = 1;
+
+    ImoPipeline pipe(cfg);
+    const Vec3 true_bias{-0.025, 0.014, 0.019};
+    const double d_true = 0.018; // +18 ms opóźnienia IMU względem DVS
+    const auto& intr = cfg.sensor.intrinsics;
+    const int W = cfg.sensor.width;
+    const int H = cfg.sensor.height;
+
+    // Faza 1 [0.0 .. 0.52 s]: spoczynek startowy (zbieranie gyro_bias + zdarzenia statyczne)
+    for (int i = 0; i <= 260; ++i) {
+        double t = i * 0.002;
+        pipe.push_imu(ImuSample{t, Vec3{true_bias.x + 0.002 * std::sin(0.9 * i), true_bias.y, true_bias.z}, Vec3{0.0, 0.0, 9.81}});
+    }
+    std::vector<RawEvent> boot_evs;
+    for (int k = 0; k < 5000; ++k) {
+        boot_evs.push_back(RawEvent{k * 0.0001, static_cast<uint16_t>(40 + (k % 240)), static_cast<uint16_t>(40 + ((k * 7) % 240)), 1});
+    }
+    pipe.push_events(boot_evs.data(), boot_evs.size());
+    // Ponieważ IMU doszedł już do 0.52 s, bias powinien się zamknąć i wyczyścić stare zdarzenia < 0.50 s
+    assert(pipe.is_gyro_bias_calibrated());
+    assert(pipe.last_gyro_bias_est().valid);
+    assert(std::abs(pipe.gyro_bias().x - true_bias.x) < 1e-3);
+    assert(!pipe.is_auto_lag_done()); // Auto-Sync NIE mógł odpalić się na statycznym bootcie!
+
+    // Faza 2 [0.52 .. 1.12 s]: robot dalej stoi w miejscu -> Auto-Sync widzi low_excitation i przechodzi w tryb NIEBLOKUJĄCY
+    for (int i = 261; i <= 560; ++i) {
+        double t = i * 0.002;
+        pipe.push_imu(ImuSample{t, Vec3{true_bias.x, true_bias.y, true_bias.z}, Vec3{0.0, 0.0, 9.81}});
+    }
+    std::vector<RawEvent> still_evs;
+    for (int k = 0; k < 6000; ++k) {
+        still_evs.push_back(RawEvent{0.52 + k * 0.0001, static_cast<uint16_t>(40 + (k % 240)), static_cast<uint16_t>(40 + ((k * 13) % 240)), 1});
+    }
+    pipe.push_events(still_evs.data(), still_evs.size());
+    PipelineOutput out;
+    int popped_still = 0;
+    while (pipe.try_pop_window(out)) ++popped_still;
+    assert(popped_still > 0);              // Tryb nieblokujący: potok przetwarza okna mimo braku rotacji!
+    assert(!pipe.is_auto_lag_done());      // Nadal czeka na przyszły manewr obrotowy (nie poddał się na stałe!)
+    assert(pipe.is_auto_lag_nonblocking());
+
+    // Faza 3 [1.12 .. 2.72 s]: robot zaczyna szybki oscylacyjny obrót Y (jak w [16/16])
+    // z prawdziwym opóźnieniem IMU d_true = +18 ms!
+    const double A = 1.8;
+    const double w_freq = 2.0 * M_PI * 1.0;
+    auto theta_y = [&](double t) -> double {
+        if (t <= 1.12) return 0.0;
+        double tau = t - 1.12;
+        return (A / w_freq) * (1.0 - std::cos(w_freq * tau));
+    };
+    auto omega_y = [&](double t) -> double {
+        if (t <= 1.12) return 0.0;
+        double tau = t - 1.12;
+        return A * std::sin(w_freq * tau);
+    };
+
+    // Tekstura 10x12 punktów 3D w polu widzenia GenX320 (320x320)
+    std::vector<double> bx0, by0;
+    std::vector<uint8_t> pol0;
+    for (int iu = 0; iu < 10; ++iu) {
+        double u = -0.38 + iu * (0.76 / 9.0);
+        for (int iv = 0; iv < 12; ++iv) {
+            double v = -0.34 + iv * (0.68 / 11.0);
+            bx0.push_back(u);
+            by0.push_back(v);
+            pol0.push_back(((iu * 12 + iv) % 2 == 0) ? 1 : 0);
+        }
+    }
+
+    // Podajemy strumień w paczkach po 40 ms (jak realny MIPI + IMU) i wywołujemy try_pop_window na bieżąco!
+    for (int chunk = 0; chunk < 40; ++chunk) {
+        double t0 = 1.12 + chunk * 0.040;
+        // Próbki IMU (500 Hz) z prawdziwym lagiem d_true: w chwili t_imu czytamy prędkość z (t_imu - d_true)
+        for (int s = 1; s <= 20; ++s) {
+            double ti = t0 + s * 0.002;
+            double wy = omega_y(ti - d_true);
+            pipe.push_imu(ImuSample{ti, Vec3{true_bias.x, true_bias.y + wy, true_bias.z}, Vec3{0.0, 0.0, 9.81}});
+        }
+        // Zdarzenia z obrotu kamery wokół osi Y (500 Hz x 120 pkt = 60k ev/s)
+        std::vector<RawEvent> chunk_evs;
+        chunk_evs.reserve(2400);
+        for (int m = 0; m < 20; ++m) {
+            double te = t0 + m * 0.002;
+            double th = theta_y(te);
+            double c = std::cos(-th), sn = std::sin(-th);
+            for (size_t k = 0; k < bx0.size(); ++k) {
+                double xc = c * bx0[k] + sn;
+                double zc = -sn * bx0[k] + c;
+                int px = static_cast<int>(std::lround(intr.fx * (xc / zc) + intr.cx));
+                int py = static_cast<int>(std::lround(intr.fy * (by0[k] / zc) + intr.cy));
+                if (px >= 2 && px < W - 2 && py >= 2 && py < H - 2) {
+                    chunk_evs.push_back(RawEvent{te, static_cast<uint16_t>(px), static_cast<uint16_t>(py), pol0[k]});
+                }
+            }
+        }
+        pipe.push_events(chunk_evs.data(), chunk_evs.size());
+        while (pipe.try_pop_window(out)) {}
+    }
+
+    assert(pipe.is_auto_lag_done());
+    assert(pipe.last_lag_sync().valid);
+    assert(std::abs(pipe.lag_s() - d_true) < 0.004);
+    std::cout << "bias OK + nonblocking still OK + post-turn Auto-Sync d="
+              << (pipe.lag_s() * 1e3) << "ms (true +18.0ms) OK\n";
+}
+
+void test_genx320_scaled_thresholds() {
+    std::cout << "[32/32] Test przeskalowanych progów GenX320 (320x320) w config.hpp i ImoPipeline... ";
+    SensorConfig gx_json;
+    std::string err;
+    assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", gx_json, &err));
+    const auto& d = gx_json.pipeline_defaults;
+    assert(d.has_blur && d.blur == 2);
+    assert(d.has_merge_gap_cells && d.merge_gap_cells == 1);
+    assert(d.has_track_instant_events && d.track_instant_events == 1200);
+    assert(d.has_track_max_dist_px && std::abs(d.track_max_dist_px - 24.0) < 1e-9);
+    assert(d.has_gate_max_dist_px && std::abs(d.gate_max_dist_px - 18.0) < 1e-9);
+    assert(d.has_foe_min_median_grad_t && std::abs(d.foe_min_median_grad_t - 0.015) < 1e-9);
+
+    SensorConfig gx_def = SensorConfig::genx320_default();
+    assert(gx_def.pipeline_defaults.blur == 2);
+    assert(gx_def.pipeline_defaults.merge_gap_cells == 1);
+    assert(gx_def.pipeline_defaults.track_instant_events == 1200);
+    assert(std::abs(gx_def.pipeline_defaults.track_max_dist_px - 24.0) < 1e-9);
+    assert(std::abs(gx_def.pipeline_defaults.gate_max_dist_px - 18.0) < 1e-9);
+
+    PipelineConfig pcfg;
+    pcfg.sensor = gx_json;
+    pcfg.apply_sensor_defaults();
+    assert(pcfg.blur == 2);
+    assert(pcfg.merge_gap_cells == 1);
+    assert(pcfg.track_instant_events == 1200);
+    assert(std::abs(pcfg.track_max_dist_px - 24.0) < 1e-9);
+    assert(std::abs(pcfg.gate_max_dist_px - 18.0) < 1e-9);
+    assert(std::abs(pcfg.foe_min_median_grad_t - 0.015) < 1e-9);
+
+    // Weryfikacja, że EVIMO2 VGA (640x480) zachowało w 100% niezmienione zamrożone progi!
+    PipelineConfig ev_pcfg;
+    assert(load_sensor_config_json("configs/evimo2_prophesee_gen3.json", ev_pcfg.sensor, &err));
+    ev_pcfg.apply_sensor_defaults();
+    assert(ev_pcfg.blur == 3);
+    assert(ev_pcfg.merge_gap_cells == 2);
+    assert(ev_pcfg.track_instant_events == 3500);
+    assert(std::abs(ev_pcfg.track_max_dist_px - 48.0) < 1e-9);
+    assert(std::abs(ev_pcfg.gate_max_dist_px - 36.0) < 1e-9);
+
+    std::cout << "GenX320(blur=2, merge=1, inst=1200, dist=24/18px) + EVIMO2 unchanged OK\n";
+}
+
 int main(int argc, char** argv) {
     std::cout << "============================================================\n";
     std::cout << "      TESTY JEDNOSTKOWE I WALIDACJA NUMERYCZNA C++ (EVIMO2) \n";
@@ -1744,6 +1975,9 @@ int main(int argc, char** argv) {
     test_auto_gyro_bias_static_startup();
     test_visual_inertial_zupt_constant_velocity();
     test_translation_observability_gate_w3();
+    test_imu_wait_lag_sign_live();
+    test_live_startup_bias_and_auto_lag_no_collision();
+    test_genx320_scaled_thresholds();
 
     std::cout << "============================================================\n";
     std::cout << "           WSZYSTKIE TESTY ZAKOŃCZONE SUKCESEM!             \n";

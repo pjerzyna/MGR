@@ -11,7 +11,7 @@ Pliki w katalogu `data/` pochodzą z rzeczywistego nagrania z datasetu **EVIMO2*
 * **Szerokość okna:** $W = 40.0\text{ ms}$ ($[1.413333; 1.453333]\text{ s}$)
 * **Liczba zdarzeń w oknie:** 233 144
 * **Liczba próbek IMU:** 205 (przedział $\pm 100\text{ ms}$ wokół okna)
-* **Kalibracja:** $R_{IMU \to CAM} = \text{diag}(-1, -1, 1)$, $\mathbf{b} = (-0.0295, 0.0154, 0.0180)\text{ rad/s}$, opóźnienie $d = -15.7\text{ ms}$
+* **Kalibracja próbki referencyjnej (`data/`):** $R_{IMU \to CAM} = \text{diag}(-1, -1, 1)$, $\mathbf{b} = (-0.0295, 0.0154, 0.0180)\text{ rad/s}$, opóźnienie $d = -15.7\text{ ms}$ *(zamrożony zrzut z pojedynczego okna do testu parytetu; domyślne stałe produkcyjne DEV-10 w potoku to $\mathbf{b} = (-0.0300, 0.0153, 0.0185)\text{ rad/s}$ i $d_0 = -19.3\text{ ms}$)*
 
 Dane te wygenerowano automatycznie za pomocą skryptu:
 ```bash
@@ -43,4 +43,4 @@ python python/scripts/export_cpp_reference.py
 cd cpp
 make test
 ```
-Test weryfikuje zgodność każdego etapu obliczeń z dokładnością do $10^{-6}$ (dla algebry $SO(3)$ błąd wynosi poniżej $10^{-15}$).
+Zestaw **32 testów jednostkowych C++17** (`test_numerics`) weryfikuje zgodność każdego etapu obliczeń z dokładnością do $10^{-6}$ (dla algebry $SO(3)$ błąd wynosi poniżej $10^{-15}$), a także niezależne testy fizyczne (`IMU-CMC`, `Visual-Inertial ZUPT`, bramka `W3`), bezpieczeństwo strumieniowe live (`ImoPipeline`: znak lag-wait, rozruch `auto_gyro_bias` + `auto_lag`) oraz skalowane progi pod docelowy sensor GenX320 (`320×320`).

@@ -1290,10 +1290,79 @@ def detect_imo_v2(
     zupt_visual_override = False
     if v_cam_override is not None:
         v_dir = np.asarray(v_cam_override, dtype=np.float64)
+        v_spd = float(np.linalg.norm(v_dir))
+        v_valid = v_spd >= 0.05
+        bg_orc = BackgroundFlowStats()
+        if v_valid and adaptive_thresholds and has_ts:
+            # Uczciwa statystyka tła dla 1:1 wariantu Oracle + AdaptNF (ciasna niepewność FOE = 5 deg z Vicona)
+            v_u = v_dir / v_spd
+            surfs_o = []
+            if pts is not None:
+                if pts[0] is not None:
+                    surfs_o.append(pts[0])
+                if pts[1] is not None:
+                    surfs_o.append(pts[1])
+            elif ts_res is not None:
+                surfs_o.append(ts_res)
+            fx_o, fy_o = float(intr["fx"]), float(intr["fy"])
+            cx_o, cy_o = float(intr["cx"]), float(intr["cy"])
+            x_l, y_l, nx_l, ny_l = [], [], [], []
+            for T_s, V_s in surfs_o:
+                smp = _extract_nf_samples(T_s, V_s, stride=4, min_grad_t=0.0125, use_sobel_planarity=True, max_curv_ratio=0.5)
+                if smp is not None:
+                    gx_s, gy_s, nxs, nys, _ = smp
+                    x_l.append((2.0 * gx_s + 0.5 - cx_o) / fx_o)
+                    y_l.append((2.0 * gy_s + 0.5 - cy_o) / fy_o)
+                    nx_l.append(nxs)
+                    ny_l.append(nys)
+            if x_l:
+                xn_o = np.concatenate(x_l)
+                yn_o = np.concatenate(y_l)
+                nx_o = np.concatenate(nx_l)
+                ny_o = np.concatenate(ny_l)
+                ud = fx_o * (-v_u[0] + xn_o * v_u[2])
+                vd = fy_o * (-v_u[1] + yn_o * v_u[2])
+                en = np.hypot(ud, vd)
+                ok_e = en > 1e-7
+                if np.any(ok_e):
+                    xn_o, yn_o, nx_o, ny_o = xn_o[ok_e], yn_o[ok_e], nx_o[ok_e], ny_o[ok_e]
+                    ux_o, uy_o = ud[ok_e] / en[ok_e], vd[ok_e] / en[ok_e]
+                    dots_o = nx_o * ux_o + ny_o * uy_o
+                    sin_dfoe_o = math.sin(math.radians(5.0))
+                    r_inv_o = 1.0 / np.sqrt(xn_o * xn_o + yn_o * yn_o + 1.0)
+                    rx_o, ry_o, rz_o = xn_o * r_inv_o, yn_o * r_inv_o, r_inv_o
+                    cx_v = ry_o * v_u[2] - rz_o * v_u[1]
+                    cy_v = rz_o * v_u[0] - rx_o * v_u[2]
+                    cz_v = rx_o * v_u[1] - ry_o * v_u[0]
+                    sin_psi_o = np.sqrt(cx_v * cx_v + cy_v * cy_v + cz_v * cz_v)
+                    sin_dphi_o = np.minimum(1.0, sin_dfoe_o / np.maximum(sin_psi_o, 1e-6))
+                    rel_o = np.sqrt(np.maximum(0.0, 1.0 - sin_dphi_o * sin_dphi_o))
+                    exc_o = np.maximum(0.0, -dots_o - 0.25)
+                    rw_o = 1.0 / (1.0 + (exc_o / 0.35) ** 2)
+                    w_eff_o = rw_o * rel_o
+                    w_sum_o = float(np.sum(w_eff_o))
+                    if w_sum_o > 1e-9:
+                        neg_m_o = -np.maximum(0.05, 0.6 * sin_dphi_o)
+                        viol_w_o = float(np.sum(w_eff_o * (dots_o < neg_m_o)))
+                        bg_m_o = dots_o >= -0.25
+                        wm_o = w_eff_o * bg_m_o
+                        wm_sum_o = float(np.sum(wm_o))
+                        mu_bg_o, sig_bg_o = 0.6366, 0.3077
+                        if wm_sum_o > 1e-9:
+                            mu_bg_o = float(np.sum(wm_o * dots_o) / wm_sum_o)
+                            var_bg_o = float(np.sum(wm_o * (dots_o - mu_bg_o) ** 2) / wm_sum_o)
+                            sig_bg_o = math.sqrt(max(var_bg_o, 1e-4))
+                        bg_orc = BackgroundFlowStats(
+                            valid=True,
+                            mu_dot=max(0.45, min(0.78, mu_bg_o)),
+                            sigma_dot=max(0.18, min(0.42, sig_bg_o)),
+                            p_viol=max(0.02, min(0.22, viol_w_o / w_sum_o)),
+                            foe_unc_deg=5.0,
+                        )
         foe = {
             "v_dir": v_dir,
             "v_dir_raw": v_dir,
-            "valid": float(np.linalg.norm(v_dir)) >= 0.05,
+            "valid": v_valid,
             "inlier_frac": 1.0,
             "prior_inlier_frac": 0.0,
             "tile_coverage": 1.0,
@@ -1305,6 +1374,7 @@ def detect_imo_v2(
             "smoothed": False,
             "coasted": False,
             "n_track_rescued": 0,
+            "bg_stats": bg_orc,
             "time_surface": ts_res,
             "polarity_time_surfaces": pts,
         }

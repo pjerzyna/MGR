@@ -57,6 +57,8 @@ struct AppArgs {
     double epipolar_min_speed = 0.05;    // [m/s] (dla trybu oracle)
     double nf_min_viol_frac = 0.12;      // Min. odsetek naruszeń cheiralności (n . u_epi < -0.05) -> IMO
     double nf_max_mean_dot = 0.37;       // Max średni iloczyn n . u_epi dla IMO (tło ma E=2/pi ≈ 0.637)
+    double foe_min_median_grad_t = 0.015;// Min. mediana ||grad T_norm|| (bramka obserwowalności W3)
+    double gate_max_dist_px = 36.0;      // Próg odległości centroidów bramki M3->M2 [px]
     int irls_iters = 2;                  // Liczba iteracji Cauchy-IRLS w estymacji FOE (0 = 1-pass)
     bool use_joint_seg = true;           // Naprzemienny 2. przebieg Joint Segmentation (wykluczanie potwierdzonych IMO)
     int joint_min_imo_cells = 120;       // Próg aktywacji 2. przebiegu Joint Segmentation [komórki 4x4]
@@ -76,6 +78,7 @@ struct AppArgs {
     int track_min_hits = 2;
     int track_max_age = 3;
     int track_instant_events = 3500;
+    double track_max_dist_px = 48.0;
 
     // Wizualizacja (natywny zapis PPM + bezstratny PNG w czystym C++17 STL, zero std::system)
     std::string viz_dir = "";
@@ -105,6 +108,11 @@ static void apply_sensor_defaults_to_args(const SensorConfig& scfg, AppArgs& a) 
     if (d.has_support) a.support = d.support;
     if (d.has_min_cells) a.min_cells = d.min_cells;
     if (d.has_joint_min_imo_cells) a.joint_min_imo_cells = d.joint_min_imo_cells;
+    if (d.has_foe_min_median_grad_t) a.foe_min_median_grad_t = d.foe_min_median_grad_t;
+    if (d.has_gate_max_dist_px) a.gate_max_dist_px = d.gate_max_dist_px;
+    if (d.has_track_instant_events) a.track_instant_events = d.track_instant_events;
+    if (d.has_track_max_dist_px) a.track_max_dist_px = d.track_max_dist_px;
+    if (d.has_merge_gap_cells) a.merge_gap_cells = d.merge_gap_cells;
     if (d.has_threads) a.threads = std::max(1, d.threads);
     if (d.has_auto_lag) a.auto_lag = d.auto_lag;
     if (d.has_use_lut) a.use_lut = d.use_lut;
@@ -433,6 +441,8 @@ int main(int argc, char** argv) {
     pcfg.epipolar_min_speed = a.epipolar_min_speed;
     pcfg.nf_min_viol_frac = a.nf_min_viol_frac;
     pcfg.nf_max_mean_dot = a.nf_max_mean_dot;
+    pcfg.foe_min_median_grad_t = a.foe_min_median_grad_t;
+    pcfg.gate_max_dist_px = a.gate_max_dist_px;
     pcfg.irls_iters = a.irls_iters;
     pcfg.use_joint_seg = a.use_joint_seg;
     pcfg.joint_min_imo_cells = a.joint_min_imo_cells;
@@ -443,6 +453,7 @@ int main(int argc, char** argv) {
     pcfg.track_min_hits = a.track_min_hits;
     pcfg.track_max_age = a.track_max_age;
     pcfg.track_instant_events = a.track_instant_events;
+    pcfg.track_max_dist_px = a.track_max_dist_px;
     pcfg.use_consolidate = a.use_consolidate;
     pcfg.merge_gap_cells = a.merge_gap_cells;
     pcfg.refine_close = a.refine_close;

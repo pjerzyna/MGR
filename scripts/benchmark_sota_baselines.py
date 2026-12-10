@@ -205,14 +205,17 @@ def time_ours_cpp(seq_path: str, mode: str, threads: int, tau: float = 0.3, max_
 
 def benchmark_sequence(seq_tuple, n_wins: int = 10, emsgc_max_events: int = 30000,
                        vcmax_sec8_sigma: float = 5.0, vcmax_sec8_norm: float = 0.35,
-                       use_cache: bool = True) -> dict:
+                       use_cache: bool = True, refresh_ours_imu: bool = False) -> dict:
     seq_name, seq_path, desc, cat, vicon_lag_ms, in_legacy7, is_moving = seq_tuple
     sname = short_name(seq_name)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache_file = CACHE_DIR / f"{sname}_n{n_wins}.json"
-    if use_cache and cache_file.exists():
-        print(f"[{sname}] Loaded from cache: {cache_file.name}", flush=True)
-        return json.loads(cache_file.read_text())
+    cached_prev = None
+    if cache_file.exists():
+        cached_prev = json.loads(cache_file.read_text())
+        if use_cache and not refresh_ours_imu:
+            print(f"[{sname}] Loaded from cache: {cache_file.name}", flush=True)
+            return cached_prev
 
     t_seq_start = time.time()
     print(f"\n==================== {sname} ({cat}: {desc}) ====================", flush=True)
@@ -364,25 +367,27 @@ def benchmark_sequence(seq_tuple, n_wins: int = 10, emsgc_max_events: int = 3000
             for wid, (_idx_sl, sl, _fid) in enumerate(picked_list):
                 f.write(f"{wid} {sl['i0']} {sl['i1']} {sl['t_start']:.9f} {sl['t_end']:.9f}\n")
 
+        reuse_baselines = bool(refresh_ours_imu and cached_prev is not None)
         # ------------------------------------------------------------------
         # 2. VCMax-CMax (4-DoF CMax, 0 IMU, 0 GT)
         # ------------------------------------------------------------------
-        print(f"  [2/4] Running VCMax-CMax (4-DoF, 0 IMU, 0 GT) on {len(picked_list)} windows...", flush=True)
-        vc_cmax_dir = tdp / "vcmax_cmax"
-        subprocess.run([
-            str(VCMAX_BIN), str(sp),
-            "--windows", str(wfile), "--mode", "cmax", "--out", str(vc_cmax_dir),
-            "--sec8-sigma", str(vcmax_sec8_sigma), "--sec8-norm", str(vcmax_sec8_norm),
-        ], check=True, capture_output=True, text=True)
-        vc_cmax_summ = json.loads((vc_cmax_dir / "summary.json").read_text())["windows"]
-        acc_vc_cmax = init_acc()
-        for wid, (_idx_sl, sl, fid) in enumerate(picked_list):
-            excl6, fmask6, raw_imo = get_gt_both(fid)
-            xy = xy_ev[sl["i0"]:sl["i1"]]
-            px = np.clip(xy[:, 0].astype(int), 0, W - 1)
-            py = np.clip(xy[:, 1].astype(int), 0, H - 1)
-            pred = np.fromfile(vc_cmax_dir / f"win_{wid:04d}_pred.bin", dtype=np.uint8) > 0
-            update_acc(acc_vc_cmax, pred, fmask6[py, px], ~excl6[py, px], raw_imo[py, px], ~raw_imo[py, px])
+        if not reuse_baselines:
+            print(f"  [2/4] Running VCMax-CMax (4-DoF, 0 IMU, 0 GT) on {len(picked_list)} windows...", flush=True)
+            vc_cmax_dir = tdp / "vcmax_cmax"
+            subprocess.run([
+                str(VCMAX_BIN), str(sp),
+                "--windows", str(wfile), "--mode", "cmax", "--out", str(vc_cmax_dir),
+                "--sec8-sigma", str(vcmax_sec8_sigma), "--sec8-norm", str(vcmax_sec8_norm),
+            ], check=True, capture_output=True, text=True)
+            vc_cmax_summ = json.loads((vc_cmax_dir / "summary.json").read_text())["windows"]
+            acc_vc_cmax = init_acc()
+            for wid, (_idx_sl, sl, fid) in enumerate(picked_list):
+                excl6, fmask6, raw_imo = get_gt_both(fid)
+                xy = xy_ev[sl["i0"]:sl["i1"]]
+                px = np.clip(xy[:, 0].astype(int), 0, W - 1)
+                py = np.clip(xy[:, 1].astype(int), 0, H - 1)
+                pred = np.fromfile(vc_cmax_dir / f"win_{wid:04d}_pred.bin", dtype=np.uint8) > 0
+                update_acc(acc_vc_cmax, pred, fmask6[py, px], ~excl6[py, px], raw_imo[py, px], ~raw_imo[py, px])
 
         # ------------------------------------------------------------------
         # 3. VCMax-IMU (Calibrated Auto-Sync IMU SO(3), 0 GT depth)
@@ -408,37 +413,35 @@ def benchmark_sequence(seq_tuple, n_wins: int = 10, emsgc_max_events: int = 3000
         # ------------------------------------------------------------------
         # 4. EMSGC Official C++ (unmodified upstream core, sequential)
         # ------------------------------------------------------------------
-        print(f"  [4/4] Running Official EMSGC C++ (max_events={emsgc_max_events}) on {len(picked_list)} windows...", flush=True)
-        emsgc_dir = tdp / "emsgc"
-        res_emsgc = subprocess.run([
-            str(EMSGC_BIN), str(sp),
-            "--windows", str(wfile), "--cfg", str(EMSGC_CFG),
-            "--out", str(emsgc_dir), "--max-events", str(emsgc_max_events),
-        ], check=True, capture_output=True, text=True)
-        for line in res_emsgc.stderr.strip().splitlines():
-            print("    " + line, flush=True)
-        emsgc_summ = json.loads((emsgc_dir / "summary.json").read_text())["windows"]
+        if not reuse_baselines:
+            print(f"  [4/4] Running Official EMSGC C++ (max_events={emsgc_max_events}) on {len(picked_list)} windows...", flush=True)
+            emsgc_dir = tdp / "emsgc"
+            res_emsgc = subprocess.run([
+                str(EMSGC_BIN), str(sp),
+                "--windows", str(wfile), "--cfg", str(EMSGC_CFG),
+                "--out", str(emsgc_dir), "--max-events", str(emsgc_max_events),
+            ], check=True, capture_output=True, text=True)
+            for line in res_emsgc.stderr.strip().splitlines():
+                print("    " + line, flush=True)
+            emsgc_summ = json.loads((emsgc_dir / "summary.json").read_text())["windows"]
 
-        acc_emsgc_unsup = init_acc()
-        acc_emsgc_oracle = init_acc()
-        for wid, (_idx_sl, sl, fid) in enumerate(picked_list):
-            excl6, fmask6, raw_imo = get_gt_both(fid)
-            xy = xy_ev[sl["i0"]:sl["i1"]]
-            px = np.clip(xy[:, 0].astype(int), 0, W - 1)
-            py = np.clip(xy[:, 1].astype(int), 0, H - 1)
-            posm, negm = fmask6[py, px], ~excl6[py, px]
-            pos_raw, neg_raw = raw_imo[py, px], ~raw_imo[py, px]
+            acc_emsgc_unsup = init_acc()
+            acc_emsgc_oracle = init_acc()
+            for wid, (_idx_sl, sl, fid) in enumerate(picked_list):
+                excl6, fmask6, raw_imo = get_gt_both(fid)
+                xy = xy_ev[sl["i0"]:sl["i1"]]
+                px = np.clip(xy[:, 0].astype(int), 0, W - 1)
+                py = np.clip(xy[:, 1].astype(int), 0, H - 1)
+                posm, negm = fmask6[py, px], ~excl6[py, px]
+                pos_raw, neg_raw = raw_imo[py, px], ~raw_imo[py, px]
 
-            labs = np.fromfile(emsgc_dir / f"win_{wid:04d}_labels.bin", dtype=np.int32)
-            uniq, cnts = np.unique(labs, return_counts=True)
-            dom = uniq[int(np.argmax(cnts))]
-            pred_unsup = (labs != dom)
-            pred_orc = oracle_match_clusters(labs, posm, negm)
-            # For raw protocol on oracle-match, match against pos_raw/neg_raw too?
-            # Keep a single consistent prediction per window (the cluster mask matched to d=6 GT)
-            # AND also evaluate raw GT on that same prediction!
-            update_acc(acc_emsgc_unsup, pred_unsup, posm, negm, pos_raw, neg_raw)
-            update_acc(acc_emsgc_oracle, pred_orc, posm, negm, pos_raw, neg_raw)
+                labs = np.fromfile(emsgc_dir / f"win_{wid:04d}_labels.bin", dtype=np.int32)
+                uniq, cnts = np.unique(labs, return_counts=True)
+                dom = uniq[int(np.argmax(cnts))]
+                pred_unsup = (labs != dom)
+                pred_orc = oracle_match_clusters(labs, posm, negm)
+                update_acc(acc_emsgc_unsup, pred_unsup, posm, negm, pos_raw, neg_raw)
+                update_acc(acc_emsgc_oracle, pred_orc, posm, negm, pos_raw, neg_raw)
 
     # Collect timing summaries
     def timing_stats(ms_list):
@@ -497,29 +500,41 @@ def benchmark_sequence(seq_tuple, n_wins: int = 10, emsgc_max_events: int = 3000
                     "rt_factor_wlen": round(ours_a2_rt, 4),
                 },
             },
-            "emsgc_unsupervised": {
-                "metrics": finalize_acc(acc_emsgc_unsup),
-                "timing": {
-                    **timing_stats([w["total_ms"] for w in emsgc_summ]),
-                    "mean_graph_ms": round(float(np.mean([w["graph_ms"] for w in emsgc_summ])), 2),
-                    "mean_gmm_ms": round(float(np.mean([w["gmm_ms"] for w in emsgc_summ])), 2),
-                    "mean_seg_ms": round(float(np.mean([w["seg_ms"] for w in emsgc_summ])), 2),
-                    "mean_clusters": round(float(np.mean([w["n_clusters"] for w in emsgc_summ])), 2),
-                    "mean_events_used": int(np.mean([w["n_used"] for w in emsgc_summ])),
-                },
-            },
-            "emsgc_oracle_match": {
-                "metrics": finalize_acc(acc_emsgc_oracle),
-                "timing": timing_stats([w["total_ms"] for w in emsgc_summ]),
-            },
-            "vcmax_cmax": {
-                "metrics": finalize_acc(acc_vc_cmax),
-                "timing": {
-                    **timing_stats([w["total_ms"] for w in vc_cmax_summ]),
-                    "mean_fwl": round(float(np.mean([w["fwl"] for w in vc_cmax_summ])), 3),
-                    "mean_iters": round(float(np.mean([w["iters"] for w in vc_cmax_summ])), 1),
-                },
-            },
+            "emsgc_unsupervised": (
+                cached_prev["methods"]["emsgc_unsupervised"]
+                if reuse_baselines
+                else {
+                    "metrics": finalize_acc(acc_emsgc_unsup),
+                    "timing": {
+                        **timing_stats([w["total_ms"] for w in emsgc_summ]),
+                        "mean_graph_ms": round(float(np.mean([w["graph_ms"] for w in emsgc_summ])), 2),
+                        "mean_gmm_ms": round(float(np.mean([w["gmm_ms"] for w in emsgc_summ])), 2),
+                        "mean_seg_ms": round(float(np.mean([w["seg_ms"] for w in emsgc_summ])), 2),
+                        "mean_clusters": round(float(np.mean([w["n_clusters"] for w in emsgc_summ])), 2),
+                        "mean_events_used": int(np.mean([w["n_used"] for w in emsgc_summ])),
+                    },
+                }
+            ),
+            "emsgc_oracle_match": (
+                cached_prev["methods"]["emsgc_oracle_match"]
+                if reuse_baselines
+                else {
+                    "metrics": finalize_acc(acc_emsgc_oracle),
+                    "timing": timing_stats([w["total_ms"] for w in emsgc_summ]),
+                }
+            ),
+            "vcmax_cmax": (
+                cached_prev["methods"]["vcmax_cmax"]
+                if reuse_baselines
+                else {
+                    "metrics": finalize_acc(acc_vc_cmax),
+                    "timing": {
+                        **timing_stats([w["total_ms"] for w in vc_cmax_summ]),
+                        "mean_fwl": round(float(np.mean([w["fwl"] for w in vc_cmax_summ])), 3),
+                        "mean_iters": round(float(np.mean([w["iters"] for w in vc_cmax_summ])), 1),
+                    },
+                }
+            ),
             "vcmax_imu": {
                 "metrics": finalize_acc(acc_vc_imu),
                 "timing": {
@@ -583,6 +598,7 @@ def main():
     ap.add_argument("--n-wins", type=int, default=10, help="Matched 40 ms windows per sequence")
     ap.add_argument("--emsgc-max-events", type=int, default=30000)
     ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument("--refresh-ours", action="store_true", help="Recompute Ours + VCMax-IMU while reusing cached EMSGC & VCMax-CMax")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -594,6 +610,7 @@ def main():
                 n_wins=args.n_wins,
                 emsgc_max_events=args.emsgc_max_events,
                 use_cache=not args.no_cache,
+                refresh_ours_imu=args.refresh_ours,
             )
         )
 

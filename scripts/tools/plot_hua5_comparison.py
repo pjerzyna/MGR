@@ -55,12 +55,16 @@ def main() -> None:
 
     hua_vals = [v for _, _, v in HUA_ORDER] + [float(np.mean([v for _, _, v in HUA_ORDER]))]
 
+    def _pl(val: float, dec: int = 1) -> str:
+        return f"{val:.{dec}f}".replace(".", ",")
+
+    ems_s = agg_h5["emsgc_unsupervised"]["mean_ms"] / 1000.0
     series = [
-        ("VCMax-IMU (CPU, 20,1 ms)",         get_vals("vcmax_imu"),          "#D97706", None),
-        ("EMSGC unsup (CPU, 27,7 s)",        get_vals("emsgc_unsupervised"), "#DC2626", None),
-        ("Ours adapt (CPU, 6,9 ms, 0 NN)",   get_vals("ours_adaptive_tau03"),"#1D4ED8", None),
-        ("EMSGC oracle ID (CPU, 27,7 s)",    get_vals("emsgc_oracle_match"), "#7C3AED", None),
-        ("Hua '25 (GPU VecKM Flow, brak RT)",hua_vals,                       "#64748B", "///"),
+        (f"VCMax-IMU (CPU, {_pl(agg_h5['vcmax_imu']['mean_ms'])} ms)",        get_vals("vcmax_imu"),          "#D97706", None),
+        (f"EMSGC unsup (CPU, {_pl(ems_s)} s)",                               get_vals("emsgc_unsupervised"), "#DC2626", None),
+        (f"Ours adapt (CPU, {_pl(agg_h5['ours_adaptive_tau03']['mean_ms'])} ms, 0 NN)", get_vals("ours_adaptive_tau03"), "#1D4ED8", None),
+        (f"EMSGC oracle ID (CPU, {_pl(ems_s)} s)",                           get_vals("emsgc_oracle_match"), "#7C3AED", None),
+        ("Hua '25 (GPU VecKM Flow, brak RT)",                                hua_vals,                       "#64748B", "///"),
     ]
 
     n_s = len(series)

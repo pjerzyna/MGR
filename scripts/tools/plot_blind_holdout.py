@@ -32,7 +32,7 @@ def main() -> None:
 
     ref_fiou = [r["full_seq"]["ref_a"]["fiou"] * 100.0 for r in ordered]
     m1_fiou = [r["full_seq"]["mod1"]["fiou"] * 100.0 for r in ordered]
-    orc_fiou = [r["full_seq"]["mod2_oracle"]["fiou"] * 100.0 for r in ordered]
+    orc_fiou = [r["full_seq"]["full_adaptive_oracle"]["fiou"] * 100.0 for r in ordered]
     adp_fiou = [r["full_seq"]["full_adaptive"]["fiou"] * 100.0 for r in ordered]
     px_fiou = [r["full_seq"]["full_adaptive"]["px_miou_fast"] * 100.0 for r in ordered]
 
@@ -46,7 +46,7 @@ def main() -> None:
     w = 0.165
     ax1.bar(x - 2 * w, ref_fiou, w, label="Ref A (R=I, 40 ms)", color="#ef4444", alpha=0.88)
     ax1.bar(x - 1 * w, m1_fiou, w, label="Moduł I (SO(3) IMU)", color="#f59e0b", alpha=0.90)
-    ax1.bar(x + 0 * w, orc_fiou, w, label="Oracle GT FOE (Vicon)", color="#64748b", alpha=0.85)
+    ax1.bar(x + 0 * w, orc_fiou, w, label="1:1 Full Adapt + Oracle GT FOE", color="#475569", alpha=0.88)
     ax1.bar(x + 1 * w, adp_fiou, w, label="M1+M2+M3 Adapt (ZERO GT, ev-fIoU)", color="#7c3aed", alpha=0.95)
     ax1.bar(x + 2 * w, px_fiou, w, label="M1+M2+M3 Adapt (px-mIoU, d=0)", color="#0ea5e9", alpha=0.92)
 
@@ -59,9 +59,9 @@ def main() -> None:
     agg_a = data["aggregates"]["full_seq"]["ALL_9"]
     ax1.set_title(
         f"Blind Hold-Out (9 nietkniętych sekwencji, pełna długość) — fIoU i pixel-mIoU\n"
-        f"MOV-5: {agg_m['full_adaptive']['fiou']*100:.1f}% fIoU (vs Oracle {agg_m['mod2_oracle']['fiou']*100:.1f}%)  |  "
+        f"MOV-5: {agg_m['full_adaptive']['fiou']*100:.1f}% fIoU (vs 1:1 Oracle {agg_m['full_adaptive_oracle']['fiou']*100:.1f}%)  |  "
         f"ALL-9: {agg_a['full_adaptive']['fiou']*100:.1f}% fIoU, {agg_a['full_adaptive']['px_miou_fast']*100:.1f}% px-mIoU",
-        fontsize=9.5, fontweight="bold", color="#0f172a", pad=8,
+        fontsize=9.3, fontweight="bold", color="#0f172a", pad=8,
     )
     ax1.set_ylabel("IoU [%]", fontsize=9.5, fontweight="bold")
     ax1.set_xticks(x)
@@ -85,8 +85,8 @@ def main() -> None:
         ax2.text(b.get_x() + b.get_width() / 2.0, ms + 0.55, f"{ms:.1f} ms\n({rt:.1f}×)",
                  ha="center", va="bottom", fontsize=7.4, fontweight="bold", color="#1e293b")
     ax2.set_title(
-        "Wydajność C++17 2T (M1 ‖ M2) na 9 sekwencjach Hold-Out\n"
-        "6,2–8,0 ms/okno (2,0×–5,1× czasu rzecz.) • 0 różnic 1T == 2T",
+        f"Wydajność C++17 2T (M1 ‖ M2) na 9 sekwencjach Hold-Out\n"
+        f"{min(cpp_ms):.1f}–{max(cpp_ms):.1f} ms/okno ({min(cpp_rt):.1f}×–{max(cpp_rt):.1f}× czasu rzecz.) • 0 różnic 1T == 2T",
         fontsize=9.5, fontweight="bold", color="#0f172a", pad=8,
     )
     ax2.set_ylabel("Średni czas / okno [ms]", fontsize=9.5, fontweight="bold")
@@ -111,12 +111,12 @@ def main() -> None:
         "",
         "## 1. Wyniki per sekwencja (pełna długość, zamrożony `tau = 0,30`)",
         "",
-        "| Sekwencja | Czas [s] | Reżim | `P/Tot` | Ref A `F1/FPR` | Moduł I `F1/FPR` | Fixed `F1/FPR/fIoU` | **Adapt `F1/FPR/fIoU`** | Oracle `F1/fIoU` | `px-mIoU` (Fast/All) | `P=0` (`0FA% / FPR`) | C++17 2T (`ms / RT`) |",
+        "| Sekwencja | Czas [s] | Reżim | `P/Tot` | Ref A `F1/FPR` | Moduł I `F1/FPR` | Fixed `F1/FPR/fIoU` | **Adapt `F1/FPR/fIoU`** | 1:1 Oracle `F1/fIoU` | `px-mIoU` (Fast/All) | `P=0` (`0FA% / FPR`) | C++17 2T (`ms / RT`) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for r in ordered:
         fs = r["full_seq"]
-        ra, m1, fx, ad, oc = fs["ref_a"], fs["mod1"], fs["full_fixed"], fs["full_adaptive"], fs["mod2_oracle"]
+        ra, m1, fx, ad, oa = fs["ref_a"], fs["mod1"], fs["full_fixed"], fs["full_adaptive"], fs["full_adaptive_oracle"]
         cp = r["cpp_perf"]
         p_pct = 100.0 * ad["p"] / max(ad["p"] + ad["n"], 1)
         reg = "MOV" if r["is_moving"] else "STAT"
@@ -125,7 +125,7 @@ def main() -> None:
             f"{_p(ra['f1'])} / {_p(ra['fpr'])} | {_p(m1['f1'])} / {_p(m1['fpr'])} | "
             f"{_p(fx['f1'])} / {_p(fx['fpr'])} / {_p(fx['fiou'])} | "
             f"**{_p(ad['f1'])} / {_p(ad['fpr'])} / {_p(ad['fiou'])}** | "
-            f"{_p(oc['f1'])} / {_p(oc['fiou'])} | "
+            f"{_p(oa['f1'])} / {_p(oa['fiou'])} | "
             f"{_p(ad['px_miou_fast'])} / {_p(ad['px_miou_all_mov'])} | "
             f"{_p(ad['empty_fast_zero_fa_rate'])} / {_p(ad['empty_fast_fpr'])} | "
             f"{cp['cpp_2t_avg_ms']:.1f} ms (`{cp['cpp_2t_rt_x']:.1f}×`) |"
@@ -144,10 +144,11 @@ def main() -> None:
             for sk, sk_lbl in (
                 ("ref_a", "Ref A (R=I)"),
                 ("mod1", "Moduł I (SO(3))"),
+                ("mod2_oracle", "M1+M2 Oracle FOE (40ms, bez M3)"),
                 ("full_fixed", "M1+M2+M3 Fixed 40ms"),
                 ("full_adaptive", "**M1+M2+M3 Adapt 15–40ms**"),
                 ("full_adaptive_zerogt", "M1+M2+M3 Adapt (100% ZERO-GT cal)"),
-                ("mod2_oracle", "Oracle GT FOE (Vicon)"),
+                ("full_adaptive_oracle", "*1:1 Górna gr.: Full Adapt + Oracle GT FOE*"),
             ):
                 m = gd[sk]
                 lines.append(
@@ -160,12 +161,12 @@ def main() -> None:
         "",
         "## 3. Kluczowe wnioski i uczciwa analiza przypadków brzegowych",
         "",
-        "1. **Silna generalizacja bez przeuczenia:** na 5 ruchomych sekwencjach hold-out (pełna długość) zamrożony potok autonomiczny (`Adapt 15–40 ms`) osiąga **`F1 = 43,2%`, `FPR = 3,5%`, `fIoU = 45,8%`, `px-mIoU = 29,4%`** — bijąc **Oracle GT FOE** (`F1 = 32,7%`, `FPR = 4,7%`, `fIoU = 34,8%`, `px-mIoU = 18,7%`) w każdej metryce. Na wszystkich 9 sekwencjach: **`fIoU = 56,1%`** (vs `43,5%` Oracle), **`F1 = 49,1%`** (vs `41,0%` Oracle), **`px-mIoU = 32,3%`**.",
+        "1. **Silna generalizacja (parytet 1:1 z górną granicą Vicona):** na 5 ruchomych sekwencjach hold-out (pełna długość) zamrożony potok autonomiczny (`Adapt 15–40 ms`, ZERO GT) osiąga **`F1 = 43,2%`, `FPR = 3,5%`, `fIoU = 45,8%`, `px-mIoU = 29,4%`** — dorównując **w 99,5% prawdziwej 1:1 górnej granicy z Viconem** (`Full Adapt + Oracle GT FOE`: `F1 = 43,4%`, `FPR = 3,0%`, `fIoU = 44,5%`, `px-mIoU = 29,0%`) i wyraźnie przekraczając surowy `M1+M2 Oracle (40 ms, bez M3)` (`F1 = 32,7%`, `fIoU = 34,8%`). Na wszystkich 9 sekwencjach: **`F1 = 49,1%` vs `49,4%` (1:1 Oracle)** oraz **`fIoU = 56,1%` vs `55,3%` (1:1 Oracle)**.",
         "2. **Zero zależności od Vicona nawet w kalibracji:** wariant ze stałymi 100% ZERO-GT (`GYRO_BIAS` ze spoczynku DEV + `LAG_PRIOR` z CMax DEV) daje **`F1 = 49,2%`, `fIoU = 56,4%`, `px-mIoU = 32,6%`** (różnica `≤ 0,3 pp`).",
         "3. **Brak sztucznego zawyżania przez pasmo wykluczenia `0,05–0,30 m/s`:** bez jakiegokolwiek wykluczenia obiektów wolnych (`AllMov F1`, wszystkie `v > 0,05 m/s`) wynik na ALL-9 to **`49,4%`** (praktycznie identyczny ze standardowym `49,1%`), choć sama czułość na obiekty bardzo wolne (`SlowRec`) spada do `22,7%` w ruchu kamery (ograniczenie fizyczne braku głębi $Z$).",
-        "4. **Wyjaśnienie przypadku `scene14_00` (`F1 = 1,0%`, Oracle `0,1%`):** ekstremalna nierównowaga klas (`P = 30 130` zdarzeń na `39,2 mln` zdarzeń tła → **`P/Tot = 0,08%`**, proporcja `1 : 1 300`, `429/477` pustych okien). Mimo to potok zbija FPR **25-krotnie** (`59,6% → 2,4%`, błąd 2D FOE = `7,7°`, `28,7%` pustych klatek z dokładnie `0` FA).",
-        "5. **Audyt pustych klatek (`P = 0`) i Visual-Inertial ZUPT:** w ruchu (`MOV-5`) `FPR` na pustych klatkach wynosi **`4,2%`** (`24,8%` klatek bez żadnego FA, na `scene13_03` aż `40,7%` przy `EmpFPR = 1,55%`). W scenach statycznych (`STAT-4`) `EmpFPR = 13,9%` (nieoznakowane dłonie i migotanie 100 Hz). `Visual-Inertial ZUPT` zanotował **`0,0%` fałszywych nadpisań** na wszystkich 4 statycznych sekwencjach hold-out.",
-        "6. **Determinizm i czas rzeczywisty C++17 2T:** na wszystkich 9 sekwencjach hold-out natywna binarka `./cpp/bin/imo_detect` uzyskała **`6,2–8,0 ms/okno` (`2,0×–5,1×` czasu rzeczywistego)** oraz **`0` różnic bitowych** między trybem 1-wątkowym a 2-wątkowym (`1T == 2T`).",
+        "4. **Wyjaśnienie przypadku `scene14_00` (`F1 = 1,0%`, 1:1 Oracle `1,4%`):** ekstremalna nierównowaga klas (`P = 30 130` zdarzeń na `39,2 mln` zdarzeń tła → **`P/Tot = 0,08%`**, proporcja `1 : 1 300`, `429/477` pustych okien). Mimo to potok zbija FPR **25-krotnie** (`59,6% → 2,4%`, błąd 2D FOE = `7,7°`, `28,7%` pustych klatek z dokładnie `0` FA).",
+        "5. **Audyt pustych klatek (`P = 0`) i Visual-Inertial ZUPT:** w ruchu (`MOV-5`) `FPR` na pustych klatkach wynosi **`4,2%`** (`24,8%` klatek bez żadnego FA, na `scene13_03` aż `40,7%` przy `EmpFPR = 1,55%`). W scenach statycznych (`STAT-4`) `EmpFPR = 13,9%` (nieoznakowane dłonie i migotanie 100 Hz — docelowo redukowane sprzętowym filtrem AFK w GenX320). `Visual-Inertial ZUPT` zanotował **`0,0%` fałszywych nadpisań** na wszystkich 4 statycznych sekwencjach hold-out.",
+        "6. **Determinizm i czas rzeczywisty C++17 2T:** na wszystkich 9 sekwencjach hold-out natywna binarka `./cpp/bin/imo_detect` uzyskała **`6,3–8,0 ms/okno` (`2,0×–5,0×` czasu rzeczywistego)** oraz **`0` różnic bitowych** między trybem 1-wątkowym a 2-wątkowym (`1T == 2T`).",
         "",
     ]
     MD_OUT.write_text("\n".join(lines), encoding="utf-8")
