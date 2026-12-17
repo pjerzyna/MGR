@@ -430,8 +430,8 @@ inline std::pair<Vec2, double> epipolar_direction(
 namespace detail {
 
 inline TimeSurface finalize_time_surface(
-    const float* cnt_in,
-    const float* tsum_in,
+    float* cnt_buf,
+    float* tsum_buf,
     size_t valid_ev,
     double wlen,
     int blur_r,
@@ -445,35 +445,18 @@ inline TimeSurface finalize_time_surface(
     const int Hs = H / 2;
     const size_t img_size = static_cast<size_t>(Ws) * static_cast<size_t>(Hs);
 
-    thread_local std::vector<float> tmp, cnt_s, tsum_s;
-    if (cnt_s.size() < img_size) cnt_s.resize(img_size);
-    if (tsum_s.size() < img_size) tsum_s.resize(img_size);
-    float* cnt_s_ptr = cnt_s.data();
-    float* tsum_s_ptr = tsum_s.data();
-
     if (pool && pool->num_threads() > 1) {
+        float* bufs[2] = {cnt_buf, tsum_buf};
         pool->parallel_tasks(2, [&](size_t ch) {
-            thread_local std::vector<float> local_tmp;
-            if (local_tmp.size() < img_size) local_tmp.resize(img_size);
-            if (ch == 0) {
-                box_blur(cnt_in, local_tmp.data(), Ws, Hs, blur_r);
-                box_blur(local_tmp.data(), cnt_s_ptr, Ws, Hs, blur_r);
-            } else {
-                box_blur(tsum_in, local_tmp.data(), Ws, Hs, blur_r);
-                box_blur(local_tmp.data(), tsum_s_ptr, Ws, Hs, blur_r);
-            }
+            double_box_blur(bufs[ch], Ws, Hs, blur_r, 1.0f);
         });
     } else {
-        if (tmp.size() < img_size) tmp.resize(img_size);
-        box_blur(cnt_in, tmp.data(), Ws, Hs, blur_r);
-        box_blur(tmp.data(), cnt_s_ptr, Ws, Hs, blur_r);
-
-        box_blur(tsum_in, tmp.data(), Ws, Hs, blur_r);
-        box_blur(tmp.data(), tsum_s_ptr, Ws, Hs, blur_r);
+        double_box_blur(cnt_buf, Ws, Hs, blur_r, 1.0f);
+        double_box_blur(tsum_buf, Ws, Hs, blur_r, 1.0f);
     }
 
     double cnt_mean = 0.0;
-    for (size_t i = 0; i < img_size; ++i) cnt_mean += static_cast<double>(cnt_s[i]);
+    for (size_t i = 0; i < img_size; ++i) cnt_mean += static_cast<double>(cnt_buf[i]);
     cnt_mean /= static_cast<double>(img_size);
     const float cnt_thr = static_cast<float>(std::max(cnt_mean, 0.5));
 
@@ -485,9 +468,9 @@ inline TimeSurface finalize_time_surface(
     ts.valid.assign(img_size, 0);
     ts.T.assign(img_size, 0.0f);
     for (size_t i = 0; i < img_size; ++i) {
-        if (cnt_s[i] >= cnt_thr) {
+        if (cnt_buf[i] >= cnt_thr) {
             ts.valid[i] = 1;
-            ts.T[i] = tsum_s[i] / cnt_s[i];
+            ts.T[i] = tsum_buf[i] / cnt_buf[i];
         }
     }
     return ts;
@@ -679,52 +662,30 @@ inline PolarityTimeSurface build_polarity_time_surfaces(
         const bool has_off = (off_valid >= 1000);
         if (!has_on && !has_off) return pts;
 
-        thread_local std::vector<float> cnt_on_s, tsum_on_s, cnt_off_s, tsum_off_s;
-        float* cnt_on_sp = nullptr;
-        float* tsum_on_sp = nullptr;
-        float* cnt_off_sp = nullptr;
-        float* tsum_off_sp = nullptr;
-        if (has_on) {
-            if (cnt_on_s.size() < img_size) cnt_on_s.resize(img_size);
-            if (tsum_on_s.size() < img_size) tsum_on_s.resize(img_size);
-            cnt_on_sp = cnt_on_s.data();
-            tsum_on_sp = tsum_on_s.data();
-        }
-        if (has_off) {
-            if (cnt_off_s.size() < img_size) cnt_off_s.resize(img_size);
-            if (tsum_off_s.size() < img_size) tsum_off_s.resize(img_size);
-            cnt_off_sp = cnt_off_s.data();
-            tsum_off_sp = tsum_off_s.data();
-        }
-
-        // Do 4 niezależnych łańcuchów 2x box_blur równolegle na 4 rdzeniach
-        const float* blur_src[4];
-        float* blur_dst[4];
+        // Do 4 niezależnych sfuzjonowanych łańcuchów 2x box_blur w miejscu (zero dodatkowych buforów w RAM!)
+        float* blur_bufs[4];
         size_t n_blur = 0;
         if (has_on) {
-            blur_src[n_blur] = cnt_on;   blur_dst[n_blur] = cnt_on_sp;  ++n_blur;
-            blur_src[n_blur] = tsum_on;  blur_dst[n_blur] = tsum_on_sp; ++n_blur;
+            blur_bufs[n_blur++] = cnt_on;
+            blur_bufs[n_blur++] = tsum_on;
         }
         if (has_off) {
-            blur_src[n_blur] = cnt_off;  blur_dst[n_blur] = cnt_off_sp;  ++n_blur;
-            blur_src[n_blur] = tsum_off; blur_dst[n_blur] = tsum_off_sp; ++n_blur;
+            blur_bufs[n_blur++] = cnt_off;
+            blur_bufs[n_blur++] = tsum_off;
         }
         pool->parallel_tasks(n_blur, [&](size_t t) {
-            thread_local std::vector<float> local_tmp;
-            if (local_tmp.size() < img_size) local_tmp.resize(img_size);
-            box_blur(blur_src[t], local_tmp.data(), Ws, Hs, blur_r);
-            box_blur(local_tmp.data(), blur_dst[t], Ws, Hs, blur_r);
+            double_box_blur(blur_bufs[t], Ws, Hs, blur_r, 1.0f);
         });
 
         if (has_on && has_off) {
             pool->parallel_tasks(2, [&](size_t ch) {
-                if (ch == 0) pts.on  = detail::finish_blurred_time_surface(cnt_on_sp,  tsum_on_sp,  wlen, W, H);
-                else         pts.off = detail::finish_blurred_time_surface(cnt_off_sp, tsum_off_sp, wlen, W, H);
+                if (ch == 0) pts.on  = detail::finish_blurred_time_surface(cnt_on,  tsum_on,  wlen, W, H);
+                else         pts.off = detail::finish_blurred_time_surface(cnt_off, tsum_off, wlen, W, H);
             });
         } else if (has_on) {
-            pts.on = detail::finish_blurred_time_surface(cnt_on_sp, tsum_on_sp, wlen, W, H);
+            pts.on = detail::finish_blurred_time_surface(cnt_on, tsum_on, wlen, W, H);
         } else {
-            pts.off = detail::finish_blurred_time_surface(cnt_off_sp, tsum_off_sp, wlen, W, H);
+            pts.off = detail::finish_blurred_time_surface(cnt_off, tsum_off, wlen, W, H);
         }
         return pts;
     }

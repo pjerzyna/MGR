@@ -152,9 +152,14 @@ inline void undistort_point(double px, double py, const CameraIntrinsics& intr,
 // Zoptymalizowana pod kątem platform wbudowanych (Raspberry Pi 5) oraz procesorów x86_64.
 // Zapewnia 100% bitowej zgodności z analitycznym modelem punktu stałego Browna-Conrady'ego.
 struct UndistortLUT {
+    struct Bearing2D {
+        double x = 0.0;
+        double y = 0.0;
+    };
+
     int width = 640;
     int height = 480;
-    std::vector<Vec3> table;
+    std::vector<Bearing2D> table;
 
     UndistortLUT() = default;
     UndistortLUT(const CameraIntrinsics& intr, int w = 640, int h = 480, int iters = 8) {
@@ -164,32 +169,36 @@ struct UndistortLUT {
     void init(const CameraIntrinsics& intr, int w = 640, int h = 480, int iters = 8) {
         width = w;
         height = h;
-        table.resize(static_cast<size_t>(width * height));
+        table.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
         for (int y = 0; y < height; ++y) {
             for (int x = 0; x < width; ++x) {
                 double bx = 0.0, by = 0.0;
                 undistort_point(static_cast<double>(x), static_cast<double>(y), intr, bx, by, iters);
-                table[y * width + x] = Vec3{bx, by, 1.0};
+                table[static_cast<size_t>(y) * width + x] = Bearing2D{bx, by};
             }
         }
     }
 
     inline bool empty() const { return table.empty(); }
 
-    inline const Vec3& lookup(int x, int y) const {
+    inline Vec3 lookup(int x, int y) const {
         if (x < 0) x = 0; else if (x >= width) x = width - 1;
         if (y < 0) y = 0; else if (y >= height) y = height - 1;
-        return table[y * width + x];
+        const Bearing2D& b = table[static_cast<size_t>(y) * width + x];
+        return Vec3{b.x, b.y, 1.0};
     }
 
-    inline const Vec3& lookup_fast(int x, int y) const {
-        return table[y * width + x];
+    inline Vec3 lookup_fast(int x, int y) const {
+        const Bearing2D& b = table[static_cast<size_t>(y) * width + x];
+        return Vec3{b.x, b.y, 1.0};
     }
 
     inline void lookup(int x, int y, double& out_x, double& out_y) const {
-        const Vec3& r = lookup(x, y);
-        out_x = r.x;
-        out_y = r.y;
+        if (x < 0) x = 0; else if (x >= width) x = width - 1;
+        if (y < 0) y = 0; else if (y >= height) y = height - 1;
+        const Bearing2D& b = table[static_cast<size_t>(y) * width + x];
+        out_x = b.x;
+        out_y = b.y;
     }
 };
 
