@@ -34,6 +34,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(evimo2_core INTERFACE
         -Wall
         -Wextra
+        $<$<CXX_COMPILER_ID:GNU>:-Wno-psabi>
         $<$<CONFIG:Release>:-O3 -fno-math-errno>
         $<$<CONFIG:RelWithDebInfo>:-O3 -fno-math-errno>
     )

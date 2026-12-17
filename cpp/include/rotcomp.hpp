@@ -12,6 +12,7 @@
 
 #include "camera.hpp"
 #include "calibration.hpp"
+#include "thread_pool.hpp"
 #include <cstdint>
 
 namespace evimo2 {
@@ -390,7 +391,8 @@ inline std::vector<Mat3> rot_matrices(const EventWindow& win,
 inline void warp(const EventWindow& win,
                  const double* cal_ts, const Vec3* cal_w, size_t n_imu,
                  double d,
-                 float* out_xs, float* out_ys) {
+                 float* out_xs, float* out_ys,
+                 PersistentThreadPool* pool = nullptr) {
     size_t n = win.events.size();
     double fx = win.intr.fx;
     double fy = win.intr.fy;
@@ -398,10 +400,17 @@ inline void warp(const EventWindow& win,
     double cy = win.intr.cy;
 
     if (std::isnan(d)) {
-        for (size_t i = 0; i < n; ++i) {
-            const Vec3& b = win.events[i].bearing;
-            out_xs[i] = static_cast<float>(fx * b.x + cx);
-            out_ys[i] = static_cast<float>(fy * b.y + cy);
+        auto run_nocomp = [&](size_t b, size_t e) {
+            for (size_t i = b; i < e; ++i) {
+                const Vec3& br = win.events[i].bearing;
+                out_xs[i] = static_cast<float>(fx * br.x + cx);
+                out_ys[i] = static_cast<float>(fy * br.y + cy);
+            }
+        };
+        if (pool && pool->num_threads() > 1 && n >= 4096) {
+            pool->parallel_for(n, run_nocomp);
+        } else {
+            run_nocomp(0, n);
         }
         return;
     }
@@ -426,61 +435,69 @@ inline void warp(const EventWindow& win,
     const double* gptr = win.grid.data();
     const WarpedEvent* ev_ptr = win.events.data();
     const int nst_i = static_cast<int>(nst);
-    int ki = 0;
 
-    for (size_t i = 0; i < n; ++i) {
-        const WarpedEvent& ev = ev_ptr[i];
-        double te = ev.t;
-        if (te < gptr[ki]) {
-            auto it = std::upper_bound(win.grid.begin(), win.grid.end(), te);
-            ki = std::clamp(static_cast<int>(std::distance(win.grid.begin(), it)) - 1, 0, nst_i - 1);
-        } else {
-            while (ki + 1 < nst_i && te >= gptr[ki + 1]) {
-                ++ki;
+    auto run_range = [&](size_t b_idx, size_t e_idx) {
+        int ki = 0;
+        for (size_t i = b_idx; i < e_idx; ++i) {
+            const WarpedEvent& ev = ev_ptr[i];
+            double te = ev.t;
+            if (te < gptr[ki]) {
+                auto it = std::upper_bound(win.grid.begin(), win.grid.end(), te);
+                ki = std::clamp(static_cast<int>(std::distance(win.grid.begin(), it)) - 1, 0, nst_i - 1);
+            } else {
+                while (ki + 1 < nst_i && te >= gptr[ki + 1]) {
+                    ++ki;
+                }
             }
+
+            double sub_dt = te - gptr[ki];
+            const Vec3& w_k = om[ki];
+            double rx = w_k.x * sub_dt;
+            double ry = w_k.y * sub_dt;
+            double rz = w_k.z * sub_dt;
+            double th2 = rx * rx + ry * ry + rz * rz;
+
+            double alpha, beta;
+            if (th2 < 1e-3) {
+                // Dokładność rzędu < 1e-13 względem dokładnych sin/cos dla każdego kroku < 1 ms (bez funkcji tryg.)
+                alpha = 1.0 - th2 * (1.0 / 6.0 - th2 * (1.0 / 120.0));
+                beta  = 0.5 - th2 * (1.0 / 24.0 - th2 * (1.0 / 720.0));
+            } else {
+                double th = std::sqrt(th2);
+                alpha = std::sin(th) / th;
+                beta  = (1.0 - std::cos(th)) / th2;
+            }
+
+            // Wektorowy wzór Rodriguesa: b_rot = b + alpha*(r x b) + beta*(r x (r x b))
+            const Vec3& b = ev.bearing;
+            double cx1 = ry * b.z - rz * b.y;
+            double cy1 = rz * b.x - rx * b.z;
+            double cz1 = rx * b.y - ry * b.x;
+            double cx2 = ry * cz1 - rz * cy1;
+            double cy2 = rz * cx1 - rx * cz1;
+            double cz2 = rx * cy1 - ry * cx1;
+            Vec3 b_rot{
+                b.x + alpha * cx1 + beta * cx2,
+                b.y + alpha * cy1 + beta * cy2,
+                b.z + alpha * cz1 + beta * cz2
+            };
+
+            const Mat3& Mg = M_grid[ki];
+            double bx = Mg.m[0] * b_rot.x + Mg.m[1] * b_rot.y + Mg.m[2] * b_rot.z;
+            double by = Mg.m[3] * b_rot.x + Mg.m[4] * b_rot.y + Mg.m[5] * b_rot.z;
+            double bz = Mg.m[6] * b_rot.x + Mg.m[7] * b_rot.y + Mg.m[8] * b_rot.z;
+
+            double z_clamped = (std::abs(bz) > 1e-12) ? bz : (bz >= 0.0 ? 1e-12 : -1e-12);
+            double inv_z = 1.0 / z_clamped;
+            out_xs[i] = static_cast<float>(fx * bx * inv_z + cx);
+            out_ys[i] = static_cast<float>(fy * by * inv_z + cy);
         }
+    };
 
-        double sub_dt = te - gptr[ki];
-        const Vec3& w_k = om[ki];
-        double rx = w_k.x * sub_dt;
-        double ry = w_k.y * sub_dt;
-        double rz = w_k.z * sub_dt;
-        double th2 = rx * rx + ry * ry + rz * rz;
-
-        double alpha, beta;
-        if (th2 < 1e-3) {
-            // Dokładność rzędu < 1e-13 względem dokładnych sin/cos dla każdego kroku < 1 ms (bez funkcji tryg.)
-            alpha = 1.0 - th2 * (1.0 / 6.0 - th2 * (1.0 / 120.0));
-            beta  = 0.5 - th2 * (1.0 / 24.0 - th2 * (1.0 / 720.0));
-        } else {
-            double th = std::sqrt(th2);
-            alpha = std::sin(th) / th;
-            beta  = (1.0 - std::cos(th)) / th2;
-        }
-
-        // Wektorowy wzór Rodriguesa: b_rot = b + alpha*(r x b) + beta*(r x (r x b))
-        const Vec3& b = ev.bearing;
-        double cx1 = ry * b.z - rz * b.y;
-        double cy1 = rz * b.x - rx * b.z;
-        double cz1 = rx * b.y - ry * b.x;
-        double cx2 = ry * cz1 - rz * cy1;
-        double cy2 = rz * cx1 - rx * cz1;
-        double cz2 = rx * cy1 - ry * cx1;
-        Vec3 b_rot{
-            b.x + alpha * cx1 + beta * cx2,
-            b.y + alpha * cy1 + beta * cy2,
-            b.z + alpha * cz1 + beta * cz2
-        };
-
-        const Mat3& Mg = M_grid[ki];
-        double bx = Mg.m[0] * b_rot.x + Mg.m[1] * b_rot.y + Mg.m[2] * b_rot.z;
-        double by = Mg.m[3] * b_rot.x + Mg.m[4] * b_rot.y + Mg.m[5] * b_rot.z;
-        double bz = Mg.m[6] * b_rot.x + Mg.m[7] * b_rot.y + Mg.m[8] * b_rot.z;
-
-        double z_clamped = (std::abs(bz) > 1e-12) ? bz : (bz >= 0.0 ? 1e-12 : -1e-12);
-        double inv_z = 1.0 / z_clamped;
-        out_xs[i] = static_cast<float>(fx * bx * inv_z + cx);
-        out_ys[i] = static_cast<float>(fy * by * inv_z + cy);
+    if (pool && pool->num_threads() > 1 && n >= 4096) {
+        pool->parallel_for(n, run_range);
+    } else {
+        run_range(0, n);
     }
 }
 

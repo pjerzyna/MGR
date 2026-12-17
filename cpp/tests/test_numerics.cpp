@@ -1350,6 +1350,9 @@ void test_streaming_pipeline_thread_safety_and_parity() {
     PipelineConfig cfg2 = cfg1;
     cfg2.threads = 2;
 
+    PipelineConfig cfg4 = cfg1;
+    cfg4.threads = 4;
+
     // Przygotuj deterministyczny strumień: rotacja + translacja tła + wyraźny IMO
     std::vector<ImuSample> imu_stream;
     std::vector<RawEvent> ev_stream;
@@ -1374,6 +1377,7 @@ void test_streaming_pipeline_thread_safety_and_parity() {
 
     ImoPipeline p1(cfg1);
     ImoPipeline p2(cfg2);
+    ImoPipeline p4(cfg4);
 
     // 1T sekwencyjnie
     p1.push_imu(imu_stream.data(), imu_stream.size());
@@ -1400,14 +1404,25 @@ void test_streaming_pipeline_thread_safety_and_parity() {
     std::vector<PipelineOutput> out2;
     p2.process_available([&](const PipelineOutput& o) { out2.push_back(o); });
 
-    assert(out1.size() >= 2 && out1.size() == out2.size());
+    // 4T pełna pula wątków (4 rdzenie RPi 5)
+    p4.push_imu(imu_stream.data(), imu_stream.size());
+    p4.push_events(ev_stream.data(), ev_stream.size());
+    std::vector<PipelineOutput> out4;
+    p4.process_available([&](const PipelineOutput& o) { out4.push_back(o); });
+
+    assert(out1.size() >= 2 && out1.size() == out2.size() && out1.size() == out4.size());
     for (size_t i = 0; i < out1.size(); ++i) {
-        assert(out1[i].n_events == out2[i].n_events);
-        assert(out1[i].imo_event_count == out2[i].imo_event_count);
-        assert(out1[i].detect.is_imo == out2[i].detect.is_imo);
-        assert(out1[i].detect.event_cluster == out2[i].detect.event_cluster);
+        assert(out1[i].n_events == out2[i].n_events && out1[i].n_events == out4[i].n_events);
+        assert(out1[i].imo_event_count == out2[i].imo_event_count && out1[i].imo_event_count == out4[i].imo_event_count);
+        assert(out1[i].detect.is_imo == out2[i].detect.is_imo && out1[i].detect.is_imo == out4[i].detect.is_imo);
+        assert(out1[i].detect.event_cluster == out2[i].detect.event_cluster &&
+               out1[i].detect.event_cluster == out4[i].detect.event_cluster);
+        assert(out1[i].foe.valid == out4[i].foe.valid);
+        assert(out1[i].foe.v_dir.x == out4[i].foe.v_dir.x &&
+               out1[i].foe.v_dir.y == out4[i].foe.v_dir.y &&
+               out1[i].foe.v_dir.z == out4[i].foe.v_dir.z);
     }
-    std::cout << "okien=" << out1.size() << ", 1T==2T 0 różnic bitowych (OK)\n";
+    std::cout << "okien=" << out1.size() << ", 1T==2T==4T 0 różnic bitowych (OK)\n";
 }
 
 void test_native_png_writer() {
@@ -1939,6 +1954,43 @@ void test_genx320_scaled_thresholds() {
     std::cout << "GenX320(blur=2, merge=1, inst=1200, dist=24/18px) + EVIMO2 unchanged OK\n";
 }
 
+void test_thread_pool_parallel_stress() {
+    std::cout << "[33/33] Test PersistentThreadPool (1/2/3/4T, n_tasks<T, nested anti-deadlock)... ";
+    const size_t counts[] = {0, 1, 2, 3, 4, 5, 9, 320, 4096};
+    for (int nt : {1, 2, 3, 4}) {
+        PersistentThreadPool pool(nt);
+        assert(pool.num_threads() == nt);
+        for (int rep = 0; rep < 30; ++rep) {
+            for (size_t cnt : counts) {
+                std::vector<size_t> out(cnt, 0);
+                pool.parallel_for(cnt, [&](size_t b, size_t e) {
+                    for (size_t i = b; i < e; ++i) {
+                        out[i] = i * 3 + 1;
+                    }
+                });
+                for (size_t i = 0; i < cnt; ++i) {
+                    assert(out[i] == i * 3 + 1);
+                }
+            }
+        }
+        // Zagnieżdżone wywołanie wewnątrz workera nie może się zakleszczyć
+        std::vector<int> nested(16, 0);
+        pool.parallel_tasks(4, [&](size_t t) {
+            pool.parallel_for(4, [&](size_t b, size_t e) {
+                for (size_t j = b; j < e; ++j) {
+                    nested[t * 4 + j] = static_cast<int>(t * 10 + j);
+                }
+            });
+        });
+        for (int t = 0; t < 4; ++t) {
+            for (int j = 0; j < 4; ++j) {
+                assert(nested[static_cast<size_t>(t * 4 + j)] == t * 10 + j);
+            }
+        }
+    }
+    std::cout << "OK (0 wyścigów, 0 zakleszczeń)\n";
+}
+
 int main(int argc, char** argv) {
     std::cout << "============================================================\n";
     std::cout << "      TESTY JEDNOSTKOWE I WALIDACJA NUMERYCZNA C++ (EVIMO2) \n";
@@ -1978,6 +2030,7 @@ int main(int argc, char** argv) {
     test_imu_wait_lag_sign_live();
     test_live_startup_bias_and_auto_lag_no_collision();
     test_genx320_scaled_thresholds();
+    test_thread_pool_parallel_stress();
 
     std::cout << "============================================================\n";
     std::cout << "           WSZYSTKIE TESTY ZAKOŃCZONE SUKCESEM!             \n";

@@ -295,9 +295,9 @@ public:
 
         win_.intr = cfg_.sensor.intrinsics;
 
-        // Trwały wątek dla równoległego M1 || M2 Pass 1 (gdy threads >= 2 i autonomiczne epipolar)
-        if (cfg_.threads >= 2 && cfg_.epipolar) {
-            worker_ = std::make_unique<PersistentWorker>();
+        // Trwała pula wątków dla równoległego przetwarzania (undistort, warp, M1, M2 Pass 1/2)
+        if (cfg_.threads >= 2) {
+            pool_ = std::make_unique<PersistentThreadPool>(cfg_.threads);
         }
     }
 
@@ -326,7 +326,8 @@ public:
         std::lock_guard<std::mutex> lk(ingest_mu_);
         return online_sync_nonblocking_;
     }
-    bool is_parallel_m1_m2() const { return worker_ != nullptr; }
+    int num_threads() const { return pool_ ? pool_->num_threads() : 1; }
+    bool is_parallel_m1_m2() const { return pool_ != nullptr; }
     const UndistortLUT& lut() const { return lut_; }
     const LagSyncResult& last_lag_sync() const { return last_lag_sync_; }
 
@@ -843,7 +844,9 @@ public:
         out.triggered_by_count = triggered_by_count;
         if (n == 0) return out;
 
-        // 1. Undistort + przygotowanie okna (1 przebieg, ponowne użycie buforów bez realokacji)
+        PersistentThreadPool* pool_ptr = pool_.get();
+
+        // 1. Undistort + przygotowanie okna (równoległe na puli wątków, zero realokacji buforów)
         auto t0 = Clock::now();
         win_.tc = tc;
         win_.wlen = win_wlen;
@@ -853,35 +856,43 @@ public:
         pol_.resize(n);
 
         if (cfg_.use_lut && !lut_.empty()) {
-            for (size_t i = 0; i < n; ++i) {
-                float x = get_x(i);
-                float y = get_y(i);
-                double t_val = get_time(i);
-                uint8_t p_val = get_p(i);
-                win_.events[i].t = t_val;
-                win_.events[i].px = x;
-                win_.events[i].py = y;
-                win_.events[i].bearing = lut_.lookup(static_cast<int>(x), static_cast<int>(y));
-                win_.events[i].p = p_val;
-                te_[i] = t_val;
-                pol_[i] = p_val;
-            }
+            auto run_undist_lut = [&](size_t b, size_t e) {
+                for (size_t i = b; i < e; ++i) {
+                    float x = get_x(i);
+                    float y = get_y(i);
+                    double t_val = get_time(i);
+                    uint8_t p_val = get_p(i);
+                    win_.events[i].t = t_val;
+                    win_.events[i].px = x;
+                    win_.events[i].py = y;
+                    win_.events[i].bearing = lut_.lookup(static_cast<int>(x), static_cast<int>(y));
+                    win_.events[i].p = p_val;
+                    te_[i] = t_val;
+                    pol_[i] = p_val;
+                }
+            };
+            if (pool_ptr && n >= 4096) pool_ptr->parallel_for(n, run_undist_lut);
+            else run_undist_lut(0, n);
         } else {
-            for (size_t i = 0; i < n; ++i) {
-                float x = get_x(i);
-                float y = get_y(i);
-                double t_val = get_time(i);
-                uint8_t p_val = get_p(i);
-                double bx = 0.0, by = 0.0;
-                undistort_point(x, y, intr, bx, by, 8);
-                win_.events[i].t = t_val;
-                win_.events[i].px = x;
-                win_.events[i].py = y;
-                win_.events[i].bearing = Vec3{bx, by, 1.0};
-                win_.events[i].p = p_val;
-                te_[i] = t_val;
-                pol_[i] = p_val;
-            }
+            auto run_undist_iter = [&](size_t b, size_t e) {
+                for (size_t i = b; i < e; ++i) {
+                    float x = get_x(i);
+                    float y = get_y(i);
+                    double t_val = get_time(i);
+                    uint8_t p_val = get_p(i);
+                    double bx = 0.0, by = 0.0;
+                    undistort_point(x, y, intr, bx, by, 8);
+                    win_.events[i].t = t_val;
+                    win_.events[i].px = x;
+                    win_.events[i].py = y;
+                    win_.events[i].bearing = Vec3{bx, by, 1.0};
+                    win_.events[i].p = p_val;
+                    te_[i] = t_val;
+                    pol_[i] = p_val;
+                }
+            };
+            if (pool_ptr && n >= 1024) pool_ptr->parallel_for(n, run_undist_iter);
+            else run_undist_iter(0, n);
         }
 
         int nst = std::max(2, static_cast<int>(std::round(win_wlen / 0.001)));
@@ -894,71 +905,26 @@ public:
 
         auto t1 = Clock::now();
 
-        // 2. Warp SO(3) (fuzja z całkowaniem IMU, bez alokacji tablicy macierzy M(n_ev))
+        // 2. Warp SO(3) (równoległe na puli wątków, fuzja z całkowaniem IMU, bez alokacji tablicy macierzy M(n_ev))
         xs_.resize(n);
         ys_.resize(n);
         double effective_lag = (cfg_.no_comp || n_imu == 0)
                                    ? std::numeric_limits<double>::quiet_NaN()
                                    : lag_s_;
-        warp(win_, imu_ts, cal_w, n_imu, effective_lag, xs_.data(), ys_.data());
+        warp(win_, imu_ts, cal_w, n_imu, effective_lag, xs_.data(), ys_.data(), pool_ptr);
 
         auto t2 = Clock::now();
 
-        // 3. Moduł I (+ równoległy Moduł II Pass 1 na 2. wątku roboczym, gdy aktywny)
+        // 3a. Moduł I: Mapa niespójności D_pol (4-kanałowy równoległy scatter + 2x box_blur + CCL)
         DetectParams win_det_params = det_params_;
         if (cfg_.use_adaptive_blur) {
             win_det_params.blur = adaptive_blur_radius(det_params_.blur, win_wlen);
         }
         out.used_short_blur = (win_det_params.blur < det_params_.blur);
 
-        const bool use_parallel = (worker_ != nullptr && cfg_.epipolar && vcam_override == nullptr);
         const double* sm_imu_ts = cfg_.no_comp ? nullptr : imu_ts;
         const Vec3* sm_cal_w = cfg_.no_comp ? nullptr : cal_w;
         const size_t sm_n_imu = cfg_.no_comp ? 0 : n_imu;
-
-        bool par_stationary = false;
-        bool par_zupt_override = false;
-        PolarityTimeSurface par_pts;
-        TimeSurface par_ts;
-        FoePrediction par_pred;
-        FoeEstimate par_foe1;
-        FoeEstParams foe_params;
-        foe_params.irls_iters = cfg_.irls_iters;
-        foe_params.min_median_grad_t = cfg_.foe_min_median_grad_t;
-
-        auto run_foe_pass1_and_zupt = [&]() {
-            bool imu_stat = (n_imu > 0 && raw_acc != nullptr)
-                                ? imu_is_stationary(imu_ts, cal_w, raw_acc, n_imu, tc)
-                                : false;
-            if (cfg_.use_foe_smooth) {
-                par_pred = foe_smoother_.predict(tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_);
-            }
-            const Vec3* vp = par_pred.has_pred ? &par_pred.v_pred : nullptr;
-            if (cfg_.use_polarity) {
-                par_pts = build_polarity_time_surfaces(
-                    xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H
-                );
-                if (!par_pts.empty()) {
-                    par_foe1 = estimate_foe_normal_flow(
-                        par_pts, intr, foe_params, nullptr, 0, 0, vp
-                    );
-                }
-            } else {
-                par_ts = build_time_surface(xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H);
-                if (!par_ts.empty()) {
-                    par_foe1 = estimate_foe_normal_flow(
-                        par_ts, intr, foe_params, nullptr, 0, 0, vp
-                    );
-                }
-            }
-            // Hybrydowa bramka Visual-Inertial ZUPT (naprawa luki W1: stała prędkość translacji v=const)
-            par_zupt_override = imu_stat && visual_motion_overrides_zupt(par_foe1);
-            par_stationary = imu_stat && !par_zupt_override;
-        };
-
-        if (use_parallel) {
-            worker_->submit(run_foe_pass1_and_zupt);
-        }
 
         if (cfg_.detector_mode == "iwe_peak") {
             out.detect = detect_imo_iwe_peak(xs_.data(), ys_.data(), n, win_det_params, cfg_.peak_ratio, W, H);
@@ -966,16 +932,21 @@ public:
             out.detect = detect_imo(
                 xs_.data(), ys_.data(), te_.data(), n, tc, win_det_params,
                 nullptr, nullptr, W, H,
-                cfg_.use_polarity ? pol_.data() : nullptr
+                cfg_.use_polarity ? pol_.data() : nullptr,
+                pool_ptr
             );
         }
         auto t2_det_end = Clock::now();
         out.v1_clusters = out.detect.n_clusters;
 
-        // 3b. Moduł II: Filtr epipolarny FOE (Normal Flow Cheirality)
+        // 3b. Moduł II: Filtr epipolarny FOE (Normal Flow Cheirality — równoległe SAE, S^2 scan, IRLS i klastry)
         double d_epi = 0.0;
         if (cfg_.epipolar) {
             auto t_epi_0 = Clock::now();
+            FoeEstParams foe_params;
+            foe_params.irls_iters = cfg_.irls_iters;
+            foe_params.min_median_grad_t = cfg_.foe_min_median_grad_t;
+
             NormalFlowFilterParams nf_params;
             nf_params.min_speed = cfg_.epipolar_min_speed;
             nf_params.min_viol_frac = cfg_.nf_min_viol_frac;
@@ -1002,12 +973,18 @@ public:
                     std::vector<ClusterCheiralityInfo> cinfo;
                     if (cfg_.use_polarity) {
                         PolarityTimeSurface pts = build_polarity_time_surfaces(
-                            xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H
+                            xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H, pool_ptr
                         );
-                        cinfo = filter_clusters_normal_flow(out.detect, pts, *vcam_override, intr, nf_params, priors_ptr);
+                        cinfo = filter_clusters_normal_flow(
+                            out.detect, pts, *vcam_override, intr, nf_params, priors_ptr, nullptr, pool_ptr
+                        );
                     } else {
-                        TimeSurface ts = build_time_surface(xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H);
-                        cinfo = filter_clusters_normal_flow(out.detect, ts, *vcam_override, intr, nf_params, priors_ptr);
+                        TimeSurface ts = build_time_surface(
+                            xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H, pool_ptr
+                        );
+                        cinfo = filter_clusters_normal_flow(
+                            out.detect, ts, *vcam_override, intr, nf_params, priors_ptr, nullptr, pool_ptr
+                        );
                     }
                     out.foe.valid = true;
                     out.foe.v_dir = (*vcam_override) / vcam_override->norm();
@@ -1016,12 +993,43 @@ public:
                     }
                 }
             } else {
-                // Tryb autonomiczny (wspólna ścieżka 2T i 1T gwarantuje 100% parytetu bitowego)
-                if (use_parallel) {
-                    worker_->wait();
-                } else {
-                    run_foe_pass1_and_zupt();
+                // Tryb autonomiczny (100% parytetu bitowego między 1T / 2T / 4T)
+                bool imu_stat = (n_imu > 0 && raw_acc != nullptr)
+                                    ? imu_is_stationary(imu_ts, cal_w, raw_acc, n_imu, tc)
+                                    : false;
+                FoePrediction par_pred;
+                if (cfg_.use_foe_smooth) {
+                    par_pred = foe_smoother_.predict(tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_);
                 }
+                const Vec3* vp = par_pred.has_pred ? &par_pred.v_pred : nullptr;
+
+                PolarityTimeSurface par_pts;
+                TimeSurface par_ts;
+                FoeEstimate par_foe1;
+                if (cfg_.use_polarity) {
+                    par_pts = build_polarity_time_surfaces(
+                        xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H, pool_ptr
+                    );
+                    if (!par_pts.empty()) {
+                        par_foe1 = estimate_foe_normal_flow(
+                            par_pts, intr, foe_params, nullptr, 0, 0, vp, pool_ptr
+                        );
+                    }
+                } else {
+                    par_ts = build_time_surface(
+                        xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H, pool_ptr
+                    );
+                    if (!par_ts.empty()) {
+                        par_foe1 = estimate_foe_normal_flow(
+                            par_ts, intr, foe_params, nullptr, 0, 0, vp, pool_ptr
+                        );
+                    }
+                }
+
+                // Hybrydowa bramka Visual-Inertial ZUPT (naprawa luki W1: stała prędkość translacji v=const)
+                const bool par_zupt_override = imu_stat && visual_motion_overrides_zupt(par_foe1);
+                const bool par_stationary = imu_stat && !par_zupt_override;
+
                 out.imu_stationary = par_stationary;
                 out.zupt_visual_override = par_zupt_override;
                 if (!par_stationary) {
@@ -1034,7 +1042,7 @@ public:
                                 out.detect, par_pts, intr, foe_params, nf_params,
                                 cfg_.use_joint_seg, cfg_.joint_min_imo_cells,
                                 sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_, priors_ptr,
-                                nullptr, &par_foe1, pred_ptr
+                                nullptr, &par_foe1, pred_ptr, pool_ptr
                             );
                         } else if (sm_ptr) {
                             sm_ptr->reset();
@@ -1045,7 +1053,7 @@ public:
                                 out.detect, par_ts, intr, foe_params, nf_params,
                                 cfg_.use_joint_seg, cfg_.joint_min_imo_cells,
                                 sm_ptr, tc, sm_imu_ts, sm_cal_w, sm_n_imu, lag_s_, priors_ptr,
-                                nullptr, &par_foe1, pred_ptr
+                                nullptr, &par_foe1, pred_ptr, pool_ptr
                             );
                         } else if (sm_ptr) {
                             sm_ptr->reset();
@@ -1263,7 +1271,7 @@ private:
     DetectParams det_params_;
     DvsSortTracker tracker_;
     FoeTemporalSmoother foe_smoother_;
-    std::unique_ptr<PersistentWorker> worker_;
+    std::unique_ptr<PersistentThreadPool> pool_;
 
     // Bufory wielokrotnego użytku (zero alokacji sterty per okno w pętli głównej)
     EventWindow win_;

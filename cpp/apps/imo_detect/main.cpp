@@ -261,7 +261,7 @@ int main(int argc, char** argv) {
                   << "  --epipolar      Włącz filtr epipolarny Normal Flow Cheirality (Moduł II)\n"
                   << "  --foe-source S  Źródło FOE: events (bez GT!) lub oracle (GT velocity)\n"
                   << "  --track         Włącz tracker międzyklatkowy DVS-SORT (Moduł III)\n"
-                  << "  --threads N     Liczba wątków roboczych (2 = równoległe M1 || M2 Pass 1)\n"
+                  << "  --threads N     Liczba wątków roboczych puli C++17 (np. 1, 2 lub 4 na RPi 5)\n"
                   << "  --json FILE     Zapisz podsumowanie metryk do pliku JSON\n"
                   << "  --viz DIR       Katalog zapisu wizualizacji (włącza rendering klatek)\n"
                   << "  --viz-mode M    Tryb: both (2*W x H), sensor (W x H), warped (W x H)\n"
@@ -414,7 +414,6 @@ int main(int argc, char** argv) {
     }
 
     // 4. Konfiguracja i inicjalizacja wydzielonej klasy ImoPipeline (M1 + M2 + M3)
-    const bool use_oracle_or_vcam = (a.has_vcam_override || a.foe_source == "oracle");
     PipelineConfig pcfg;
     pcfg.sensor = sensor_cfg;
     pcfg.slice_mode = (a.slice_mode == "adaptive") ? SliceMode::Adaptive : SliceMode::Fixed;
@@ -458,7 +457,7 @@ int main(int argc, char** argv) {
     pcfg.merge_gap_cells = a.merge_gap_cells;
     pcfg.refine_close = a.refine_close;
     pcfg.refine_fill = a.refine_fill;
-    pcfg.threads = use_oracle_or_vcam ? 1 : a.threads;
+    pcfg.threads = a.threads;
 
     ImoPipeline pipeline(pcfg);
 
@@ -503,7 +502,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    const bool parallel_m1_m2 = pipeline.is_parallel_m1_m2();
+    const int active_threads = pipeline.num_threads();
 
     std::cout << "================================================================================\n";
     std::cout << "  IMO DETECTOR (ImoPipeline C++17) | Sekwencja: " << seq_p.filename().string() << "\n";
@@ -813,7 +812,8 @@ int main(int argc, char** argv) {
         std::cout << "  Kontrast IWE (śr.)       : Var = " << std::setprecision(4) << avg_iwe_var
                   << ", Max Peak = " << std::setprecision(1) << avg_iwe_peak << " ev/px\n";
     }
-    std::cout << "  Wątki obliczeniowe       : " << (parallel_m1_m2 ? "2 (równoległe M1 || M2 Pass 1)" : "1 (sekwencyjnie)") << "\n";
+    std::cout << "  Wątki obliczeniowe       : " << active_threads
+              << (active_threads > 1 ? " (równoległa pula C++17: undist/warp/M1/M2)" : " (sekwencyjnie)") << "\n";
     std::cout << "  Średnia przepustowość     : " << std::setprecision(2) << throughput_mev << " Mev/s\n";
     double rt_factor = (total_simulated_s * 1000.0) / std::max(total_time_ms, 1e-6);
     std::cout << "  Współczynnik czasu rzecz.: " << std::setprecision(2) << rt_factor
@@ -850,7 +850,7 @@ int main(int argc, char** argv) {
                << "  \"lag_sync_reason\": \"" << lag_sync.reason << "\",\n"
                << "  \"lag_sync_time_ms\": " << lag_sync.elapsed_ms << ",\n"
                << "  \"no_comp\": " << (a.no_comp ? "true" : "false") << ",\n"
-               << "  \"threads\": " << (parallel_m1_m2 ? 2 : 1) << ",\n"
+               << "  \"threads\": " << active_threads << ",\n"
                << "  \"log_contrast\": " << (a.log_contrast ? "true" : "false") << ",\n"
                << "  \"use_polarity\": " << (a.use_polarity ? "true" : "false") << ",\n"
                << "  \"detector_mode\": \"" << a.detector_mode << "\",\n"

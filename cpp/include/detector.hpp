@@ -45,8 +45,9 @@ struct DetectResult {
     int grid_h = 0;
 };
 
-// Szybki separowalny filtr pudełkowy 2D (bezpośrednia wektoryzacja SIMD dla r=2/r=3 + sliding window dla dowolnego r)
-// z dokładną replikacją krawędzi (równoważny 2D SAT / mode="edge" w NumPy, zero alokacji per wywołanie)
+// Szybki separowalny filtr pudełkowy 2D z buforem pierścieniowym w pamięci L1 (r=2/r=3)
+// oraz dokładną replikacją krawędzi (równoważny 2D SAT / mode="edge" w NumPy, 0 ULP różnicy,
+// bez zapisu pełnej klatki tmp_h do RAM — krytyczne dla 4 rdzeni dzielących L3 2 MB na Raspberry Pi 5).
 inline void box_blur(const float* img, float* out, int W, int H, int r) {
     const size_t N = static_cast<size_t>(W) * static_cast<size_t>(H);
     if (r <= 0 || W <= 0 || H <= 0) {
@@ -54,18 +55,19 @@ inline void box_blur(const float* img, float* out, int W, int H, int r) {
         return;
     }
 
-    thread_local std::vector<float> tmp_h;
-    if (tmp_h.size() < N) tmp_h.resize(N);
-
     const int k = 2 * r + 1;
     const float inv_k_f = static_cast<float>(1.0 / static_cast<double>(k));
 
-    // Szybka ścieżka SIMD bez zależności międzyiteracyjnych dla typowych promieni r=2 (okna <25 ms, SAE) i r=3 (40 ms)
+    // Szybka ścieżka SIMD z buforem pierścieniowym (7 wierszy = ~18 KB w L1D) dla r=3
     if (r == 3 && W >= 7 && H >= 7) {
-        // 1. Przebieg poziomy 7-punktowy (wektoryzowalny AVX2 / ARM NEON)
-        for (int y = 0; y < H; ++y) {
-            const float* row = img + static_cast<size_t>(y) * W;
-            float* hrow = tmp_h.data() + static_cast<size_t>(y) * W;
+        thread_local std::vector<float> ring;
+        const size_t ring_sz = static_cast<size_t>(7) * static_cast<size_t>(W);
+        if (ring.size() < ring_sz) ring.resize(ring_sz);
+        float* rbase = ring.data();
+        const int lm = W - 1;
+
+        auto horiz_r3 = [&](int ry, float* hrow) {
+            const float* row = img + static_cast<size_t>(ry) * W;
             hrow[0] = (4.0f * row[0] + row[1] + row[2] + row[3]) * inv_k_f;
             hrow[1] = (3.0f * row[0] + row[1] + row[2] + row[3] + row[4]) * inv_k_f;
             hrow[2] = (2.0f * row[0] + row[1] + row[2] + row[3] + row[4] + row[5]) * inv_k_f;
@@ -73,20 +75,26 @@ inline void box_blur(const float* img, float* out, int W, int H, int r) {
                 hrow[x] = (row[x - 3] + row[x - 2] + row[x - 1] + row[x]
                          + row[x + 1] + row[x + 2] + row[x + 3]) * inv_k_f;
             }
-            const int lm = W - 1;
             hrow[lm - 2] = (row[lm - 5] + row[lm - 4] + row[lm - 3] + row[lm - 2] + row[lm - 1] + 2.0f * row[lm]) * inv_k_f;
             hrow[lm - 1] = (row[lm - 4] + row[lm - 3] + row[lm - 2] + row[lm - 1] + 3.0f * row[lm]) * inv_k_f;
             hrow[lm]     = (row[lm - 3] + row[lm - 2] + row[lm - 1] + 4.0f * row[lm]) * inv_k_f;
+        };
+
+        for (int ry = 0; ry <= 3; ++ry) {
+            horiz_r3(ry, rbase + static_cast<size_t>(ry) * W);
         }
-        // 2. Przebieg pionowy 7-punktowy (wektoryzowalny wiersz-po-wierszu)
         for (int y = 0; y < H; ++y) {
-            const float* rm3 = tmp_h.data() + static_cast<size_t>(std::max(0, y - 3)) * W;
-            const float* rm2 = tmp_h.data() + static_cast<size_t>(std::max(0, y - 2)) * W;
-            const float* rm1 = tmp_h.data() + static_cast<size_t>(std::max(0, y - 1)) * W;
-            const float* r0  = tmp_h.data() + static_cast<size_t>(y) * W;
-            const float* rp1 = tmp_h.data() + static_cast<size_t>(std::min(H - 1, y + 1)) * W;
-            const float* rp2 = tmp_h.data() + static_cast<size_t>(std::min(H - 1, y + 2)) * W;
-            const float* rp3 = tmp_h.data() + static_cast<size_t>(std::min(H - 1, y + 3)) * W;
+            if (y >= 1 && y + 3 < H) {
+                const int ry = y + 3;
+                horiz_r3(ry, rbase + static_cast<size_t>(ry % 7) * W);
+            }
+            const float* rm3 = rbase + static_cast<size_t>(std::max(0, y - 3) % 7) * W;
+            const float* rm2 = rbase + static_cast<size_t>(std::max(0, y - 2) % 7) * W;
+            const float* rm1 = rbase + static_cast<size_t>(std::max(0, y - 1) % 7) * W;
+            const float* r0  = rbase + static_cast<size_t>(y % 7) * W;
+            const float* rp1 = rbase + static_cast<size_t>(std::min(H - 1, y + 1) % 7) * W;
+            const float* rp2 = rbase + static_cast<size_t>(std::min(H - 1, y + 2) % 7) * W;
+            const float* rp3 = rbase + static_cast<size_t>(std::min(H - 1, y + 3) % 7) * W;
             float* orow = out + static_cast<size_t>(y) * W;
             for (int x = 0; x < W; ++x) {
                 orow[x] = (rm3[x] + rm2[x] + rm1[x] + r0[x] + rp1[x] + rp2[x] + rp3[x]) * inv_k_f;
@@ -95,27 +103,38 @@ inline void box_blur(const float* img, float* out, int W, int H, int r) {
         return;
     }
 
+    // Szybka ścieżka SIMD z buforem pierścieniowym (5 wierszy = ~12.8 KB w L1D) dla r=2
     if (r == 2 && W >= 5 && H >= 5) {
-        // 1. Przebieg poziomy 5-punktowy (wektoryzowalny AVX2 / ARM NEON)
-        for (int y = 0; y < H; ++y) {
-            const float* row = img + static_cast<size_t>(y) * W;
-            float* hrow = tmp_h.data() + static_cast<size_t>(y) * W;
+        thread_local std::vector<float> ring;
+        const size_t ring_sz = static_cast<size_t>(5) * static_cast<size_t>(W);
+        if (ring.size() < ring_sz) ring.resize(ring_sz);
+        float* rbase = ring.data();
+        const int lm = W - 1;
+
+        auto horiz_r2 = [&](int ry, float* hrow) {
+            const float* row = img + static_cast<size_t>(ry) * W;
             hrow[0] = (3.0f * row[0] + row[1] + row[2]) * inv_k_f;
             hrow[1] = (2.0f * row[0] + row[1] + row[2] + row[3]) * inv_k_f;
             for (int x = 2; x < W - 2; ++x) {
                 hrow[x] = (row[x - 2] + row[x - 1] + row[x] + row[x + 1] + row[x + 2]) * inv_k_f;
             }
-            const int lm = W - 1;
             hrow[lm - 1] = (row[lm - 3] + row[lm - 2] + row[lm - 1] + 2.0f * row[lm]) * inv_k_f;
             hrow[lm]     = (row[lm - 2] + row[lm - 1] + 3.0f * row[lm]) * inv_k_f;
+        };
+
+        for (int ry = 0; ry <= 2; ++ry) {
+            horiz_r2(ry, rbase + static_cast<size_t>(ry) * W);
         }
-        // 2. Przebieg pionowy 5-punktowy (wektoryzowalny wiersz-po-wierszu)
         for (int y = 0; y < H; ++y) {
-            const float* rm2 = tmp_h.data() + static_cast<size_t>(std::max(0, y - 2)) * W;
-            const float* rm1 = tmp_h.data() + static_cast<size_t>(std::max(0, y - 1)) * W;
-            const float* r0  = tmp_h.data() + static_cast<size_t>(y) * W;
-            const float* rp1 = tmp_h.data() + static_cast<size_t>(std::min(H - 1, y + 1)) * W;
-            const float* rp2 = tmp_h.data() + static_cast<size_t>(std::min(H - 1, y + 2)) * W;
+            if (y >= 1 && y + 2 < H) {
+                const int ry = y + 2;
+                horiz_r2(ry, rbase + static_cast<size_t>(ry % 5) * W);
+            }
+            const float* rm2 = rbase + static_cast<size_t>(std::max(0, y - 2) % 5) * W;
+            const float* rm1 = rbase + static_cast<size_t>(std::max(0, y - 1) % 5) * W;
+            const float* r0  = rbase + static_cast<size_t>(y % 5) * W;
+            const float* rp1 = rbase + static_cast<size_t>(std::min(H - 1, y + 1) % 5) * W;
+            const float* rp2 = rbase + static_cast<size_t>(std::min(H - 1, y + 2) % 5) * W;
             float* orow = out + static_cast<size_t>(y) * W;
             for (int x = 0; x < W; ++x) {
                 orow[x] = (rm2[x] + rm1[x] + r0[x] + rp1[x] + rp2[x]) * inv_k_f;
@@ -125,6 +144,8 @@ inline void box_blur(const float* img, float* out, int W, int H, int r) {
     }
 
     // Ścieżka ogólna dla dowolnego promienia r (1D sliding window)
+    thread_local std::vector<float> tmp_h;
+    if (tmp_h.size() < N) tmp_h.resize(N);
     thread_local std::vector<float> col_sum;
     if (col_sum.size() < static_cast<size_t>(W)) col_sum.resize(static_cast<size_t>(W));
     const double inv_k_d = 1.0 / static_cast<double>(k);
@@ -206,26 +227,205 @@ inline bool residual_map(const float* xs, const float* ys, const double* te,
                          std::vector<float>& out_D, std::vector<float>& out_S,
                          std::vector<float>* out_E = nullptr, std::vector<float>* out_L = nullptr,
                          int W = DEFAULT_W, int H = DEFAULT_H, float eps = 1e-12f,
-                         const uint8_t* pol = nullptr) {
+                         const uint8_t* pol = nullptr,
+                         PersistentThreadPool* pool = nullptr) {
     const size_t img_size = static_cast<size_t>(W) * static_cast<size_t>(H);
     if (out_D.size() != img_size) out_D.resize(img_size);
     if (out_S.size() != img_size) out_S.resize(img_size);
 
     const float max_x = static_cast<float>(W - 1);
     const float max_y = static_cast<float>(H - 1);
+    const bool use_mt = (pool != nullptr && pool->num_threads() > 1);
 
     if (pol == nullptr) {
         thread_local std::vector<float> E_buf, L_buf, tmp_buf;
-        E_buf.assign(img_size, 0.0f);
-        L_buf.assign(img_size, 0.0f);
+        if (E_buf.size() != img_size) E_buf.resize(img_size);
+        if (L_buf.size() != img_size) L_buf.resize(img_size);
         if (tmp_buf.size() < img_size) tmp_buf.resize(img_size);
 
         float* Ep = E_buf.data();
         float* Lp = L_buf.data();
         size_t cnt_e = 0, cnt_l = 0;
 
+        if (use_mt) {
+            pool->parallel_tasks(2, [&](size_t ch) {
+                float* dst = (ch == 0) ? Ep : Lp;
+                std::fill(dst, dst + img_size, 0.0f);
+                size_t local_cnt = 0;
+                const bool want_early = (ch == 0);
+                for (size_t i = 0; i < n; ++i) {
+                    if ((te[i] < tc) != want_early) continue;
+                    ++local_cnt;
+                    float x = xs[i];
+                    float y = ys[i];
+                    if (x < 0.0f || x >= max_x || y < 0.0f || y >= max_y) continue;
+                    int x0 = static_cast<int>(x);
+                    int y0 = static_cast<int>(y);
+                    float ax = x - static_cast<float>(x0);
+                    float ay = y - static_cast<float>(y0);
+                    float om_ax = 1.0f - ax;
+                    float om_ay = 1.0f - ay;
+                    size_t idx = static_cast<size_t>(y0) * W + x0;
+                    dst[idx]         += om_ax * om_ay;
+                    dst[idx + 1]     += ax * om_ay;
+                    dst[idx + W]     += om_ax * ay;
+                    dst[idx + W + 1] += ax * ay;
+                }
+                if (ch == 0) cnt_e = local_cnt; else cnt_l = local_cnt;
+            });
+        } else {
+            std::fill(Ep, Ep + img_size, 0.0f);
+            std::fill(Lp, Lp + img_size, 0.0f);
+            for (size_t i = 0; i < n; ++i) {
+                bool is_early = (te[i] < tc);
+                if (is_early) ++cnt_e; else ++cnt_l;
+                float x = xs[i];
+                float y = ys[i];
+                if (x < 0.0f || x >= max_x || y < 0.0f || y >= max_y) continue;
+                int x0 = static_cast<int>(x);
+                int y0 = static_cast<int>(y);
+                float ax = x - static_cast<float>(x0);
+                float ay = y - static_cast<float>(y0);
+                float om_ax = 1.0f - ax;
+                float om_ay = 1.0f - ay;
+                size_t idx = static_cast<size_t>(y0) * W + x0;
+                float* dst = is_early ? Ep : Lp;
+                dst[idx]         += om_ax * om_ay;
+                dst[idx + 1]     += ax * om_ay;
+                dst[idx + W]     += om_ax * ay;
+                dst[idx + W + 1] += ax * ay;
+            }
+        }
+        if (cnt_e == 0 || cnt_l == 0) return false;
+
+        double sum_E = 0.0, sum_L = 0.0;
+        if (use_mt) {
+            pool->parallel_tasks(2, [&](size_t ch) {
+                const float* src = (ch == 0) ? Ep : Lp;
+                double s = 0.0;
+                for (size_t i = 0; i < img_size; ++i) s += static_cast<double>(src[i]);
+                if (ch == 0) sum_E = s; else sum_L = s;
+            });
+        } else {
+            for (size_t i = 0; i < img_size; ++i) {
+                sum_E += static_cast<double>(Ep[i]);
+                sum_L += static_cast<double>(Lp[i]);
+            }
+        }
+        if (sum_E < 1.0 || sum_L < 1.0) return false;
+
+        const float inv_E = static_cast<float>(1.0 / sum_E);
+        const float inv_L = static_cast<float>(1.0 / sum_L);
+        if (use_mt) {
+            float* chans[2] = {Ep, Lp};
+            const float scales[2] = {inv_E, inv_L};
+            pool->parallel_tasks(2, [&](size_t ch) {
+                float* buf = chans[ch];
+                const float sc = scales[ch];
+                for (size_t i = 0; i < img_size; ++i) buf[i] *= sc;
+                thread_local std::vector<float> local_tmp;
+                if (local_tmp.size() < img_size) local_tmp.resize(img_size);
+                box_blur(buf, local_tmp.data(), W, H, r);
+                box_blur(local_tmp.data(), buf, W, H, r);
+            });
+        } else {
+            for (size_t i = 0; i < img_size; ++i) {
+                Ep[i] *= inv_E;
+                Lp[i] *= inv_L;
+            }
+            box_blur(Ep, tmp_buf.data(), W, H, r);
+            box_blur(tmp_buf.data(), Ep, W, H, r);
+            box_blur(Lp, tmp_buf.data(), W, H, r);
+            box_blur(tmp_buf.data(), Lp, W, H, r);
+        }
+
+        float* d_ptr = out_D.data();
+        float* s_ptr = out_S.data();
+        auto combine_mono = [&](size_t b, size_t e) {
+            for (size_t i = b; i < e; ++i) {
+                float s = Ep[i] + Lp[i];
+                s_ptr[i] = s;
+                d_ptr[i] = std::abs(Ep[i] - Lp[i]) / (s + eps);
+            }
+        };
+        if (use_mt) pool->parallel_for(img_size, combine_mono);
+        else combine_mono(0, img_size);
+
+        if (out_E) out_E->assign(Ep, Ep + img_size);
+        if (out_L) out_L->assign(Lp, Lp + img_size);
+        return true;
+    }
+
+    // Tryb Dual-Channel ON/OFF (pol != nullptr): 4 niezależne kanały Ep, Em, Lp, Lm
+    // (100% bitowo identyczne z 1T: każdy kanał akumuluje zdarzenia w tej samej rosnącej kolejności indeksów!)
+    thread_local std::vector<float> Ep_buf, Em_buf, Lp_buf, Lm_buf, tmp_buf;
+    if (Ep_buf.size() != img_size) Ep_buf.resize(img_size);
+    if (Em_buf.size() != img_size) Em_buf.resize(img_size);
+    if (Lp_buf.size() != img_size) Lp_buf.resize(img_size);
+    if (Lm_buf.size() != img_size) Lm_buf.resize(img_size);
+    if (!use_mt && tmp_buf.size() < img_size) tmp_buf.resize(img_size);
+
+    float* Ep = Ep_buf.data();
+    float* Em = Em_buf.data();
+    float* Lp = Lp_buf.data();
+    float* Lm = Lm_buf.data();
+    size_t cnt_e = 0, cnt_l = 0;
+
+    double sum_E = 0.0;
+    double sum_L = 0.0;
+
+    if (use_mt) {
+        float* chans[4] = {Ep, Em, Lp, Lm};
+        size_t ch_cnt[4] = {0, 0, 0, 0};
+        double ch_sum[4] = {0.0, 0.0, 0.0, 0.0};
+        // Szybki podział [0, mid) vs [mid, n) gdy strumień jest monotoniczny czasowo (2x mniej odczytów!)
+        const bool mono = (n >= 2 && te[0] <= te[n - 1] && te[n / 2] >= te[0] && te[n / 2] <= te[n - 1]);
+        const size_t mid = mono ? static_cast<size_t>(std::lower_bound(te, te + n, tc) - te) : 0;
+        const bool split_ok = mono && (mid == 0 || te[mid - 1] < tc) && (mid == n || te[mid] >= tc);
+
+        pool->parallel_tasks(4, [&](size_t ch) {
+            float* dst = chans[ch];
+            std::fill(dst, dst + img_size, 0.0f);
+            const bool want_early = (ch < 2);
+            const bool want_on = ((ch & 1) == 0);
+            const size_t i_beg = split_ok ? (want_early ? 0 : mid) : 0;
+            const size_t i_end = split_ok ? (want_early ? mid : n) : n;
+            size_t local_cnt = 0;
+            for (size_t i = i_beg; i < i_end; ++i) {
+                if (!split_ok && ((te[i] < tc) != want_early)) continue;
+                if ((pol[i] > 0) != want_on) continue;
+                ++local_cnt;
+                float x = xs[i];
+                float y = ys[i];
+                if (x < 0.0f || x >= max_x || y < 0.0f || y >= max_y) continue;
+                int x0 = static_cast<int>(x);
+                int y0 = static_cast<int>(y);
+                float ax = x - static_cast<float>(x0);
+                float ay = y - static_cast<float>(y0);
+                float om_ax = 1.0f - ax;
+                float om_ay = 1.0f - ay;
+                size_t idx = static_cast<size_t>(y0) * W + x0;
+                dst[idx]         += om_ax * om_ay;
+                dst[idx + 1]     += ax * om_ay;
+                dst[idx + W]     += om_ax * ay;
+                dst[idx + W + 1] += ax * ay;
+            }
+            ch_cnt[ch] = local_cnt;
+            double s = 0.0;
+            for (size_t i = 0; i < img_size; ++i) s += static_cast<double>(dst[i]);
+            ch_sum[ch] = s;
+        });
+        cnt_e = ch_cnt[0] + ch_cnt[1];
+        cnt_l = ch_cnt[2] + ch_cnt[3];
+        sum_E = ch_sum[0] + ch_sum[1];
+        sum_L = ch_sum[2] + ch_sum[3];
+    } else {
+        std::fill(Ep, Ep + img_size, 0.0f);
+        std::fill(Em, Em + img_size, 0.0f);
+        std::fill(Lp, Lp + img_size, 0.0f);
+        std::fill(Lm, Lm + img_size, 0.0f);
         for (size_t i = 0; i < n; ++i) {
-            bool is_early = (te[i] < tc);
+            const bool is_early = (te[i] < tc);
             if (is_early) ++cnt_e; else ++cnt_l;
             float x = xs[i];
             float y = ys[i];
@@ -237,90 +437,21 @@ inline bool residual_map(const float* xs, const float* ys, const double* te,
             float om_ax = 1.0f - ax;
             float om_ay = 1.0f - ay;
             size_t idx = static_cast<size_t>(y0) * W + x0;
-            float* dst = is_early ? Ep : Lp;
+            const bool is_on = (pol[i] > 0);
+            float* dst = is_early ? (is_on ? Ep : Em) : (is_on ? Lp : Lm);
             dst[idx]         += om_ax * om_ay;
             dst[idx + 1]     += ax * om_ay;
             dst[idx + W]     += om_ax * ay;
             dst[idx + W + 1] += ax * ay;
         }
-        if (cnt_e == 0 || cnt_l == 0) return false;
-
-        double sum_E = 0.0, sum_L = 0.0;
         for (size_t i = 0; i < img_size; ++i) {
-            sum_E += static_cast<double>(Ep[i]);
-            sum_L += static_cast<double>(Lp[i]);
+            sum_E += static_cast<double>(Ep[i]) + static_cast<double>(Em[i]);
+            sum_L += static_cast<double>(Lp[i]) + static_cast<double>(Lm[i]);
         }
-        if (sum_E < 1.0 || sum_L < 1.0) return false;
-
-        const float inv_E = static_cast<float>(1.0 / sum_E);
-        const float inv_L = static_cast<float>(1.0 / sum_L);
-        for (size_t i = 0; i < img_size; ++i) {
-            Ep[i] *= inv_E;
-            Lp[i] *= inv_L;
-        }
-
-        box_blur(Ep, tmp_buf.data(), W, H, r);
-        box_blur(tmp_buf.data(), Ep, W, H, r);
-        box_blur(Lp, tmp_buf.data(), W, H, r);
-        box_blur(tmp_buf.data(), Lp, W, H, r);
-
-        float* d_ptr = out_D.data();
-        float* s_ptr = out_S.data();
-        for (size_t i = 0; i < img_size; ++i) {
-            float s = Ep[i] + Lp[i];
-            s_ptr[i] = s;
-            d_ptr[i] = std::abs(Ep[i] - Lp[i]) / (s + eps);
-        }
-
-        if (out_E) out_E->assign(Ep, Ep + img_size);
-        if (out_L) out_L->assign(Lp, Lp + img_size);
-        return true;
-    }
-
-    // Tryb Dual-Channel ON/OFF (pol != nullptr): 1 przebieg bezpośrednio do Ep, Em, Lp, Lm (zero kopii zdarzeń!)
-    thread_local std::vector<float> Ep_buf, Em_buf, Lp_buf, Lm_buf, tmp_buf;
-    Ep_buf.assign(img_size, 0.0f);
-    Em_buf.assign(img_size, 0.0f);
-    Lp_buf.assign(img_size, 0.0f);
-    Lm_buf.assign(img_size, 0.0f);
-    if (tmp_buf.size() < img_size) tmp_buf.resize(img_size);
-
-    float* Ep = Ep_buf.data();
-    float* Em = Em_buf.data();
-    float* Lp = Lp_buf.data();
-    float* Lm = Lm_buf.data();
-    size_t cnt_e = 0, cnt_l = 0;
-
-    for (size_t i = 0; i < n; ++i) {
-        const bool is_early = (te[i] < tc);
-        if (is_early) ++cnt_e; else ++cnt_l;
-        float x = xs[i];
-        float y = ys[i];
-        if (x < 0.0f || x >= max_x || y < 0.0f || y >= max_y) continue;
-        int x0 = static_cast<int>(x);
-        int y0 = static_cast<int>(y);
-        float ax = x - static_cast<float>(x0);
-        float ay = y - static_cast<float>(y0);
-        float om_ax = 1.0f - ax;
-        float om_ay = 1.0f - ay;
-        size_t idx = static_cast<size_t>(y0) * W + x0;
-        const bool is_on = (pol[i] > 0);
-        float* dst = is_early ? (is_on ? Ep : Em) : (is_on ? Lp : Lm);
-        dst[idx]         += om_ax * om_ay;
-        dst[idx + 1]     += ax * om_ay;
-        dst[idx + W]     += om_ax * ay;
-        dst[idx + W + 1] += ax * ay;
     }
 
     if (cnt_e == 0 || cnt_l == 0) {
         return false;
-    }
-
-    double sum_E = 0.0;
-    double sum_L = 0.0;
-    for (size_t i = 0; i < img_size; ++i) {
-        sum_E += static_cast<double>(Ep[i]) + static_cast<double>(Em[i]);
-        sum_L += static_cast<double>(Lp[i]) + static_cast<double>(Lm[i]);
     }
     if (sum_E < 1.0 || sum_L < 1.0) {
         return false;
@@ -328,31 +459,48 @@ inline bool residual_map(const float* xs, const float* ys, const double* te,
 
     const float inv_E = static_cast<float>(1.0 / sum_E);
     const float inv_L = static_cast<float>(1.0 / sum_L);
-    for (size_t i = 0; i < img_size; ++i) {
-        Ep[i] *= inv_E;
-        Em[i] *= inv_E;
-        Lp[i] *= inv_L;
-        Lm[i] *= inv_L;
+    if (use_mt) {
+        float* chans[4] = {Ep, Em, Lp, Lm};
+        const float scales[4] = {inv_E, inv_E, inv_L, inv_L};
+        pool->parallel_tasks(4, [&](size_t ch) {
+            float* buf = chans[ch];
+            const float sc = scales[ch];
+            for (size_t i = 0; i < img_size; ++i) buf[i] *= sc;
+            thread_local std::vector<float> local_tmp;
+            if (local_tmp.size() < img_size) local_tmp.resize(img_size);
+            box_blur(buf, local_tmp.data(), W, H, r);
+            box_blur(local_tmp.data(), buf, W, H, r);
+        });
+    } else {
+        for (size_t i = 0; i < img_size; ++i) {
+            Ep[i] *= inv_E;
+            Em[i] *= inv_E;
+            Lp[i] *= inv_L;
+            Lm[i] *= inv_L;
+        }
+        float* tmp = tmp_buf.data();
+        box_blur(Ep, tmp, W, H, r);
+        box_blur(tmp, Ep, W, H, r);
+        box_blur(Em, tmp, W, H, r);
+        box_blur(tmp, Em, W, H, r);
+
+        box_blur(Lp, tmp, W, H, r);
+        box_blur(tmp, Lp, W, H, r);
+        box_blur(Lm, tmp, W, H, r);
+        box_blur(tmp, Lm, W, H, r);
     }
-
-    float* tmp = tmp_buf.data();
-    box_blur(Ep, tmp, W, H, r);
-    box_blur(tmp, Ep, W, H, r);
-    box_blur(Em, tmp, W, H, r);
-    box_blur(tmp, Em, W, H, r);
-
-    box_blur(Lp, tmp, W, H, r);
-    box_blur(tmp, Lp, W, H, r);
-    box_blur(Lm, tmp, W, H, r);
-    box_blur(tmp, Lm, W, H, r);
 
     float* s_ptr = out_S.data();
     float* d_ptr = out_D.data();
-    for (size_t i = 0; i < img_size; ++i) {
-        float s = Ep[i] + Em[i] + Lp[i] + Lm[i];
-        s_ptr[i] = s;
-        d_ptr[i] = (std::abs(Ep[i] - Lp[i]) + std::abs(Em[i] - Lm[i])) / (s + eps);
-    }
+    auto combine_pol = [&](size_t b, size_t e) {
+        for (size_t i = b; i < e; ++i) {
+            float s = Ep[i] + Em[i] + Lp[i] + Lm[i];
+            s_ptr[i] = s;
+            d_ptr[i] = (std::abs(Ep[i] - Lp[i]) + std::abs(Em[i] - Lm[i])) / (s + eps);
+        }
+    };
+    if (use_mt) pool->parallel_for(img_size, combine_pol);
+    else combine_pol(0, img_size);
 
     if (out_E) {
         out_E->resize(img_size);
@@ -511,21 +659,22 @@ inline std::vector<bool> fill_holes(const std::vector<bool>& g, int W, int H) {
     return out;
 }
 
-// Główna funkcja detekcji IMO v0 (z opcjonalną separacją kanałów polaryzacji ON/OFF)
+// Główna funkcja detekcji IMO v0 (z opcjonalną separacją kanałów polaryzacji ON/OFF i pulą wątków)
 inline DetectResult detect_imo(const float* xs, const float* ys,
                                const double* te, size_t n, double tc,
                                const DetectParams& params = DetectParams(),
                                std::vector<float>* out_E = nullptr,
                                std::vector<float>* out_L = nullptr,
                                int W = DEFAULT_W, int H = DEFAULT_H,
-                               const uint8_t* pol = nullptr) {
+                               const uint8_t* pol = nullptr,
+                               PersistentThreadPool* pool = nullptr) {
     DetectResult result;
     result.is_imo.assign(n, false);
     result.event_cluster.assign(n, 0);
     result.n_clusters = 0;
 
     thread_local std::vector<float> D, S;
-    if (!residual_map(xs, ys, te, n, tc, params.blur, D, S, out_E, out_L, W, H, 1e-12f, pol)) {
+    if (!residual_map(xs, ys, te, n, tc, params.blur, D, S, out_E, out_L, W, H, 1e-12f, pol, pool)) {
         return result;
     }
 
@@ -535,27 +684,60 @@ inline DetectResult detect_imo(const float* xs, const float* ys,
 
     float s_thresh = static_cast<float>(params.support * s_mean);
 
-    // Redukcja na siatkę komórek 4x4 px (downsampling)
+    // Redukcja na siatkę komórek 4x4 px (downsampling — zapis przez uint8_t, zero wyścigu na std::vector<bool>)
     int Wg = W / CELL_SIZE; // 160
     int Hg = H / CELL_SIZE; // 120
     std::vector<bool> g(Wg * Hg, false);
 
-    for (int cy = 0; cy < Hg; ++cy) {
-        for (int cx = 0; cx < Wg; ++cx) {
-            int count = 0;
-            for (int dy = 0; dy < CELL_SIZE; ++dy) {
-                int py = cy * CELL_SIZE + dy;
-                for (int dx = 0; dx < CELL_SIZE; ++dx) {
-                    int px = cx * CELL_SIZE + dx;
-                    int pidx = py * W + px;
-                    if (D[pidx] >= params.tau && S[pidx] >= s_thresh) {
-                        ++count;
+    if (pool && pool->num_threads() > 1 && Hg >= 8) {
+        thread_local std::vector<uint8_t> g_u8;
+        g_u8.assign(static_cast<size_t>(Wg) * static_cast<size_t>(Hg), 0);
+        uint8_t* g_u8_ptr = g_u8.data();
+        const float* Dp = D.data();
+        const float* Sp = S.data();
+        const float tau = params.tau;
+        pool->parallel_for(static_cast<size_t>(Hg), [&](size_t cy_b, size_t cy_e) {
+            for (size_t cy = cy_b; cy < cy_e; ++cy) {
+                uint8_t* grow = g_u8_ptr + cy * static_cast<size_t>(Wg);
+                for (int cx = 0; cx < Wg; ++cx) {
+                    int count = 0;
+                    for (int dy = 0; dy < CELL_SIZE; ++dy) {
+                        int py = static_cast<int>(cy) * CELL_SIZE + dy;
+                        int row_off = py * W + cx * CELL_SIZE;
+                        for (int dx = 0; dx < CELL_SIZE; ++dx) {
+                            int pidx = row_off + dx;
+                            if (Dp[pidx] >= tau && Sp[pidx] >= s_thresh) {
+                                ++count;
+                            }
+                        }
+                    }
+                    if (count >= 5) {
+                        grow[cx] = 1;
                     }
                 }
             }
-            // mean >= 0.3 na bloku 16 pikseli oznacza count >= 5
-            if (count >= 5) {
-                g[cy * Wg + cx] = true;
+        });
+        for (size_t i = 0; i < g_u8.size(); ++i) {
+            if (g_u8[i]) g[i] = true;
+        }
+    } else {
+        for (int cy = 0; cy < Hg; ++cy) {
+            for (int cx = 0; cx < Wg; ++cx) {
+                int count = 0;
+                for (int dy = 0; dy < CELL_SIZE; ++dy) {
+                    int py = cy * CELL_SIZE + dy;
+                    for (int dx = 0; dx < CELL_SIZE; ++dx) {
+                        int px = cx * CELL_SIZE + dx;
+                        int pidx = py * W + px;
+                        if (D[pidx] >= params.tau && S[pidx] >= s_thresh) {
+                            ++count;
+                        }
+                    }
+                }
+                // mean >= 0.3 na bloku 16 pikseli oznacza count >= 5
+                if (count >= 5) {
+                    g[cy * Wg + cx] = true;
+                }
             }
         }
     }
@@ -639,22 +821,59 @@ inline DetectResult detect_imo(const float* xs, const float* ys,
         }
     }
 
-    // Przypisanie etykiety IMO do pojedynczych zdarzeń (bez std::floor)
+    // Przypisanie etykiety IMO do pojedynczych zdarzeń (bez std::floor; opcjonalnie równolegle na puli wątków)
     constexpr float inv_cell = 1.0f / static_cast<float>(CELL_SIZE);
     const int* cc_ptr = cell_cluster.data();
     int* ec_ptr = result.event_cluster.data();
-    for (size_t i = 0; i < n; ++i) {
-        float x = xs[i];
-        float y = ys[i];
-        if (x >= 0.0f && y >= 0.0f) {
-            int cx = static_cast<int>(x * inv_cell);
-            int cy = static_cast<int>(y * inv_cell);
-            if (cx < Wg && cy < Hg) {
-                int cid = cc_ptr[cy * Wg + cx];
-                if (cid > 0) {
-                    result.is_imo[i] = true;
-                    ec_ptr[i] = cid;
-                    result.clusters[cid - 1].event_count++;
+    if (pool && pool->num_threads() > 1 && n >= 4096) {
+        const size_t n_tasks = static_cast<size_t>(pool->num_threads());
+        const size_t stride_c = static_cast<size_t>(kept_count) + 1;
+        std::vector<int> local_counts(n_tasks * stride_c, 0);
+        int* lc_ptr = local_counts.data();
+        pool->parallel_tasks(n_tasks, [&](size_t t) {
+            const size_t q = n / n_tasks;
+            const size_t rem = n % n_tasks;
+            const size_t b = (t < rem) ? (t * (q + 1)) : (rem * (q + 1) + (t - rem) * q);
+            const size_t e = b + q + (t < rem ? 1 : 0);
+            int* my_cnt = lc_ptr + t * stride_c;
+            for (size_t i = b; i < e; ++i) {
+                float x = xs[i];
+                float y = ys[i];
+                if (x >= 0.0f && y >= 0.0f) {
+                    int cx = static_cast<int>(x * inv_cell);
+                    int cy = static_cast<int>(y * inv_cell);
+                    if (cx < Wg && cy < Hg) {
+                        int cid = cc_ptr[cy * Wg + cx];
+                        if (cid > 0) {
+                            ec_ptr[i] = cid;
+                            my_cnt[cid]++;
+                        }
+                    }
+                }
+            }
+        });
+        for (int cid = 1; cid <= kept_count; ++cid) {
+            int tot = 0;
+            for (size_t t = 0; t < n_tasks; ++t) tot += lc_ptr[t * stride_c + static_cast<size_t>(cid)];
+            result.clusters[cid - 1].event_count = tot;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            if (ec_ptr[i] > 0) result.is_imo[i] = true;
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            float x = xs[i];
+            float y = ys[i];
+            if (x >= 0.0f && y >= 0.0f) {
+                int cx = static_cast<int>(x * inv_cell);
+                int cy = static_cast<int>(y * inv_cell);
+                if (cx < Wg && cy < Hg) {
+                    int cid = cc_ptr[cy * Wg + cx];
+                    if (cid > 0) {
+                        result.is_imo[i] = true;
+                        ec_ptr[i] = cid;
+                        result.clusters[cid - 1].event_count++;
+                    }
                 }
             }
         }

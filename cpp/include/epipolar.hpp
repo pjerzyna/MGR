@@ -436,7 +436,8 @@ inline TimeSurface finalize_time_surface(
     double wlen,
     int blur_r,
     int W,
-    int H
+    int H,
+    PersistentThreadPool* pool = nullptr
 ) {
     TimeSurface ts;
     if (valid_ev < 1000) return ts;
@@ -445,15 +446,64 @@ inline TimeSurface finalize_time_surface(
     const size_t img_size = static_cast<size_t>(Ws) * static_cast<size_t>(Hs);
 
     thread_local std::vector<float> tmp, cnt_s, tsum_s;
-    if (tmp.size() < img_size) tmp.resize(img_size);
     if (cnt_s.size() < img_size) cnt_s.resize(img_size);
     if (tsum_s.size() < img_size) tsum_s.resize(img_size);
+    float* cnt_s_ptr = cnt_s.data();
+    float* tsum_s_ptr = tsum_s.data();
 
-    box_blur(cnt_in, tmp.data(), Ws, Hs, blur_r);
-    box_blur(tmp.data(), cnt_s.data(), Ws, Hs, blur_r);
+    if (pool && pool->num_threads() > 1) {
+        pool->parallel_tasks(2, [&](size_t ch) {
+            thread_local std::vector<float> local_tmp;
+            if (local_tmp.size() < img_size) local_tmp.resize(img_size);
+            if (ch == 0) {
+                box_blur(cnt_in, local_tmp.data(), Ws, Hs, blur_r);
+                box_blur(local_tmp.data(), cnt_s_ptr, Ws, Hs, blur_r);
+            } else {
+                box_blur(tsum_in, local_tmp.data(), Ws, Hs, blur_r);
+                box_blur(local_tmp.data(), tsum_s_ptr, Ws, Hs, blur_r);
+            }
+        });
+    } else {
+        if (tmp.size() < img_size) tmp.resize(img_size);
+        box_blur(cnt_in, tmp.data(), Ws, Hs, blur_r);
+        box_blur(tmp.data(), cnt_s_ptr, Ws, Hs, blur_r);
 
-    box_blur(tsum_in, tmp.data(), Ws, Hs, blur_r);
-    box_blur(tmp.data(), tsum_s.data(), Ws, Hs, blur_r);
+        box_blur(tsum_in, tmp.data(), Ws, Hs, blur_r);
+        box_blur(tmp.data(), tsum_s_ptr, Ws, Hs, blur_r);
+    }
+
+    double cnt_mean = 0.0;
+    for (size_t i = 0; i < img_size; ++i) cnt_mean += static_cast<double>(cnt_s[i]);
+    cnt_mean /= static_cast<double>(img_size);
+    const float cnt_thr = static_cast<float>(std::max(cnt_mean, 0.5));
+
+    ts.W = W;
+    ts.H = H;
+    ts.Ws = Ws;
+    ts.Hs = Hs;
+    ts.wlen = wlen;
+    ts.valid.assign(img_size, 0);
+    ts.T.assign(img_size, 0.0f);
+    for (size_t i = 0; i < img_size; ++i) {
+        if (cnt_s[i] >= cnt_thr) {
+            ts.valid[i] = 1;
+            ts.T[i] = tsum_s[i] / cnt_s[i];
+        }
+    }
+    return ts;
+}
+
+inline TimeSurface finish_blurred_time_surface(
+    const float* cnt_s,
+    const float* tsum_s,
+    double wlen,
+    int W,
+    int H
+) {
+    TimeSurface ts;
+    const int Ws = W / 2;
+    const int Hs = H / 2;
+    const size_t img_size = static_cast<size_t>(Ws) * static_cast<size_t>(Hs);
 
     double cnt_mean = 0.0;
     for (size_t i = 0; i < img_size; ++i) cnt_mean += static_cast<double>(cnt_s[i]);
@@ -488,7 +538,8 @@ inline TimeSurface build_time_surface(
     double wlen = 0.040,
     int blur_r = 2,
     int W = DEFAULT_W,
-    int H = DEFAULT_H
+    int H = DEFAULT_H,
+    PersistentThreadPool* pool = nullptr
 ) {
     TimeSurface ts;
     if (n < 1000) return ts;
@@ -519,10 +570,10 @@ inline TimeSurface build_time_surface(
             }
         }
     }
-    return detail::finalize_time_surface(cnt, tsum, valid_ev, wlen, blur_r, W, H);
+    return detail::finalize_time_surface(cnt, tsum, valid_ev, wlen, blur_r, W, H, pool);
 }
 
-// Buduje parę niezależnych znormalizowanych powierzchni czasu (T_norm^+, T_norm^-) w JEDNYM przebiegu bez kopii wektorów
+// Buduje parę niezależnych znormalizowanych powierzchni czasu (T_norm^+, T_norm^-) (opcjonalnie równolegle na 2-4 rdzeniach)
 inline PolarityTimeSurface build_polarity_time_surfaces(
     const float* xs,
     const float* ys,
@@ -533,7 +584,8 @@ inline PolarityTimeSurface build_polarity_time_surfaces(
     double wlen = 0.040,
     int blur_r = 2,
     int W = DEFAULT_W,
-    int H = DEFAULT_H
+    int H = DEFAULT_H,
+    PersistentThreadPool* pool = nullptr
 ) {
     PolarityTimeSurface pts;
     if (!pol || n < 1000) return pts;
@@ -542,18 +594,145 @@ inline PolarityTimeSurface build_polarity_time_surfaces(
     const int Hs = H / 2;
     const size_t img_size = static_cast<size_t>(Ws) * static_cast<size_t>(Hs);
     const double inv_wlen = 1.0 / std::max(wlen, 1e-4);
+    const bool use_mt = (pool != nullptr && pool->num_threads() > 1);
 
     thread_local std::vector<float> cnt_on_buf, tsum_on_buf, cnt_off_buf, tsum_off_buf;
-    cnt_on_buf.assign(img_size, 0.0f);
-    tsum_on_buf.assign(img_size, 0.0f);
-    cnt_off_buf.assign(img_size, 0.0f);
-    tsum_off_buf.assign(img_size, 0.0f);
+    if (cnt_on_buf.size() != img_size) cnt_on_buf.resize(img_size);
+    if (tsum_on_buf.size() != img_size) tsum_on_buf.resize(img_size);
+    if (cnt_off_buf.size() != img_size) cnt_off_buf.resize(img_size);
+    if (tsum_off_buf.size() != img_size) tsum_off_buf.resize(img_size);
 
     float* cnt_on = cnt_on_buf.data();
     float* tsum_on = tsum_on_buf.data();
     float* cnt_off = cnt_off_buf.data();
     float* tsum_off = tsum_off_buf.data();
     size_t on_valid = 0, off_valid = 0;
+
+    if (use_mt) {
+        if (pool->num_threads() >= 3 && Hs >= 4) {
+            // 4-wątkowy rozrzut (ON/OFF x górna/dolna połówka Y): wszystkie 4 rdzenie pracują jednocześnie,
+            // każdy piksel (xi, yi) akumuluje zdarzenia w dokładnej kolejności 0..n-1 (100% bitowy parytet!),
+            // a rozmiar roboczego bufora per wątek (~307 KB) mieści się w prywatnym L2 Cortex-A76 (512 KB).
+            const int Hs_half = Hs / 2;
+            size_t part_valid[4] = {0, 0, 0, 0};
+            pool->parallel_tasks(4, [&](size_t t) {
+                const bool want_on = (t < 2);
+                const bool want_top = ((t & 1) == 0);
+                const int y_beg = want_top ? 0 : Hs_half;
+                const int y_end = want_top ? Hs_half : Hs;
+                float* c_dst = want_on ? cnt_on : cnt_off;
+                float* t_dst = want_on ? tsum_on : tsum_off;
+                const size_t off_beg = static_cast<size_t>(y_beg) * Ws;
+                const size_t off_end = static_cast<size_t>(y_end) * Ws;
+                std::fill(c_dst + off_beg, c_dst + off_end, 0.0f);
+                std::fill(t_dst + off_beg, t_dst + off_end, 0.0f);
+                size_t local_valid = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if ((pol[i] > 0) != want_on) continue;
+                    float x = xs[i];
+                    float y = ys[i];
+                    if (x >= 0.0f && y >= 0.0f) {
+                        int yi = static_cast<int>(y * 0.5f);
+                        if (yi < y_beg || yi >= y_end) continue;
+                        int xi = static_cast<int>(x * 0.5f);
+                        if (xi < Ws) {
+                            size_t idx = static_cast<size_t>(yi) * Ws + xi;
+                            c_dst[idx] += 1.0f;
+                            t_dst[idx] += static_cast<float>((te[i] - tc) * inv_wlen);
+                            ++local_valid;
+                        }
+                    }
+                }
+                part_valid[t] = local_valid;
+            });
+            on_valid  = part_valid[0] + part_valid[1];
+            off_valid = part_valid[2] + part_valid[3];
+        } else {
+            // 2 niezależne kanały ON / OFF w równoległych wątkach (identyczna kolejność zdarzeń 0..n-1 -> 100% bitowy parytet!)
+            pool->parallel_tasks(2, [&](size_t ch) {
+                const bool want_on = (ch == 0);
+                float* c_dst = want_on ? cnt_on : cnt_off;
+                float* t_dst = want_on ? tsum_on : tsum_off;
+                std::fill(c_dst, c_dst + img_size, 0.0f);
+                std::fill(t_dst, t_dst + img_size, 0.0f);
+                size_t local_valid = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if ((pol[i] > 0) != want_on) continue;
+                    float x = xs[i];
+                    float y = ys[i];
+                    if (x >= 0.0f && y >= 0.0f) {
+                        int xi = static_cast<int>(x * 0.5f);
+                        int yi = static_cast<int>(y * 0.5f);
+                        if (xi < Ws && yi < Hs) {
+                            size_t idx = static_cast<size_t>(yi) * Ws + xi;
+                            c_dst[idx] += 1.0f;
+                            t_dst[idx] += static_cast<float>((te[i] - tc) * inv_wlen);
+                            ++local_valid;
+                        }
+                    }
+                }
+                if (want_on) on_valid = local_valid; else off_valid = local_valid;
+            });
+        }
+
+        const bool has_on = (on_valid >= 1000);
+        const bool has_off = (off_valid >= 1000);
+        if (!has_on && !has_off) return pts;
+
+        thread_local std::vector<float> cnt_on_s, tsum_on_s, cnt_off_s, tsum_off_s;
+        float* cnt_on_sp = nullptr;
+        float* tsum_on_sp = nullptr;
+        float* cnt_off_sp = nullptr;
+        float* tsum_off_sp = nullptr;
+        if (has_on) {
+            if (cnt_on_s.size() < img_size) cnt_on_s.resize(img_size);
+            if (tsum_on_s.size() < img_size) tsum_on_s.resize(img_size);
+            cnt_on_sp = cnt_on_s.data();
+            tsum_on_sp = tsum_on_s.data();
+        }
+        if (has_off) {
+            if (cnt_off_s.size() < img_size) cnt_off_s.resize(img_size);
+            if (tsum_off_s.size() < img_size) tsum_off_s.resize(img_size);
+            cnt_off_sp = cnt_off_s.data();
+            tsum_off_sp = tsum_off_s.data();
+        }
+
+        // Do 4 niezależnych łańcuchów 2x box_blur równolegle na 4 rdzeniach
+        const float* blur_src[4];
+        float* blur_dst[4];
+        size_t n_blur = 0;
+        if (has_on) {
+            blur_src[n_blur] = cnt_on;   blur_dst[n_blur] = cnt_on_sp;  ++n_blur;
+            blur_src[n_blur] = tsum_on;  blur_dst[n_blur] = tsum_on_sp; ++n_blur;
+        }
+        if (has_off) {
+            blur_src[n_blur] = cnt_off;  blur_dst[n_blur] = cnt_off_sp;  ++n_blur;
+            blur_src[n_blur] = tsum_off; blur_dst[n_blur] = tsum_off_sp; ++n_blur;
+        }
+        pool->parallel_tasks(n_blur, [&](size_t t) {
+            thread_local std::vector<float> local_tmp;
+            if (local_tmp.size() < img_size) local_tmp.resize(img_size);
+            box_blur(blur_src[t], local_tmp.data(), Ws, Hs, blur_r);
+            box_blur(local_tmp.data(), blur_dst[t], Ws, Hs, blur_r);
+        });
+
+        if (has_on && has_off) {
+            pool->parallel_tasks(2, [&](size_t ch) {
+                if (ch == 0) pts.on  = detail::finish_blurred_time_surface(cnt_on_sp,  tsum_on_sp,  wlen, W, H);
+                else         pts.off = detail::finish_blurred_time_surface(cnt_off_sp, tsum_off_sp, wlen, W, H);
+            });
+        } else if (has_on) {
+            pts.on = detail::finish_blurred_time_surface(cnt_on_sp, tsum_on_sp, wlen, W, H);
+        } else {
+            pts.off = detail::finish_blurred_time_surface(cnt_off_sp, tsum_off_sp, wlen, W, H);
+        }
+        return pts;
+    }
+
+    std::fill(cnt_on, cnt_on + img_size, 0.0f);
+    std::fill(tsum_on, tsum_on + img_size, 0.0f);
+    std::fill(cnt_off, cnt_off + img_size, 0.0f);
+    std::fill(tsum_off, tsum_off + img_size, 0.0f);
 
     for (size_t i = 0; i < n; ++i) {
         float x = xs[i];
@@ -598,7 +777,8 @@ inline FoeEstimate estimate_foe_from_surfaces(
     const uint8_t* exclude_grid = nullptr,
     int grid_w = 0,
     int grid_h = 0,
-    const Vec3* v_prior = nullptr
+    const Vec3* v_prior = nullptr,
+    PersistentThreadPool* pool = nullptr
 ) {
     FoeEstimate est;
     // Structure-of-Arrays (SoA) dla automatycznej wektoryzacji SIMD (AVX2 / ARM NEON) w pętli score_dir
@@ -707,10 +887,14 @@ inline FoeEstimate estimate_foe_from_surfaces(
     }
     est.tile_coverage = static_cast<double>(active_tiles) / 48.0;
     est.border_tile_coverage = static_cast<double>(border_active) / 24.0;
-    std::sort(s_gn.begin(), s_gn.end());
-    est.median_grad_t = (n_samp & 1)
-        ? s_gn[n_samp / 2]
-        : 0.5 * (s_gn[n_samp / 2 - 1] + s_gn[n_samp / 2]);
+    const size_t mid_gn = n_samp / 2;
+    std::nth_element(s_gn.begin(), s_gn.begin() + static_cast<std::ptrdiff_t>(mid_gn), s_gn.end());
+    if (n_samp & 1) {
+        est.median_grad_t = s_gn[mid_gn];
+    } else {
+        double lo_max = *std::max_element(s_gn.begin(), s_gn.begin() + static_cast<std::ptrdiff_t>(mid_gn));
+        est.median_grad_t = 0.5 * (lo_max + s_gn[mid_gn]);
+    }
 
     s_w_base.resize(n_samp);
     s_w.resize(n_samp);
@@ -746,6 +930,8 @@ inline FoeEstimate estimate_foe_from_surfaces(
         return sc;
     };
 
+    const bool use_mt = (pool != nullptr && pool->num_threads() > 1 && n_samp >= 64);
+
     auto refine_tangent = [&](Vec3 vb, double step0, int n_steps) -> Vec3 {
         double step = step0;
         for (int iter = 0; iter < n_steps; ++iter) {
@@ -754,18 +940,34 @@ inline FoeEstimate estimate_foe_from_surfaces(
             t1 = t1 / t1.norm();
             Vec3 t2 = vb.cross(t1);
 
-            Vec3 iter_best = vb;
-            double iter_sc = -1e18;
+            Vec3 local_vc[9];
+            double local_sc[9];
             const double offs[3] = {-step, 0.0, step};
+            int m = 0;
             for (double a : offs) {
                 for (double b : offs) {
                     Vec3 vc = vb + t1 * a + t2 * b;
-                    vc = vc / vc.norm();
-                    double sc = score_dir(vc);
-                    if (sc > iter_sc) {
-                        iter_sc = sc;
-                        iter_best = vc;
+                    local_vc[m++] = vc / vc.norm();
+                }
+            }
+            if (use_mt && n_samp >= 384) {
+                pool->parallel_for(9, [&](size_t b_i, size_t e_i) {
+                    for (size_t idx = b_i; idx < e_i; ++idx) {
+                        local_sc[idx] = score_dir(local_vc[idx]);
                     }
+                });
+            } else {
+                for (int idx = 0; idx < 9; ++idx) {
+                    local_sc[idx] = score_dir(local_vc[idx]);
+                }
+            }
+
+            Vec3 iter_best = vb;
+            double iter_sc = -1e18;
+            for (int idx = 0; idx < 9; ++idx) {
+                if (local_sc[idx] > iter_sc) {
+                    iter_sc = local_sc[idx];
+                    iter_best = local_vc[idx];
                 }
             }
             vb = iter_best;
@@ -808,13 +1010,24 @@ inline FoeEstimate estimate_foe_from_surfaces(
     };
 
     const auto& cands = fibonacci_sphere_320();
+    float cands_sc[320];
+    if (use_mt) {
+        pool->parallel_for(cands.size(), [&](size_t b_i, size_t e_i) {
+            for (size_t j = b_i; j < e_i; ++j) {
+                cands_sc[j] = score_dir_coarse_f(cands[j]);
+            }
+        });
+    } else {
+        for (size_t j = 0; j < cands.size(); ++j) {
+            cands_sc[j] = score_dir_coarse_f(cands[j]);
+        }
+    }
     Vec3 v_best = cands[0];
     float best_sc_f = -1e30f;
-    for (const auto& c : cands) {
-        float sc = score_dir_coarse_f(c);
-        if (sc > best_sc_f) {
-            best_sc_f = sc;
-            v_best = c;
+    for (size_t j = 0; j < cands.size(); ++j) {
+        if (cands_sc[j] > best_sc_f) {
+            best_sc_f = cands_sc[j];
+            v_best = cands[j];
         }
     }
     if (v_prior != nullptr && v_prior->norm() > 0.5) {
@@ -835,16 +1048,20 @@ inline FoeEstimate estimate_foe_from_surfaces(
         const double fx_z =  intr.fx * v_best.z;
         const double fy_y = -intr.fy * v_best.y;
         const double fy_z =  intr.fy * v_best.z;
-        for (size_t i = 0; i < n_samp; ++i) {
-            double ud = fx_x + xn_p[i] * fx_z;
-            double vd = fy_y + yn_p[i] * fy_z;
-            double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
-            double dot = (ud * nx_p[i] + vd * ny_p[i]) / en;
-            double excess = std::max(0.0, -dot - params.irls_deadzone);
-            double u = excess * inv_scale;
-            double r_w = 1.0 / (1.0 + u * u);
-            w_p[i] = wb_p[i] * r_w;
-        }
+        auto update_irls_w = [&](size_t b_i, size_t e_i) {
+            for (size_t i = b_i; i < e_i; ++i) {
+                double ud = fx_x + xn_p[i] * fx_z;
+                double vd = fy_y + yn_p[i] * fy_z;
+                double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
+                double dot = (ud * nx_p[i] + vd * ny_p[i]) / en;
+                double excess = std::max(0.0, -dot - params.irls_deadzone);
+                double u = excess * inv_scale;
+                double r_w = 1.0 / (1.0 + u * u);
+                w_p[i] = wb_p[i] * r_w;
+            }
+        };
+        if (use_mt && n_samp >= 1024) pool->parallel_for(n_samp, update_irls_w);
+        else update_irls_w(0, n_samp);
         Vec3 v_new = refine_tangent(v_best, 0.10, 3);
         ++irls_done;
         double cos_chg = v_best.dot(v_new);
@@ -914,38 +1131,88 @@ inline FoeEstimate estimate_foe_from_surfaces(
         const double fy_y = -intr.fy * v_best.y;
         const double fy_z =  intr.fy * v_best.z;
 
-        for (size_t i = 0; i < n_samp; ++i) {
-            double xn_i = xn_p[i];
-            double yn_i = yn_p[i];
-            double ud = fx_x + xn_i * fx_z;
-            double vd = fy_y + yn_i * fy_z;
-            double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
-            double dot = (ud * nx_p[i] + vd * ny_p[i]) / en;
-            dots_buf[i] = dot;
+        if (use_mt && n_samp >= 1024) {
+            std::vector<double> weff_buf(n_samp, 0.0);
+            std::vector<uint8_t> viol_flag(n_samp, 0);
+            double* dots_p = dots_buf.data();
+            double* wm_p = wm_buf.data();
+            double* weff_p = weff_buf.data();
+            uint8_t* vf_p = viol_flag.data();
+            pool->parallel_for(n_samp, [&](size_t b_i, size_t e_i) {
+                for (size_t i = b_i; i < e_i; ++i) {
+                    double xn_i = xn_p[i];
+                    double yn_i = yn_p[i];
+                    double ud = fx_x + xn_i * fx_z;
+                    double vd = fy_y + yn_i * fy_z;
+                    double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
+                    double dot = (ud * nx_p[i] + vd * ny_p[i]) / en;
+                    dots_p[i] = dot;
 
-            double r_inv = 1.0 / std::sqrt(xn_i * xn_i + yn_i * yn_i + 1.0);
-            double rx = xn_i * r_inv, ry = yn_i * r_inv, rz = r_inv;
-            double cx_v = ry * v_best.z - rz * v_best.y;
-            double cy_v = rz * v_best.x - rx * v_best.z;
-            double cz_v = rx * v_best.y - ry * v_best.x;
-            double sin_psi = std::sqrt(cx_v * cx_v + cy_v * cy_v + cz_v * cz_v);
+                    double r_inv = 1.0 / std::sqrt(xn_i * xn_i + yn_i * yn_i + 1.0);
+                    double rx = xn_i * r_inv, ry = yn_i * r_inv, rz = r_inv;
+                    double cx_v = ry * v_best.z - rz * v_best.y;
+                    double cy_v = rz * v_best.x - rx * v_best.z;
+                    double cz_v = rx * v_best.y - ry * v_best.x;
+                    double sin_psi = std::sqrt(cx_v * cx_v + cy_v * cy_v + cz_v * cz_v);
 
-            double sin_dphi = std::min(1.0, sin_dfoe / std::max(sin_psi, 1e-6));
-            double rel = std::sqrt(std::max(0.0, 1.0 - sin_dphi * sin_dphi));
+                    double sin_dphi = std::min(1.0, sin_dfoe / std::max(sin_psi, 1e-6));
+                    double rel = std::sqrt(std::max(0.0, 1.0 - sin_dphi * sin_dphi));
 
-            double excess = std::max(0.0, -dot - params.irls_deadzone);
-            double u = excess * inv_scale;
-            double rw = 1.0 / (1.0 + u * u);
+                    double excess = std::max(0.0, -dot - params.irls_deadzone);
+                    double u = excess * inv_scale;
+                    double rw = 1.0 / (1.0 + u * u);
 
-            double w_eff = wb_p[i] * rw * rel;
-            w_sum += w_eff;
-            double neg_m = -std::max(0.05, 0.6 * sin_dphi);
-            if (dot < neg_m) viol_w += w_eff;
+                    double w_eff = wb_p[i] * rw * rel;
+                    weff_p[i] = w_eff;
+                    double neg_m = -std::max(0.05, 0.6 * sin_dphi);
+                    if (dot < neg_m) vf_p[i] = 1;
+                    if (dot >= -0.25) wm_p[i] = w_eff;
+                }
+            });
+            // Sekwencyjna redukcja w dokładnej kolejności 0..n_samp-1 -> 100% parytet bitowy (0 ULP)
+            for (size_t i = 0; i < n_samp; ++i) {
+                double w_eff = weff_p[i];
+                w_sum += w_eff;
+                if (vf_p[i]) viol_w += w_eff;
+                if (wm_p[i] > 0.0) {
+                    wm_sum += wm_p[i];
+                    mu_sum += wm_p[i] * dots_p[i];
+                }
+            }
+        } else {
+            for (size_t i = 0; i < n_samp; ++i) {
+                double xn_i = xn_p[i];
+                double yn_i = yn_p[i];
+                double ud = fx_x + xn_i * fx_z;
+                double vd = fy_y + yn_i * fy_z;
+                double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
+                double dot = (ud * nx_p[i] + vd * ny_p[i]) / en;
+                dots_buf[i] = dot;
 
-            if (dot >= -0.25) {
-                wm_buf[i] = w_eff;
-                wm_sum += w_eff;
-                mu_sum += w_eff * dot;
+                double r_inv = 1.0 / std::sqrt(xn_i * xn_i + yn_i * yn_i + 1.0);
+                double rx = xn_i * r_inv, ry = yn_i * r_inv, rz = r_inv;
+                double cx_v = ry * v_best.z - rz * v_best.y;
+                double cy_v = rz * v_best.x - rx * v_best.z;
+                double cz_v = rx * v_best.y - ry * v_best.x;
+                double sin_psi = std::sqrt(cx_v * cx_v + cy_v * cy_v + cz_v * cz_v);
+
+                double sin_dphi = std::min(1.0, sin_dfoe / std::max(sin_psi, 1e-6));
+                double rel = std::sqrt(std::max(0.0, 1.0 - sin_dphi * sin_dphi));
+
+                double excess = std::max(0.0, -dot - params.irls_deadzone);
+                double u = excess * inv_scale;
+                double rw = 1.0 / (1.0 + u * u);
+
+                double w_eff = wb_p[i] * rw * rel;
+                w_sum += w_eff;
+                double neg_m = -std::max(0.05, 0.6 * sin_dphi);
+                if (dot < neg_m) viol_w += w_eff;
+
+                if (dot >= -0.25) {
+                    wm_buf[i] = w_eff;
+                    wm_sum += w_eff;
+                    mu_sum += w_eff * dot;
+                }
             }
         }
 
@@ -973,6 +1240,186 @@ inline FoeEstimate estimate_foe_from_surfaces(
     return est;
 }
 
+// Prekalkulowana mapa wektorów przepływu normalnego (Sobel 3x3 + filtr płaskości Hesjanu) na unii masek klastrów.
+// Liczona RAZ równolegle po wierszach Y (wszystkie 4 rdzenie pracują nawet przy 1 ogromnym klastrze!)
+// i współdzielona między Pass 1 oraz Pass 2 (Joint Segmentation) z dokładnością 0 ULP.
+struct NormalFlowCache {
+    int Ws = 0;
+    int Hs = 0;
+    std::vector<uint8_t> ok;
+    std::vector<double> nx;
+    std::vector<double> ny;
+};
+
+inline void build_normal_flow_cache(
+    const TimeSurface* const* surfaces,
+    int n_surfaces,
+    const DetectResult& result,
+    const NormalFlowFilterParams& params,
+    std::vector<NormalFlowCache>& caches,
+    PersistentThreadPool* pool = nullptr
+) {
+    caches.resize(static_cast<size_t>(std::max(0, n_surfaces)));
+    if (result.n_clusters == 0 || !params.enabled) {
+        for (auto& c : caches) { c.Ws = 0; c.Hs = 0; }
+        return;
+    }
+
+    int W = 0, H = 0, Ws_ref = 0, Hs_ref = 0;
+    for (int s = 0; s < n_surfaces; ++s) {
+        if (surfaces[s] && !surfaces[s]->empty()) {
+            W = surfaces[s]->W;
+            H = surfaces[s]->H;
+            Ws_ref = surfaces[s]->Ws;
+            Hs_ref = surfaces[s]->Hs;
+            break;
+        }
+    }
+    if (Ws_ref < 3 || Hs_ref < 3) {
+        for (auto& c : caches) { c.Ws = 0; c.Hs = 0; }
+        return;
+    }
+
+    const bool use_mask = params.use_cluster_mask &&
+                          !result.cell_cluster.empty() &&
+                          result.grid_w > 0 && result.grid_h > 0;
+    const int Wg = use_mask ? result.grid_w : ((Ws_ref + 1) / 2);
+    const int Hg = use_mask ? result.grid_h : ((Hs_ref + 1) / 2);
+    const int dil_r = std::max(0, params.mask_dilate_cells);
+
+    // Zbuduj unię aktywnych komórek 4x4 px (160x120 = 19 KB), aby nie liczyć Sobela na pustym tle
+    thread_local std::vector<uint8_t> union_cell;
+    thread_local std::vector<uint8_t> row_has_any;
+    union_cell.assign(static_cast<size_t>(Wg) * static_cast<size_t>(Hg), 0);
+    row_has_any.assign(static_cast<size_t>(Hg), 0);
+
+    if (use_mask) {
+        for (int cy = 0; cy < Hg; ++cy) {
+            const int* crow = result.cell_cluster.data() + static_cast<size_t>(cy) * Wg;
+            for (int cx = 0; cx < Wg; ++cx) {
+                if (crow[cx] <= 0) continue;
+                int yy0 = std::max(0, cy - dil_r);
+                int yy1 = std::min(Hg - 1, cy + dil_r);
+                int xx0 = std::max(0, cx - dil_r);
+                int xx1 = std::min(Wg - 1, cx + dil_r);
+                for (int yy = yy0; yy <= yy1; ++yy) {
+                    row_has_any[static_cast<size_t>(yy)] = 1;
+                    uint8_t* urow = union_cell.data() + static_cast<size_t>(yy) * Wg;
+                    for (int xx = xx0; xx <= xx1; ++xx) urow[xx] = 1;
+                }
+            }
+        }
+    } else {
+        for (const auto& cl : result.clusters) {
+            int x0 = std::max(0, cl.x_min - params.margin);
+            int x1 = std::min(W, cl.x_max + params.margin + 1);
+            int y0 = std::max(0, cl.y_min - params.margin);
+            int y1 = std::min(H, cl.y_max + params.margin + 1);
+            int hx0 = std::max(1, x0 / 2);
+            int hx1 = std::min(Ws_ref - 1, (x1 + 1) / 2);
+            int hy0 = std::max(1, y0 / 2);
+            int hy1 = std::min(Hs_ref - 1, (y1 + 1) / 2);
+            if (hx1 <= hx0 + 1 || hy1 <= hy0 + 1) continue;
+            int cy0 = std::clamp(hy0 / 2, 0, Hg - 1);
+            int cy1 = std::clamp((hy1 - 1) / 2, 0, Hg - 1);
+            int cx0 = std::clamp(hx0 / 2, 0, Wg - 1);
+            int cx1 = std::clamp((hx1 - 1) / 2, 0, Wg - 1);
+            for (int yy = cy0; yy <= cy1; ++yy) {
+                row_has_any[static_cast<size_t>(yy)] = 1;
+                uint8_t* urow = union_cell.data() + static_cast<size_t>(yy) * Wg;
+                for (int xx = cx0; xx <= cx1; ++xx) urow[xx] = 1;
+            }
+        }
+    }
+
+    const uint8_t* ucell_ptr = union_cell.data();
+    const uint8_t* rany_ptr = row_has_any.data();
+    const bool use_mt = (pool != nullptr && pool->num_threads() > 1);
+
+    for (int s = 0; s < n_surfaces; ++s) {
+        const TimeSurface* ts = surfaces[s];
+        auto& c = caches[static_cast<size_t>(s)];
+        if (!ts || ts->empty() || ts->Ws < 3 || ts->Hs < 3) {
+            c.Ws = 0;
+            c.Hs = 0;
+            continue;
+        }
+        const int Ws = ts->Ws;
+        const int Hs = ts->Hs;
+        const size_t sz = static_cast<size_t>(Ws) * static_cast<size_t>(Hs);
+        c.Ws = Ws;
+        c.Hs = Hs;
+        c.ok.assign(sz, 0);
+        if (c.nx.size() < sz) c.nx.resize(sz);
+        if (c.ny.size() < sz) c.ny.resize(sz);
+
+        uint8_t* ok_p = c.ok.data();
+        double* nx_p = c.nx.data();
+        double* ny_p = c.ny.data();
+        const uint8_t* valid_p = ts->valid.data();
+        const float* T_p = ts->T.data();
+        const bool sobel = params.use_sobel_planarity;
+        const float min_g = params.min_grad_t;
+        const float max_cr = params.max_curv_ratio;
+
+        auto proc_rows = [&](size_t rb, size_t re) {
+            for (size_t ri = rb; ri < re; ++ri) {
+                const int y = static_cast<int>(ri) + 1;
+                const int cy = y / 2;
+                if (cy >= Hg || !rany_ptr[cy]) continue;
+                const uint8_t* urow = ucell_ptr + static_cast<size_t>(cy) * Wg;
+                const size_t row_off = static_cast<size_t>(y) * Ws;
+                for (int x = 1; x < Ws - 1; ++x) {
+                    const int cx = x / 2;
+                    if (cx >= Wg || !urow[cx]) continue;
+                    const size_t idx = row_off + static_cast<size_t>(x);
+                    float dTx = 0.0f, dTy = 0.0f, gn = 0.0f;
+                    if (!sobel) {
+                        if (!valid_p[idx] || !valid_p[idx - 1] || !valid_p[idx + 1] ||
+                            !valid_p[idx - Ws] || !valid_p[idx + Ws]) {
+                            continue;
+                        }
+                        dTx = 0.5f * (T_p[idx + 1] - T_p[idx - 1]);
+                        dTy = 0.5f * (T_p[idx + Ws] - T_p[idx - Ws]);
+                        gn = std::sqrt(dTx * dTx + dTy * dTy);
+                        if (gn <= min_g) continue;
+                    } else {
+                        if (!valid_p[idx] ||
+                            !valid_p[idx - Ws - 1] || !valid_p[idx - Ws] || !valid_p[idx - Ws + 1] ||
+                            !valid_p[idx - 1]      ||                       !valid_p[idx + 1] ||
+                            !valid_p[idx + Ws - 1] || !valid_p[idx + Ws] || !valid_p[idx + Ws + 1]) {
+                            continue;
+                        }
+                        float t_tl = T_p[idx - Ws - 1], t_tc = T_p[idx - Ws], t_tr = T_p[idx - Ws + 1];
+                        float t_ml = T_p[idx - 1],      t_mc = T_p[idx],      t_mr = T_p[idx + 1];
+                        float t_bl = T_p[idx + Ws - 1], t_bc = T_p[idx + Ws], t_br = T_p[idx + Ws + 1];
+
+                        dTx = 0.125f * ((t_tr + 2.0f * t_mr + t_br) - (t_tl + 2.0f * t_ml + t_bl));
+                        dTy = 0.125f * ((t_bl + 2.0f * t_bc + t_br) - (t_tl + 2.0f * t_tc + t_tr));
+                        gn = std::sqrt(dTx * dTx + dTy * dTy);
+                        if (gn <= min_g) continue;
+
+                        if (max_cr > 0.0f) {
+                            float txx = t_ml - 2.0f * t_mc + t_mr;
+                            float tyy = t_tc - 2.0f * t_mc + t_bc;
+                            float txy = 0.25f * (t_br - t_bl - t_tr + t_tl);
+                            float h_norm = std::sqrt(txx * txx + 2.0f * txy * txy + tyy * tyy);
+                            if (h_norm > max_cr * gn) continue;
+                        }
+                    }
+                    ok_p[idx] = 1;
+                    nx_p[idx] = static_cast<double>(dTx) / static_cast<double>(gn);
+                    ny_p[idx] = static_cast<double>(dTy) / static_cast<double>(gn);
+                }
+            }
+        };
+
+        const size_t n_rows = static_cast<size_t>(Hs - 2);
+        if (use_mt && n_rows >= 8) pool->parallel_for(n_rows, proc_rows);
+        else proc_rows(0, n_rows);
+    }
+}
+
 inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
     DetectResult& result,
     const TimeSurface* const* surfaces,
@@ -981,7 +1428,9 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
     const CameraIntrinsics& intr,
     const NormalFlowFilterParams& params,
     const std::vector<TrackPrior>* track_priors = nullptr,
-    const BackgroundFlowStats* bg_stats = nullptr
+    const BackgroundFlowStats* bg_stats = nullptr,
+    PersistentThreadPool* pool = nullptr,
+    const std::vector<NormalFlowCache>* nf_caches = nullptr
 ) {
     std::vector<ClusterCheiralityInfo> info(result.clusters.size());
     if (result.n_clusters == 0) return info;
@@ -1035,7 +1484,7 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
     const double sin_dfoe = use_adapt ? std::sin(bg_stats->foe_unc_deg * (M_PI / 180.0)) : 0.0;
     const double base_neg_abs = std::abs(params.neg_margin);
 
-    for (size_t k = 0; k < result.clusters.size(); ++k) {
+    auto eval_one_cluster = [&](size_t k, std::vector<uint8_t>& row_cell_ok) {
         const auto& cl = result.clusters[k];
         auto& ci = info[k];
         ci.cluster_id = cl.id;
@@ -1062,62 +1511,94 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
             int hy1 = std::min(Hs - 1, (y1 + 1) / 2);
             if (hx1 <= hx0 + 1 || hy1 <= hy0 + 1) continue;
 
+            const int cx_min = hx0 / 2;
+            const int cx_max = (hx1 - 1) / 2;
+            const size_t row_cells = static_cast<size_t>(cx_max - cx_min + 1);
+            if (use_mask && row_cell_ok.size() < row_cells) {
+                row_cell_ok.resize(row_cells);
+            }
+            int cached_cell_y = -1;
+
+            const NormalFlowCache* nfc =
+                (nf_caches != nullptr && s < static_cast<int>(nf_caches->size()) &&
+                 (*nf_caches)[static_cast<size_t>(s)].Ws == Ws &&
+                 (*nf_caches)[static_cast<size_t>(s)].Hs == Hs)
+                    ? &(*nf_caches)[static_cast<size_t>(s)]
+                    : nullptr;
+            const uint8_t* nfc_ok = nfc ? nfc->ok.data() : nullptr;
+            const double* nfc_nx = nfc ? nfc->nx.data() : nullptr;
+            const double* nfc_ny = nfc ? nfc->ny.data() : nullptr;
+
             for (int y = hy0; y < hy1; ++y) {
                 const int cell_y = y / 2;
+                if (use_mask && cell_y != cached_cell_y) {
+                    cached_cell_y = cell_y;
+                    for (int cx = cx_min; cx <= cx_max; ++cx) {
+                        row_cell_ok[static_cast<size_t>(cx - cx_min)] = cell_in_cluster(cx, cell_y, cl.id) ? 1 : 0;
+                    }
+                }
+                const double vf = (static_cast<double>(y) + 0.5) * 2.0;
+                const double yn = (vf - intr.cy) / intr.fy;
+                const double vd = intr.fy * (-v_cam.y + yn * v_cam.z);
+                const double yn_sq = yn * yn;
                 for (int x = hx0; x < hx1; ++x) {
-                    if (use_mask && !cell_in_cluster(x / 2, cell_y, cl.id)) {
+                    if (use_mask && !row_cell_ok[static_cast<size_t>((x / 2) - cx_min)]) {
                         continue;
                     }
                     size_t idx = static_cast<size_t>(y) * Ws + x;
-                    float dTx = 0.0f, dTy = 0.0f, gn = 0.0f;
-                    if (!params.use_sobel_planarity) {
-                        if (!ts->valid[idx] || !ts->valid[idx - 1] || !ts->valid[idx + 1] ||
-                            !ts->valid[idx - Ws] || !ts->valid[idx + Ws]) {
-                            continue;
-                        }
-                        dTx = 0.5f * (ts->T[idx + 1] - ts->T[idx - 1]);
-                        dTy = 0.5f * (ts->T[idx + Ws] - ts->T[idx - Ws]);
-                        gn = std::hypot(dTx, dTy);
-                        if (gn <= params.min_grad_t) continue;
+                    double nx = 0.0, ny = 0.0;
+                    if (nfc_ok != nullptr) {
+                        if (!nfc_ok[idx]) continue;
+                        nx = nfc_nx[idx];
+                        ny = nfc_ny[idx];
                     } else {
-                        if (!ts->valid[idx] ||
-                            !ts->valid[idx - Ws - 1] || !ts->valid[idx - Ws] || !ts->valid[idx - Ws + 1] ||
-                            !ts->valid[idx - 1]      ||                         !ts->valid[idx + 1] ||
-                            !ts->valid[idx + Ws - 1] || !ts->valid[idx + Ws] || !ts->valid[idx + Ws + 1]) {
-                            continue;
-                        }
-                        float t_tl = ts->T[idx - Ws - 1], t_tc = ts->T[idx - Ws], t_tr = ts->T[idx - Ws + 1];
-                        float t_ml = ts->T[idx - 1],      t_mc = ts->T[idx],      t_mr = ts->T[idx + 1];
-                        float t_bl = ts->T[idx + Ws - 1], t_bc = ts->T[idx + Ws], t_br = ts->T[idx + Ws + 1];
+                        float dTx = 0.0f, dTy = 0.0f, gn = 0.0f;
+                        if (!params.use_sobel_planarity) {
+                            if (!ts->valid[idx] || !ts->valid[idx - 1] || !ts->valid[idx + 1] ||
+                                !ts->valid[idx - Ws] || !ts->valid[idx + Ws]) {
+                                continue;
+                            }
+                            dTx = 0.5f * (ts->T[idx + 1] - ts->T[idx - 1]);
+                            dTy = 0.5f * (ts->T[idx + Ws] - ts->T[idx - Ws]);
+                            gn = std::sqrt(dTx * dTx + dTy * dTy);
+                            if (gn <= params.min_grad_t) continue;
+                        } else {
+                            if (!ts->valid[idx] ||
+                                !ts->valid[idx - Ws - 1] || !ts->valid[idx - Ws] || !ts->valid[idx - Ws + 1] ||
+                                !ts->valid[idx - 1]      ||                         !ts->valid[idx + 1] ||
+                                !ts->valid[idx + Ws - 1] || !ts->valid[idx + Ws] || !ts->valid[idx + Ws + 1]) {
+                                continue;
+                            }
+                            float t_tl = ts->T[idx - Ws - 1], t_tc = ts->T[idx - Ws], t_tr = ts->T[idx - Ws + 1];
+                            float t_ml = ts->T[idx - 1],      t_mc = ts->T[idx],      t_mr = ts->T[idx + 1];
+                            float t_bl = ts->T[idx + Ws - 1], t_bc = ts->T[idx + Ws], t_br = ts->T[idx + Ws + 1];
 
-                        dTx = 0.125f * ((t_tr + 2.0f * t_mr + t_br) - (t_tl + 2.0f * t_ml + t_bl));
-                        dTy = 0.125f * ((t_bl + 2.0f * t_bc + t_br) - (t_tl + 2.0f * t_tc + t_tr));
-                        gn = std::hypot(dTx, dTy);
-                        if (gn <= params.min_grad_t) continue;
+                            dTx = 0.125f * ((t_tr + 2.0f * t_mr + t_br) - (t_tl + 2.0f * t_ml + t_bl));
+                            dTy = 0.125f * ((t_bl + 2.0f * t_bc + t_br) - (t_tl + 2.0f * t_tc + t_tr));
+                            gn = std::sqrt(dTx * dTx + dTy * dTy);
+                            if (gn <= params.min_grad_t) continue;
 
-                        if (params.max_curv_ratio > 0.0f) {
-                            float txx = t_ml - 2.0f * t_mc + t_mr;
-                            float tyy = t_tc - 2.0f * t_mc + t_bc;
-                            float txy = 0.25f * (t_br - t_bl - t_tr + t_tl);
-                            float h_norm = std::sqrt(txx * txx + 2.0f * txy * txy + tyy * tyy);
-                            if (h_norm > params.max_curv_ratio * gn) continue;
+                            if (params.max_curv_ratio > 0.0f) {
+                                float txx = t_ml - 2.0f * t_mc + t_mr;
+                                float tyy = t_tc - 2.0f * t_mc + t_bc;
+                                float txy = 0.25f * (t_br - t_bl - t_tr + t_tl);
+                                float h_norm = std::sqrt(txx * txx + 2.0f * txy * txy + tyy * tyy);
+                                if (h_norm > params.max_curv_ratio * gn) continue;
+                            }
                         }
+                        nx = static_cast<double>(dTx) / static_cast<double>(gn);
+                        ny = static_cast<double>(dTy) / static_cast<double>(gn);
                     }
 
                     double uf = (static_cast<double>(x) + 0.5) * 2.0;
-                    double vf = (static_cast<double>(y) + 0.5) * 2.0;
                     double xn = (uf - intr.cx) / intr.fx;
-                    double yn = (vf - intr.cy) / intr.fy;
                     double ud = intr.fx * (-v_cam.x + xn * v_cam.z);
-                    double vd = intr.fy * (-v_cam.y + yn * v_cam.z);
-                    double en = std::hypot(ud, vd) + 1e-9;
+                    double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
 
-                    double nx = static_cast<double>(dTx) / static_cast<double>(gn);
-                    double ny = static_cast<double>(dTy) / static_cast<double>(gn);
                     double dot = (ud * nx + vd * ny) / en;
 
                     if (use_adapt) {
-                        double r_inv = 1.0 / std::sqrt(xn * xn + yn * yn + 1.0);
+                        double r_inv = 1.0 / std::sqrt(xn * xn + yn_sq + 1.0);
                         double rx = xn * r_inv, ry = yn * r_inv, rz = r_inv;
                         double cx_v = ry * v_unit.z - rz * v_unit.y;
                         double cy_v = rz * v_unit.x - rx * v_unit.z;
@@ -1172,6 +1653,35 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
                 ci.is_imo = (ci.viol_frac >= params.min_viol_frac) || (ci.mean_dot < params.max_mean_dot);
                 ci.strong_imo = ci.is_imo && (n_vec >= 8) && (ci.viol_frac >= 0.25 || ci.mean_dot < 0.20);
             }
+        }
+    };
+
+    const size_t n_cl = result.clusters.size();
+    if (pool && pool->num_threads() > 1 && n_cl >= 2) {
+        // Dynamiczne równoważenie obciążenia (work-stealing od największych klastrów -> 0 przestoju rdzeni!)
+        std::vector<size_t> order(n_cl);
+        for (size_t i = 0; i < n_cl; ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            const auto& ca = result.clusters[a];
+            const auto& cb = result.clusters[b];
+            long long aa = static_cast<long long>(ca.x_max - ca.x_min + 1) * (ca.y_max - ca.y_min + 1);
+            long long ab = static_cast<long long>(cb.x_max - cb.x_min + 1) * (cb.y_max - cb.y_min + 1);
+            return aa > ab;
+        });
+        std::atomic<size_t> next_idx{0};
+        const size_t n_workers = std::min(n_cl, static_cast<size_t>(pool->num_threads()));
+        pool->parallel_tasks(n_workers, [&](size_t) {
+            thread_local std::vector<uint8_t> row_cell_ok;
+            for (;;) {
+                size_t oi = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (oi >= n_cl) break;
+                eval_one_cluster(order[oi], row_cell_ok);
+            }
+        });
+    } else {
+        thread_local std::vector<uint8_t> row_cell_ok;
+        for (size_t k = 0; k < n_cl; ++k) {
+            eval_one_cluster(k, row_cell_ok);
         }
     }
 
@@ -1351,11 +1861,12 @@ inline FoeEstimate estimate_foe_normal_flow(
     const uint8_t* exclude_grid = nullptr,
     int grid_w = 0,
     int grid_h = 0,
-    const Vec3* v_prior = nullptr
+    const Vec3* v_prior = nullptr,
+    PersistentThreadPool* pool = nullptr
 ) {
     if (ts.empty()) return FoeEstimate{};
     const TimeSurface* arr[1] = {&ts};
-    return detail::estimate_foe_from_surfaces(arr, 1, intr, params, ts.W, ts.H, exclude_grid, grid_w, grid_h, v_prior);
+    return detail::estimate_foe_from_surfaces(arr, 1, intr, params, ts.W, ts.H, exclude_grid, grid_w, grid_h, v_prior, pool);
 }
 
 // Dual-Channel ON/OFF estymacja FOE z niezależnych powierzchni czasu (Fermüller & Aloimonos IJCV 1995; Benosman TNNLS 2014)
@@ -1366,13 +1877,14 @@ inline FoeEstimate estimate_foe_normal_flow(
     const uint8_t* exclude_grid = nullptr,
     int grid_w = 0,
     int grid_h = 0,
-    const Vec3* v_prior = nullptr
+    const Vec3* v_prior = nullptr,
+    PersistentThreadPool* pool = nullptr
 ) {
     if (pts.empty()) return FoeEstimate{};
     int W = !pts.on.empty() ? pts.on.W : pts.off.W;
     int H = !pts.on.empty() ? pts.on.H : pts.off.H;
     const TimeSurface* arr[2] = {&pts.on, &pts.off};
-    return detail::estimate_foe_from_surfaces(arr, 2, intr, params, W, H, exclude_grid, grid_w, grid_h, v_prior);
+    return detail::estimate_foe_from_surfaces(arr, 2, intr, params, W, H, exclude_grid, grid_w, grid_h, v_prior, pool);
 }
 
 // Filtr epipolarny Normal Flow Cheirality (Fermüller & Aloimonos IJCV 1995; Ren ECCV 2024; insp. Hua arXiv:2507.14500):
@@ -1384,10 +1896,11 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_normal_flow(
     const CameraIntrinsics& intr,
     const NormalFlowFilterParams& params = NormalFlowFilterParams(),
     const std::vector<TrackPrior>* track_priors = nullptr,
-    const BackgroundFlowStats* bg_stats = nullptr
+    const BackgroundFlowStats* bg_stats = nullptr,
+    PersistentThreadPool* pool = nullptr
 ) {
     const TimeSurface* arr[1] = {&ts};
-    return detail::filter_clusters_from_surfaces(result, arr, 1, v_cam, intr, params, track_priors, bg_stats);
+    return detail::filter_clusters_from_surfaces(result, arr, 1, v_cam, intr, params, track_priors, bg_stats, pool);
 }
 
 // Dual-Channel ON/OFF filtr epipolarny Normal Flow Cheirality (łączy czyste statystyki z T_norm^+ i T_norm^-)
@@ -1398,10 +1911,11 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_normal_flow(
     const CameraIntrinsics& intr,
     const NormalFlowFilterParams& params = NormalFlowFilterParams(),
     const std::vector<TrackPrior>* track_priors = nullptr,
-    const BackgroundFlowStats* bg_stats = nullptr
+    const BackgroundFlowStats* bg_stats = nullptr,
+    PersistentThreadPool* pool = nullptr
 ) {
     const TimeSurface* arr[2] = {&pts.on, &pts.off};
-    return detail::filter_clusters_from_surfaces(result, arr, 2, v_cam, intr, params, track_priors, bg_stats);
+    return detail::filter_clusters_from_surfaces(result, arr, 2, v_cam, intr, params, track_priors, bg_stats, pool);
 }
 
 // Wspólna naprzemienna estymacja FOE i segmentacja IMO (autorski 2-przebiegowy Pass 2 + Cauchy-IRLS, insp. Hua et al., arXiv:2507.14500)
@@ -1424,7 +1938,8 @@ inline FoeEstimate joint_foe_and_filter(
     const std::vector<TrackPrior>* track_priors = nullptr,
     const Mat3* dR_override = nullptr,
     const FoeEstimate* precomputed_foe1 = nullptr,
-    const FoePrediction* precomputed_pred = nullptr
+    const FoePrediction* precomputed_pred = nullptr,
+    PersistentThreadPool* pool = nullptr
 ) {
     int W = 0, H = 0;
     for (int s = 0; s < n_surfaces; ++s) {
@@ -1449,11 +1964,11 @@ inline FoeEstimate joint_foe_and_filter(
         if (pred.has_pred) v_prior_ptr = &pred.v_pred;
     }
 
-    // Przebieg 1: estymacja FOE z Cauchy-IRLS (+ seed v_prior) — lub użycie wyniku policzonego równolegle z M1
+    // Przebieg 1: estymacja FOE z Cauchy-IRLS (+ seed v_prior) — lub użycie wyniku policzonego wcześniej
     FoeEstimate foe = precomputed_foe1
         ? (*precomputed_foe1)
         : detail::estimate_foe_from_surfaces(
-              surfaces, n_surfaces, intr, foe_params, W, H, nullptr, 0, 0, v_prior_ptr
+              surfaces, n_surfaces, intr, foe_params, W, H, nullptr, 0, 0, v_prior_ptr, pool
           );
 
     // Podgląd wygładzonego/podtrzymanego kierunku FOE bez mutacji stanu przed JointSeg
@@ -1466,11 +1981,20 @@ inline FoeEstimate joint_foe_and_filter(
         return foe;
     }
 
+    // Prekalkulacja Sobela 3x3 + Hesjanu RAZ (równolegle na 4 rdzeniach) dla unii klastrów —
+    // współdzielona między Pass 1 oraz Pass 2 (JointSeg) oraz eliminująca redundancję nakładających się bboxów.
+    thread_local std::vector<detail::NormalFlowCache> g_nf_caches;
+    const std::vector<detail::NormalFlowCache>* nf_caches_ptr = nullptr;
+    if (nf_params.enabled && foe1_eff.v_dir.norm() >= nf_params.min_speed) {
+        detail::build_normal_flow_cache(surfaces, n_surfaces, result, nf_params, g_nf_caches, pool);
+        nf_caches_ptr = &g_nf_caches;
+    }
+
     // Wstępna klasyfikacja klastrów (na kopii, aby móc powtórzyć filtrację na oryginalnych kandydatach M1)
     DetectResult pass1_res = result;
     const BackgroundFlowStats* bg1_ptr = foe1_eff.bg_stats.valid ? &foe1_eff.bg_stats : nullptr;
     auto info1 = detail::filter_clusters_from_surfaces(
-        pass1_res, surfaces, n_surfaces, foe1_eff.v_dir, intr, nf_params, track_priors, bg1_ptr
+        pass1_res, surfaces, n_surfaces, foe1_eff.v_dir, intr, nf_params, track_priors, bg1_ptr, pool, nf_caches_ptr
     );
 
     // Przebieg 2 (Joint Segmentation): wykluczenie pewnych, NIE-ratowanych klastrów IMO i ponowna estymacja FOE na tle
@@ -1499,7 +2023,7 @@ inline FoeEstimate joint_foe_and_filter(
             if (excl_cells >= joint_min_imo_cells) {
                 FoeEstimate foe2 = detail::estimate_foe_from_surfaces(
                     surfaces, n_surfaces, intr, foe_params, W, H,
-                    excl_grid.data(), result.grid_w, result.grid_h, v_prior_ptr
+                    excl_grid.data(), result.grid_w, result.grid_h, v_prior_ptr, pool
                 );
                 if (foe2.valid) {
                     if (foe_smoother) {
@@ -1507,7 +2031,7 @@ inline FoeEstimate joint_foe_and_filter(
                     }
                     const BackgroundFlowStats* bg2_ptr = foe2.bg_stats.valid ? &foe2.bg_stats : nullptr;
                     auto info2 = detail::filter_clusters_from_surfaces(
-                        result, surfaces, n_surfaces, foe2.v_dir, intr, nf_params, track_priors, bg2_ptr
+                        result, surfaces, n_surfaces, foe2.v_dir, intr, nf_params, track_priors, bg2_ptr, pool, nf_caches_ptr
                     );
                     int n_resc = 0;
                     for (const auto& ci : info2) if (ci.track_rescued) ++n_resc;
@@ -1545,13 +2069,14 @@ inline FoeEstimate joint_foe_and_filter(
     const std::vector<TrackPrior>* track_priors = nullptr,
     const Mat3* dR_override = nullptr,
     const FoeEstimate* precomputed_foe1 = nullptr,
-    const FoePrediction* precomputed_pred = nullptr
+    const FoePrediction* precomputed_pred = nullptr,
+    PersistentThreadPool* pool = nullptr
 ) {
     const TimeSurface* arr[2] = {&pts.on, &pts.off};
     return joint_foe_and_filter(
         result, arr, 2, intr, foe_params, nf_params, enable_joint_seg, joint_min_imo_cells,
         foe_smoother, tc, cal_ts, cal_w, n_imu, lag_s, track_priors, dR_override,
-        precomputed_foe1, precomputed_pred
+        precomputed_foe1, precomputed_pred, pool
     );
 }
 
@@ -1572,13 +2097,14 @@ inline FoeEstimate joint_foe_and_filter(
     const std::vector<TrackPrior>* track_priors = nullptr,
     const Mat3* dR_override = nullptr,
     const FoeEstimate* precomputed_foe1 = nullptr,
-    const FoePrediction* precomputed_pred = nullptr
+    const FoePrediction* precomputed_pred = nullptr,
+    PersistentThreadPool* pool = nullptr
 ) {
     const TimeSurface* arr[1] = {&ts};
     return joint_foe_and_filter(
         result, arr, 1, intr, foe_params, nf_params, enable_joint_seg, joint_min_imo_cells,
         foe_smoother, tc, cal_ts, cal_w, n_imu, lag_s, track_priors, dR_override,
-        precomputed_foe1, precomputed_pred
+        precomputed_foe1, precomputed_pred, pool
     );
 }
 
