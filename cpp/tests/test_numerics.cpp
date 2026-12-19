@@ -1923,6 +1923,7 @@ void test_genx320_scaled_thresholds() {
     assert(d.has_track_max_dist_px && std::abs(d.track_max_dist_px - 24.0) < 1e-9);
     assert(d.has_gate_max_dist_px && std::abs(d.gate_max_dist_px - 18.0) < 1e-9);
     assert(d.has_foe_min_median_grad_t && std::abs(d.foe_min_median_grad_t - 0.015) < 1e-9);
+    assert(d.has_threads && d.threads == 4);
 
     SensorConfig gx_def = SensorConfig::genx320_default();
     assert(gx_def.pipeline_defaults.blur == 2);
@@ -1930,6 +1931,7 @@ void test_genx320_scaled_thresholds() {
     assert(gx_def.pipeline_defaults.track_instant_events == 1200);
     assert(std::abs(gx_def.pipeline_defaults.track_max_dist_px - 24.0) < 1e-9);
     assert(std::abs(gx_def.pipeline_defaults.gate_max_dist_px - 18.0) < 1e-9);
+    assert(gx_def.pipeline_defaults.has_threads && gx_def.pipeline_defaults.threads == 4);
 
     PipelineConfig pcfg;
     pcfg.sensor = gx_json;
@@ -1940,6 +1942,7 @@ void test_genx320_scaled_thresholds() {
     assert(std::abs(pcfg.track_max_dist_px - 24.0) < 1e-9);
     assert(std::abs(pcfg.gate_max_dist_px - 18.0) < 1e-9);
     assert(std::abs(pcfg.foe_min_median_grad_t - 0.015) < 1e-9);
+    assert(pcfg.threads == 4);
 
     // Weryfikacja, że EVIMO2 VGA (640x480) zachowało w 100% niezmienione zamrożone progi!
     PipelineConfig ev_pcfg;

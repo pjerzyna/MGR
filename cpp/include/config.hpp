@@ -341,6 +341,8 @@ struct SensorConfig {
         cfg.pipeline_defaults.track_max_dist_px = 24.0;
         cfg.pipeline_defaults.has_merge_gap_cells = true;
         cfg.pipeline_defaults.merge_gap_cells = 1;
+        cfg.pipeline_defaults.has_threads = true;
+        cfg.pipeline_defaults.threads = 4;
         return cfg;
     }
 

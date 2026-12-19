@@ -45,7 +45,8 @@
     "track_instant_events": 1200,
     "track_max_dist_px": 24.0,
     "merge_gap_cells": 1,
-    "threads": 2,
+    // 4 rdzenie ARM64 Cortex-A76 na Raspberry Pi 5 (pula PersistentThreadPool, 100% parytetu 1T==2T==4T):
+    "threads": 4,
     "auto_lag": true,
     // Na fizycznym robocie uruchamianym w spoczynku ustaw `auto_gyro_bias_online: true`,
     // aby automatycznie wyestymować `gyro_bias` z początkowego okna 0.5-1.0 s bezruchu (ZERO GT).

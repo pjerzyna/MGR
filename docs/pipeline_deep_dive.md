@@ -2,8 +2,8 @@
 
 > **Praca magisterska:** *Event camera and IMU data fusion for the detection of independently moving objects* (AGH, Paweł Jerzyna)  
 > **Zbiór danych:** EVIMO2v2 (kamera zdarzeniowa Prophesee Gen3 VGA `640×480` + wbudowany 6-osiowy IMU)  
-> **Platforma docelowa:** Raspberry Pi 5 (ARM Cortex-A76, 4 rdzenie, czysty C++17 STL — **zero zależności zewnętrznych**)  
-> **Status weryfikacji:** **100,000000% parytetu** Python ↔ C++17 (`0` różnic na `19 342 381` zdarzeń w 200 oknach, `1T == 2T`), `32/32` testów C++17, `37/37` testów Python, `ASan + UBSan` bez błędów.
+> **Platforma docelowa (zweryfikowana sprzętowo):** Raspberry Pi 5 (4× ARM Cortex-A76 `2,4 GHz`, czysty C++17 STL — **zero zależności zewnętrznych**, pełny czas rzeczywisty **`1,20×–1,92× RT`**, do **`6,88 Mev/s`** na VGA `640×480`)  
+> **Status weryfikacji:** **100,000000% parytetu** Python ↔ C++17 (`0` różnic na `19 342 381` zdarzeń w 200 oknach, `1T == 2T == 4T` na `69,21 mln` zdarzeń na RPi 5), `33/33` testów C++17, `37/37` testów Python, `ASan + UBSan` bez błędów.
 
 ---
 
@@ -352,21 +352,39 @@ Jeśli w Przebiegu 1 silne, **nie-ratowane** klastry IMO zajmują co najmniej **
 
 ## 6. Inżynieria wydajności C++17 (ARM / RPi 5) i wielowątkowość
 
-- **Flagi kompilacji (`cpp/Makefile`):** `g++ -O3 -fno-math-errno -std=c++17 -pthread -Wall -Wextra`.
-- **Trzy fale optymalizacji wydajnościowych (2,06–2,45× przyspieszenie end-to-end przy 0 różnicach bitowych):**
+- **Flagi kompilacji (`cpp/CMakeLists.txt`):** `cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release -DEVIMO2_NATIVE_ARCH=ON` (`-O3 -fno-math-errno -march=native -std=c++17 -pthread -Wall -Wextra -Wno-psabi`, czysty C++17 STL, zero zależności).
+- **Cztery fale optymalizacji wydajnościowych (do `~3–4×` przyspieszenia end-to-end przy `0` różnicach bitowych `1T == 2T == 4T == Python`):**
   1. **Fuzja `warp()` bez alokacji `vector<Mat3>` (`rotcomp.hpp`):** prekomputowane `M_grid`, kursor monotoniczny `ki`, wektorowy Rodrigues z aproksymacją Taylora 4. rzędu (`th2 < 1e-3`, błąd `< 1e-13`) → etap `warp` przyspieszył **4,8–5,5×** (`11,6 ms → 2,1 ms`).
-  2. **Bezpośrednia wektoryzacja SIMD i cache locality (`detector.hpp`, `epipolar.hpp`):**
-     - Separowalny `box_blur` 5/7-tap bez alokacji tablic SAT (`r=2/3` w pełni rozwijane pod AVX2/NEON),
-     - Jednoprzebiegowa akumulacja w `residual_map` i `build_polarity_time_surfaces` (zero kopii wektorów pośrednich),
-     - Struktura tablic (SoA) + `float` w 320-punktowym skanie Fibonacciego, zamiana `std::hypot` na `std::sqrt` + `-fno-math-errno`,
-     - Ciasne ROI dla `refine_confirmed_mask` na płaskich buforach `uint8_t` + LUT `old_to_new` $O(N)$ (spadek kosztu z `+5,3 ms → < 0,7 ms`).
-  3. **Równoległość `Moduł I ‖ Moduł II Pass 1` + leniwe logowanie (`main.cpp`):**
-     - Wyłączenie nieużywanego w runtime `iwe_contrast_stats` (przeniesione za flagę `--log-contrast`),
-     - Lekki, trwały wątek roboczy `PersistentWorker` (zero narzutu `spawn/join` per okno, `--threads 2` domyślnie): gdy wątek główny liczy Moduł I (`residual_map + CCL`), wątek roboczy **równolegle** buduje powierzchnie czasu `SAE ON/OFF` i wyznacza **FOE Pass 1**! (Oba tory zależą wyłącznie od zdarzeń po `warp()`).
-- **Zmierzona wydajność C++17 na PC x86 (`Intel Core i5-13500H`, 2 wątki `M1 ‖ M2`, `--auto-lag`):**
-  - Tryb **`fixed 40 ms`**: `4,39–17,57 ms/okno` (**`2,28×–9,12×` czasu rzeczywistego**).
-  - Tryb **`adaptive 15–40 ms`**: **`4,72–9,37 ms/okno`** (**`1,60×–8,48×` czasu rzeczywistego** — każda z 10 sekwencji poniżej `9,4 ms/okno`, nie wliczając jednorazowej inicjalizacji Auto-Sync `~180–240 ms`).
-  - **Ekstrapolacja na Raspberry Pi 5 (ARM Cortex-A76, 4 rdzenie — brak pomiaru sprzętowego):** wyniki czasowe zmierzono wyłącznie na x86. Przy orientacyjnym przeliczniku ~`1,8–2,5×` względem 1 rdzenia laptopa x86, wersja 2-wątkowa na matrycy VGA (`640×480`) odpowiada szacunkowo **`~10–25 ms/okno`** — najgęstsze sceny (`6 Mev/s`) mogą wymagać docelowej mniejszej rozdzielczości (`320×320`, Prophesee GenX320, dla którego przygotowano przeskalowany profil `configs/rpi5_genx320_mipi.json`) lub optymalizacji ARM64 NEON. Czas rzeczywisty na fizycznym RPi 5 nie jest jeszcze wykazany pomiarem i stanowi punkt kolejnego etapu walidacji.
+  2. **Bezpośrednia wektoryzacja SIMD i cache locality (`detector.hpp`, `epipolar.hpp`, `camera.hpp`):**
+     - **Sfuzjonowany `double_box_blur` w pamięci L1D (`30–41 KB` na rdzeń, *in-place*):** łączy normalizację `buf *= scale` oraz dwa przebiegi `box_blur(r=2/3)` za pomocą dwóch buforów pierścieniowych i wskaźników `__restrict__` (czysty ARM64 NEON / AVX2), całkowicie usuwając pełnoklatkowy bufor pośredni `local_tmp` (`4,92 MB`) i redukując ruch LPDDR4X rozmycia **`3,5×`** (`34,4 MB → 9,84 MB`) przy `0 ULP` różnicy; ta sama fuzja w M2 sprawia, że całe SAE mieści się w `2 MB` L3 RPi 5.
+     - **Fuzja `combine + row_sum + cell_mask` w `detect_imo`:** dla kadrów podzielnych przez 4 (`640×480`, `320×320`) pomija alokację i zapis pełnoklatkowej mapy `float D` (`1,23 MB`), wyznacza `s_mean` z `480` sum wierszy bez osobnego odczytu `S` oraz pakuje `D >= tau` w maskę `uint16_t` (`38 KB` w L1), przez co downsampling `4×4` pomija ~85–95% klatki bez dotykania `S` w RAM (**~50% mniejszy ruch LPDDR4X w Module I**).
+     - **Kompaktowy `UndistortLUT::Bearing2D` (`camera.hpp`):** redukcja rozmiaru tablicy LUT z `24 B/px` (`7,37 MB`) do `16 B/px` (`4,91 MB`, `−33%` bez utraty precyzji `double`), plus SoA `float` w 320-punktowym skanie Fibonacciego, `std::nth_element` zamiast `std::sort`, zamiana `std::hypot` na `std::sqrt` i ciasne ROI w `refine_confirmed_mask` (`< 0,7 ms`).
+  3. **Współdzielony `NormalFlowCache` i dynamiczny *work-stealing* (`epipolar.hpp`):** jednorazowa, 4-rdzeniowa prekalkulacja Sobela `3×3` + Hesjanu na unii aktywnych komórek klastrów (współdzielona między Pass 1 i Pass 2 JointSeg, skalująca się na 4 rdzenie nawet dla 1 dużego klastra) oraz przydział klastrów od największego pola przez atomowy licznik.
+  4. **Deterministyczna 4-rdzeniowa pula wątków [`PersistentThreadPool`](../cpp/include/thread_pool.hpp) (czysty C++17 STL, zero OpenMP/TBB):**
+     - Zastąpiła wcześniejszy 2-wątkowy `PersistentWorker`: obsługuje dowolne `--threads N` (domyślnie `4` w `configs/rpi5_genx320_mipi.json`), bez alokacji na stercie per wywołanie, z architektonicznie niezależnym, ograniczonym zegarem `steady_clock` aktywnym oczekiwaniem (`~250 µs` z wykrywaniem wywłaszczenia OS i `0%` CPU w bezczynności) oraz ochroną przed zakleszczeniem zagnieżdżonym (`InWorkerGuard`).
+     - Równolegle wykonuje: `undistort`, `warp`, 4-kanałowy `residual_map` (scatter + `double_box_blur` + `combine`), przypisanie etykiet zdarzeniom, 4-drożny rozrzut `SAE` (`ON/OFF × górna/dolna połówka Y`), 320-punktowy skan FOE + strojenie styczne + wagi Cauchy-IRLS/`bg_stats` (z uporządkowaną redukcją `0 ULP`), `NormalFlowCache` i filtrację klastrów.
+
+### 6.1. Zmierzona wydajność na PC x86 oraz fizycznym Raspberry Pi 5 (ARM64 Cortex-A76)
+
+- **PC x86 (`Intel Core i5-13500H`, `640×480` VGA, `adaptive 15–40 ms`, 4 P-rdzenie `4T`):**
+  - Referencyjne 4 sekwencje EVIMO2: **`4,67–7,01 ms/okno`** (**`2,14×–7,20×` czasu rzeczywistego**, do **`15,24 Mev/s`** na pełnej `scene13_01`), wobec wcześniejszych `4,72–9,37 ms` w trybie 2T (`1,60×–8,48×` na DEV-10; `6,3–8,0 ms` na 9 sekwencjach Blind Hold-Out).
+- **Fizyczne Raspberry Pi 5 (4× ARM Cortex-A76 `2,4 GHz`, Active Cooler, `-DEVIMO2_NATIVE_ARCH=ON`, pełne sekwencje `--max-windows 0`, pełne VGA `640×480`):**
+  - Zbadano **4 pełne sekwencje EVIMO2v2** (`882` okna po warmupie, **`69 205 047` zdarzeń**, `15,61 s` ciągłego materiału — w tym 427-oknową `scene13_01` przy `100%` okien `15 ms` i `~5,7 Mev/s`):
+
+| Pełna sekwencja (`640×480` VGA) | Okien / Zdarzeń | `1T` [ms] (RT) | `2T` [ms] (RT) | **`4T` średnia** | **`4T` p50 / p95 / max** | **`4T` RT factor** | **`4T` Przepustowość** | Okna `≤ wlen` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `scene13_00` (`1,56 s`) | `78` / `5,02 M` | 19,53 (1,03×) | 13,56 (1,48×) | **11,79 ms** | 11,62 / 13,87 / 14,50 ms | **1,70× RT** | 5,46 Mev/s | `78/78` (`100,0%`) |
+| `scene14_03` (`5,42 s`) | `244` / `16,41 M` | 20,29 (1,10×) | 13,69 (1,62×) | **11,57 ms** | 11,89 / 15,28 / 16,76 ms | **1,92× RT** | 5,81 Mev/s | `223/244` (`91,4%`) |
+| `scene13_05` (`2,18 s`) | `133` / `10,85 M` | 22,12 (0,74×) | 15,18 (1,08×) | **12,79 ms** | 12,05 / 16,03 / 17,03 ms | **1,28× RT** | 6,38 Mev/s | `109/133` (`82,0%`) |
+| `scene13_01` (`6,45 s`) | `427` / `36,92 M` | 22,36 (0,67×) | 15,06 (1,00×) | **12,57 ms** | 12,33 / 15,09 / 20,69 ms | **1,20× RT** | **6,88 Mev/s** | `400/427` (`93,7%`) |
+| **Łącznie (`15,61 s`)** | **`882` / `69,21 M`** | **21,48 ms** | **14,57 ms** | **12,26 ms** | — | **`1,44×` RT** (`10,81 s`) | **6,40 Mev/s** | **`810/882` (`91,8%`)** |
+
+![Benchmark sprzętowy na fizycznym Raspberry Pi 5 (ARM64 Cortex-A76, pełne sekwencje VGA)](../results/v2_epipolar_foe/sota_eval/rpi5_hardware_benchmark.png)
+
+- **Wnioski z pomiaru na fizycznym Raspberry Pi 5:**
+  - **Pełny czas rzeczywisty już od 2 wątków (`1,00×–1,62× RT`), a na 4 wątkach ze sporym zapasem (`1,20×–1,92× RT`, średnio `1,44× RT`, do `6,88 Mev/s`)** nawet w pełnej rozdzielczości VGA `640×480` (bez redukcji rozdzielczości i z pełnym 2-przebiegowym JointSeg).
+  - **Stabilność termiczna i determinizm:** w trakcie ponad minutowego obciążenia wielowątkowego temperatura ustabilizowała się na **`56,0°C`** (start `45,0°C`) przy **`throttled=0x0`** na każdym punkcie kontrolnym; **`1T == 2T == 4T` z `0` różnic bitowych** na wszystkich `882` oknach (`69,21 mln` zdarzeń).
+  - **Zapas pod docelowy zestaw Prophesee GenX320 (`320×320`):** matryca GenX320 ma **`3×` mniej pikseli** niż VGA `640×480`, więc z domyślnym profilem `configs/rpi5_genx320_mipi.json` (`"threads": 4`) zapas mocy na obsługę sterownika MIPI CSI-2, IMU i logiki robota będzie dodatkowo wielokrotnie większy.
 
 ---
 
@@ -430,7 +448,7 @@ Poniższa tabela zestawia **dokładnie te same 5 sekwencji EVIMO2v2** (`13-00, 1
 
 > **Uczciwa interpretacja naukowa (bez hurraoptymizmu i bez ukrywania słabości):**
 > 1. **Bezpośrednie starcie z EMSGC i VCMax (Opcja A) oraz kontrola limitu `30k` zdarzeń EMSGC:** na tych samych 100 oknach EVIMO2v2 nasz potok jest **`~2 200×` szybszy** niż oficjalny EMSGC (`12,8 ms` vs `28 208 ms` na `MOVING 7`, przetwarzając 100% zdarzeń zamiast max `30 tys.`) i **`~30×` szybszy** niż `VCMax-CMax`, przy wyraźnie niższym `FPR` w ruchu (`7,40%` / `1,68%` vs `18,8–38,6%`) i wyższym `F1` (`59,4%` vs `40,4%` EMSGC unsup / `26,0%` VCMax). Dodatkowo przeprowadzono ablację limitu zdarzeń EMSGC (`30k` vs `60k` vs `full ~235k` na 4 najgęstszych oknach, [`physical_validation_gaps.json`](../results/v2_epipolar_foe/sota_eval/physical_validation_gaps.json)): pełny strumień wydłuża EMSGC do **`221,6 s/okno` (`5 540×` RT)** i powoduje nadsegmentację 4-DoF na **`9–17` klastrów**, pogarszając `FPR` autonomicznego `EMSGC unsup` o **`+9,8 pp`** (`44,0% → 53,8%`, przy ledwie `+2,2 pp` fIoU; zyskuje tylko `EMSGC oracle`: `42,4% → 53,1%`). Uczciwie odnotowujemy, że przy wyroczni ID klastrów (`oracle-match`) EMSGC **wyrównuje nasz `fIoU (d=6)` (`48,1%` vs `48,0%`)** i ma wyższy `Recall` (`84,3%` vs `74,0%`, bez użycia IMU), a w scenach statycznych ZUPT nasz próg `τ=0,30` generuje wyższy `FPR` (`31,6%`) niż VCMax (`14,8–16,6%`) i EMSGC oracle (`15,5%`).
-> 2. **Skąd luka względem Hua et al. (`38,4%` vs `77,4%` na `HUA-5`, Opcja B)?** Połączenie Opcji A i B daje rozstrzygającą odpowiedź: **wszystkie** metody bez sieci neuronowych i bez głębi GT na `HUA-5` zamykają się w paśmie **`25,9%–39,7%`** surowego `fIoU (d=0)` (w tym EMSGC w `27,7 s`). Luka do `77,4%` jest zatem kosztem rezygnacji z nadzorowanej sieci gęstego przepływu **`VecKM Flow` na GPU** na rzecz deterministycznego Sobela `3×3` + Hesjanu w czystym C++17 STL (`7,5 ms/okno` na x86, gotowego na Raspberry Pi 5). Na statycznej `scene13_00` lekka nadzorowana sieć CNN **Jiang et al. (VISAPP 2024)** raportuje `77,9%` IoU (wobec naszych `64,2%` raw / `78,1%` `fIoU d=6`). *(Uwaga: w publikacji Hua nie doprecyzowano strumienia `left_camera` vs `samsung_mono`.)*
+> 2. **Skąd luka względem Hua et al. (`38,4%` vs `77,4%` na `HUA-5`, Opcja B)?** Połączenie Opcji A i B daje rozstrzygającą odpowiedź: **wszystkie** metody bez sieci neuronowych i bez głębi GT na `HUA-5` zamykają się w paśmie **`25,9%–39,7%`** surowego `fIoU (d=0)` (w tym EMSGC w `27,7 s`). Luka do `77,4%` jest zatem kosztem rezygnacji z nadzorowanej sieci gęstego przepływu **`VecKM Flow` na GPU** na rzecz deterministycznego Sobela `3×3` + Hesjanu w czystym C++17 STL (`7,5 ms/okno` na x86 w 2T; **`11,6–12,8 ms/okno` i `1,20×–1,92× RT` zmierzone na fizycznym Raspberry Pi 5 w 4T**). Na statycznej `scene13_00` lekka nadzorowana sieć CNN **Jiang et al. (VISAPP 2024)** raportuje `77,9%` IoU (wobec naszych `64,2%` raw / `78,1%` `fIoU d=6`). *(Uwaga: w publikacji Hua nie doprecyzowano strumienia `left_camera` vs `samsung_mono`.)*
 
 ### 7.2. Ablacja A/B: Bilinear Voting vs Nearest-Neighbor (wpływ na Auto-Sync, jakość i czas C++17)
 
@@ -613,8 +631,8 @@ Po całkowitym **zamrożeniu** wszystkich progów oraz przeliczeniu stałych kal
 **P25: Co daje użycie centroidu ważonego zdarzeniami $(\bar{x}_{\text{ev}}, \bar{y}_{\text{ev}})$ oraz IMU-CMC w trackerze?**  
 **O:** Centroid ważony zdarzeniami nie skacze pod wpływem pojedynczego odstającego piksela na skraju bboxa. IMU-CMC obraca predykowany promień centroidu macierzą $\Delta R$ z żyroskopu przed asocjacją węgierską, utrzymując ciągłość śledzenia przy gwałtownych obrotach kamery.
 
-**P26: Jak zrównoleglono potok C++17 na 2 rdzeniach i jakie osiągnięto czasy?**  
-**O:** Trwały wątek `PersistentWorker` (bez `spawn/join` per okno) wykonuje **Moduł II Pass 1 (SAE ON/OFF + FOE)** równolegle z **Modułem I (`residual_map + CCL`)**, bo oba potrzebują wyłącznie zdarzeń po `warp()`. W trybie `adaptive 15–40 ms` na PC x86 (`i5-13500H`) czas wynosi **`4,72–9,37 ms/okno`** (`1,60×–8,48×` RT na wszystkich 10 sekwencjach DEV-10; `6,3–8,0 ms` na 9 sekwencjach Hold-Out) przy `100,000000%` parytetu (`1T == 2T == Python`).
+**P26: Jak zrównoleglono potok C++17 na 4 rdzeniach Raspberry Pi 5 i jakie osiągnięto realne czasy?**  
+**O:** Autorska pula wątków `PersistentThreadPool` (czysty C++17 STL, zero alokacji, adaptacyjny spin `250 µs` na `steady_clock`) zrównolegla `undistort`, `warp`, 4-kanałowy `residual_map`, `SAE ON/OFF` (`4` strefy), 320-punktowy skan FOE, `NormalFlowCache` i work-stealing klastrów. Kluczowe dla przełamania ściany przepustowości LPDDR4X na RPi 5 (4× Cortex-A76, L3 `2 MB`) okazało się sfuzjonowanie `normalize + 2× box_blur` w pamięci L1D (`double_box_blur`, `30–41 KB/rdzeń`, `3,5×` mniej ruchu RAM), usunięcie pełnoklatkowej mapy `D` (maska `uint16_t` `38 KB`) oraz 16-bajtowy `UndistortLUT`. Na **fizycznym Raspberry Pi 5** w pełnym VGA `640×480` (4 pełne sekwencje, `882` okna, `69,21 mln` zdarzeń) potok `4T` osiąga **`11,57–12,79 ms/okno` (`1,20×–1,92× RT`, łącznie `1,44× RT`, do `6,88 Mev/s`)** przy **`56,0°C`**, `throttled=0x0` i `100%` parytecie bitowym (`1T == 2T == 4T == Python`). Na PC x86 (`i5-13500H`, `4T`) czasy spadają do `4,67–7,01 ms/okno` (`2,14×–7,20× RT`, do `15,24 Mev/s`).
 
 **P27: Jakie jest fundamentalne ograniczenie geometryczne metody i jak o nim uczciwie mówić na obronie?**  
 **O:** **Ślepa plama epipolarna** — obiekt poruszający się dokładnie wzdłuż linii od FOE (zgodnie ze zwrotem paralaksy tła) bez pomiaru głębi 3D generuje przepływ nierozróżnialny od bliskiej przeszkody statycznej. Pętla `M3 → M2` pozwala przeżyć krótkie przejście przez taką konfigurację dla obiektów już śledzonych, lecz pełne jej wyeliminowanie wymagałoby dodatkowej informacji o głębi (np. stereo DVS lub LiDAR).

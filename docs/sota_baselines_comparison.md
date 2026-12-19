@@ -133,7 +133,7 @@ Podzbiór 5 sekwencji **EVIMO2v2** (`scene13_00`, `scene14_05`, `scene14_04`, `s
 ![Zestawienie HUA-5: Klasyczne CPU vs Sieć GPU Hua '25](../results/v2_epipolar_foe/sota_eval/hua5_comparison.png)
 
 > **Kluczowa interpretacja połączenia Opcji A + Opcji B:**
-> 1. **Pasmo metod bez sieci neuronowych i bez głębi GT:** na dokładnie tych samych 5 sekwencjach `HUA-5` **wszystkie** testowane algorytmy klasyczne na CPU lądują w wąskim przedziale **`25,9%–39,7%`** surowego `fIoU (d=0)` (`VCMax-IMU`: `25,9%`, `VCMax-CMax`: `26,9%`, `EMSGC unsup`: `34,0%`, **`Ours adapt`: `38,4%` w `7,5 ms` na PC x86**, `EMSGC oracle`: `39,7%` w `27,7 s`). Pokazuje to jasno, że luka do **`77,4%`** z pracy Hua et al. **nie wynika z defektu naszego algorytmu**, lecz jest realnym kosztem rezygnacji z nadzorowanej sieci neuronowej `VecKM Flow` na GPU na rzecz deterministycznego Sobela `3×3` + Hesjanu na CPU (z docelową architekturą pod Raspberry Pi 5; pomiar na fizycznym RPi 5 do wykonania).
+> 1. **Pasmo metod bez sieci neuronowych i bez głębi GT:** na dokładnie tych samych 5 sekwencjach `HUA-5` **wszystkie** testowane algorytmy klasyczne na CPU lądują w wąskim przedziale **`25,9%–39,7%`** surowego `fIoU (d=0)` (`VCMax-IMU`: `25,9%`, `VCMax-CMax`: `26,9%`, `EMSGC unsup`: `34,0%`, **`Ours adapt`: `38,4%` w `7,5 ms` na PC x86**, `EMSGC oracle`: `39,7%` w `27,7 s`). Pokazuje to jasno, że luka do **`77,4%`** z pracy Hua et al. **nie wynika z defektu naszego algorytmu**, lecz jest realnym kosztem rezygnacji z nadzorowanej sieci neuronowej `VecKM Flow` na GPU na rzecz deterministycznego Sobela `3×3` + Hesjanu na CPU (**zweryfikowanego na fizycznym Raspberry Pi 5: `11,6–12,8 ms/okno` i `1,20×–1,92× RT` w pełnym VGA `640×480`**).
 > 2. **Uczciwe zastrzeżenia dla zestawienia z publikacją Hua (`arXiv:2507.14500`):** (a) autorzy nie precyzują w tekście, czy korzystali ze strumienia `left_camera` Prophesee czy `samsung_mono` (obie kamery mają `640×480` na tym samym statywie, przy czym wbudowany 6-osiowy IMU znajduje się w `left_camera`); (b) wyniki Hua pochodzą bezpośrednio z tabeli w publikacji (inna długość wycinków czasowych i iteracyjna nadsegmentacja offline na GPU bez raportowanego czasu obliczeń); (c) na statycznej `scene13_00` warto odnotować również wynik lekkiej nadzorowanej sieci CNN **Jiang et al. (VISAPP 2024)**: `77,9%` IoU (`80,0%` F1) vs nasze beztreningowe `64,2%` raw / `78,1%` `fIoU (d=6)`.
 
 ---
@@ -190,6 +190,22 @@ Aby rzetelnie sprawdzić, czy limit `30 000` zdarzeń na okno (zaczerpnięty z o
 - **`81%` czasu (`20,98 s`)** pochłania inicjalizacja puli 36 modeli 4-DoF (`initGmmPoolUndistortion`), która dla każdego podobszaru `6×6` wykonuje wielopoziomowe przeszukiwanie siatki 4D ($5 \times 81$ ewaluacji pełnego obrazu `640×480` z rozmyciem Gaussa) + optymalizację GSL Nelder-Mead — na matrycy VGA mającej `3,41×` więcej pikseli niż oryginalne EV-IMO v1 (`346×260`).
 - **`18,6%` czasu (`4,81 s`)** pochłania iteracyjna minimalizacja energii MRF przez cięcie grafu Boykova-Kolmogorova (`alpha-expansion`, 5 iteracji EM).
 - **`0,2%` czasu (`63 ms`)** to triangulacja Delaunaya i budowa grafu.
+
+### 5.2. Walidacja sprzętowa na fizycznym Raspberry Pi 5 (ARM64 Cortex-A76, pełne sekwencje VGA)
+
+Po wdrożeniu 4-rdzeniowej deterministycznej puli wątków C++17 (`PersistentThreadPool`, zero zewnętrznych zależności) oraz optymalizacji pamięciowych pod LPDDR4X i `2 MB` L3 (`double_box_blur` w pamięci L1D, fuzja `combine/cell_mask` bez pełnoklatkowego `D`, 16-bajtowy `UndistortLUT`, `NormalFlowCache`), przeprowadzono pomiar **na fizycznym Raspberry Pi 5** (`4× ARM Cortex-A76 2,4 GHz`, Active Cooler, `-DEVIMO2_NATIVE_ARCH=ON`) na **4 pełnych sekwencjach EVIMO2v2 (`--max-windows 0`, łącznie `882` okna po warmupie, `69,21 mln` zdarzeń, `15,61 s` danych VGA `640×480`)**:
+
+| Pełna sekwencja (`640×480` VGA) | Okien / Zdarzeń | `1T` [ms] (RT) | `2T` [ms] (RT) | **`4T` średnia** | **`4T` p50 / p95 / max** | **`4T` RT factor** | **`4T` Przepustowość** | Okna `≤ wlen` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `scene13_00` (`1,56 s`) | `78` / `5,02 M` | 19,53 (1,03×) | 13,56 (1,48×) | **11,79 ms** | 11,62 / 13,87 / 14,50 ms | **1,70× RT** | 5,46 Mev/s | `78/78` (`100,0%`) |
+| `scene14_03` (`5,42 s`) | `244` / `16,41 M` | 20,29 (1,10×) | 13,69 (1,62×) | **11,57 ms** | 11,89 / 15,28 / 16,76 ms | **1,92× RT** | 5,81 Mev/s | `223/244` (`91,4%`) |
+| `scene13_05` (`2,18 s`) | `133` / `10,85 M` | 22,12 (0,74×) | 15,18 (1,08×) | **12,79 ms** | 12,05 / 16,03 / 17,03 ms | **1,28× RT** | 6,38 Mev/s | `109/133` (`82,0%`) |
+| `scene13_01` (`6,45 s`) | `427` / `36,92 M` | 22,36 (0,67×) | 15,06 (1,00×) | **12,57 ms** | 12,33 / 15,09 / 20,69 ms | **1,20× RT** | **6,88 Mev/s** | `400/427` (`93,7%`) |
+| **Łącznie (`15,61 s`)** | **`882` / `69,21 M`** | **21,48 ms** | **14,57 ms** | **12,26 ms** | — | **`1,44×` RT** (`10,81 s`) | **6,40 Mev/s** | **`810/882` (`91,8%`)** |
+
+![Benchmark sprzętowy na fizycznym Raspberry Pi 5](../results/v2_epipolar_foe/sota_eval/rpi5_hardware_benchmark.png)
+
+- **Wniosek sprzętowy:** pełny potok `M1+M2+M3` utrzymuje czas rzeczywisty na fizycznym Raspberry Pi 5 nawet w pełnym VGA `640×480` i przy `~6 Mev/s` (**`1,20×–1,92× RT`** na 4 rdzeniach, `1,44×` łącznie, **`56,0°C`**, **`throttled=0x0`**, `100%` parytetu bitowego `1T == 2T == 4T` na wszystkich `882` oknach). Na docelowej matrycy **Prophesee GenX320 (`320×320`)** (`3×` mniej pikseli, profil `configs/rpi5_genx320_mipi.json`, `"threads": 4`) pozostawia wielokrotny zapas mocy obliczeniowej na warstwę sterownika MIPI i sterowanie robotem.
 
 ---
 

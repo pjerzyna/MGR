@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generator 18-slajdowej prezentacji statusu prac magisterskich (16:9) w formatach PPTX oraz PDF.
+"""Generator 19-slajdowej prezentacji statusu prac magisterskich (16:9) w formatach PPTX oraz PDF.
 
 Zapisuje:
   * docs/presentation_status_prac.pptx  (w pełni edytowalny PowerPoint 16:9)
@@ -48,7 +48,7 @@ WHITE = RGBColor(255, 255, 255)
 LIGHT_TEXT = RGBColor(226, 232, 240)
 ACCENT_CYAN = RGBColor(56, 189, 248)
 
-TOTAL_SLIDES = 18
+TOTAL_SLIDES = 19
 
 
 def set_bg(slide, color: RGBColor) -> None:
@@ -372,9 +372,9 @@ def build_presentation() -> None:
     # 4 kafelki KPI na dole slajdu 1
     kpis = [
         ("60,28% F1 / 42,18% fIoU", "MOVING 7 (adaptive 15–40 ms)\n97,1% F1 / 93,2% fIoU vs 1:1 Oracle", VIOLET),
-        ("4,7 – 9,4 ms / okno", "C++17 (2 wątki M1 ‖ M2, x86)\n1,60× – 8,48× czasu rzecz.", GREEN),
+        ("11,6 – 12,8 ms (RPi 5)", "Fizyczne RPi 5 (4T, VGA 640×480)\n1,20× – 1,92× RT (do 6,88 Mev/s)", GREEN),
         ("100% ZERO GT & 0 dep.", "Wyłącznie DVS + IMU w runtime\nCzysty C++17 STL (GenX320 / RPi 5)", ACCENT_CYAN),
-        ("100,000% Parytetu", "0 różnic na 19,34 mln zdarzeń\n32/32 C++17 + 37/37 Python", AMBER),
+        ("100,000% Parytetu", "1T == 2T == 4T == Python (0 różnic)\n33/33 C++17 + 37/37 Python", AMBER),
     ]
     for i, (big, sub, col) in enumerate(kpis):
         x = 0.85 + i * 2.98
@@ -508,8 +508,8 @@ def build_presentation() -> None:
         [
             "NASZ POTOK (DVS + IMU)\nM1 + M2 + M3 (ZERO GT)",
             "SO(3) IMU + Auto-Sync + ON/OFF D_pol + ZUPT + Sobel/Hesjan + FOE S² + AdaptNF + DVS-SORT",
-            "Niższe surowe IoU (38,4% HUA-5) niż GPU VecKM; ślepa plama FOE; pomiar RT dotąd tylko na x86",
-            "4,7–9,4 ms (x86)\nC++17 STL (0 NN/GPU)",
+            "Niższe surowe IoU (38,4% HUA-5) niż GPU VecKM; fundamentalna ślepa plama epipolarna bez głębi Z",
+            "11,6–12,8 ms RPi 5\n5,5–7,0 ms x86 (4T)",
         ],
     ]
     add_styled_table(
@@ -524,7 +524,7 @@ def build_presentation() -> None:
         s3, 0.70, 6.23, 11.9, 0.68,
         [
             ("Fuzja z 6-osiowym IMU (bez GT i bez sieci NN):", "eliminuje rotację w 0,5–2 ms (Auto-Sync MAP-CMax), daje bramkę Visual-Inertial ZUPT oraz kompensację ΔR dla FOE S² i trackera."),
-            ("Adaptacyjność i czas rzeczywisty na CPU:", "Dual-Trigger 15–40 ms + Sobel/Hesjan + AdaptNF + M3→M2 → 60,28% F1 / 42,18% fIoU (97,1% / 93,2% 1:1 Oracle GT) w 4,7–9,4 ms na x86 (~2 200× szybciej niż EMSGC)."),
+            ("Czas rzeczywisty zweryfikowany na fizycznym RPi 5:", "Dual-Trigger 15–40 ms + AdaptNF + M3→M2 → 60,28% F1 / 42,18% fIoU (97,1% / 93,2% 1:1 Oracle) w 11,6–12,8 ms na RPi 5 (1,20–1,92× RT; ~2 200× szybciej od EMSGC)."),
         ],
         size=9.1, space_after=2.5,
     )
@@ -768,9 +768,9 @@ def build_presentation() -> None:
         0.50, 0.96, 12.33, 4.55, border=BORDER,
     )
     perf_cards = [
-        ("Optymalizacje C++17 (2,1–2,5× szybciej)", "Fuzja warp() bez alokacji Mat3 (5× szybciej) • SIMD 5/7-tap box_blur • SoA float Fibonacci • −fno-math-errno • ROI refine (<0,7 ms).", BLUE),
-        ("Równoległość M1 ‖ M2 (2 wątki, czysty STL)", "PersistentWorker liczy SAE+FOE Pass 1 równolegle z M1. PC x86 (adapt): 4,72–9,37 ms (1,60–8,48× RT). RPi 5: szac. ~10–25 ms (do pomiaru; profil GenX320 gotowy).", GREEN),
-        ("100,000000% parytetu i rygor testowy", "0 różnic na 19 342 381 zdarzeń (1T == 2T == Python) • 32/32 testów C++17 + 37/37 Python (w tym IMU-CMC, rozruch live i GenX320) • ASan+UBSan czysto.", VIOLET),
+        ("Fuzja L1/LPDDR4X + SIMD (C++17 STL)", "In-place double_box_blur w L1D (30–41 KB/rdzeń, −3,5× ruchu RAM) • maska cell_mask 38 KB bez mapy D • LUT 16 B • NormalFlowCache • warp() bez Mat3.", BLUE),
+        ("4-rdzeniowa pula PersistentThreadPool (RPi 5!)", "Równoległe undist/warp/M1/M2 (0 OpenMP/TBB). Fizyczne RPi 5 (4T, pełne VGA): 11,57–12,79 ms (1,20–1,92× RT, do 6,88 Mev/s, 56°C, throttled=0x0).", GREEN),
+        ("100,000000% parytetu i rygor testowy", "0 różnic (1T == 2T == 4T == Python; 69,21 mln zdarzeń na RPi 5) • 33/33 testów C++17 + 37/37 Python (IMU-CMC, rozruch live, GenX320) • ASan+UBSan.", VIOLET),
     ]
     for i, (ttl, body, col) in enumerate(perf_cards):
         x = 0.50 + i * 4.18
@@ -1108,7 +1108,7 @@ def build_presentation() -> None:
             ("Pasmo metod 0 NN / 0 GPU:",
              "wszystkie klasyczne algorytmy CPU lądują w 25,9–39,7% (nawet EMSGC w 27,7 s: 34,0% unsup / 39,7% oracle) — nasz potok jest na górnej granicy metod bez sieci w 7,5 ms."),
             ("Cena braku GPU VecKM Flow:",
-             "Hua używa nadzorowanej sieci gęstego przepływu na GPU i iteracyjnego scalania offline (brak RT); my stawiamy na determinizm i ARM/RPi 5."),
+             "Hua używa nadzorowanej sieci gęstego przepływu na GPU i iteracyjnego scalania offline (brak RT); my stawiamy na determinizm i zweryfikowane 1,20–1,92× RT na fizycznym RPi 5."),
             ("Uczciwe zastrzeżenie:",
              "liczby Hua pochodzą z publikacji (nie podano wprost left_camera vs samsung_mono); na 13-00 CNN Jiang (VISAPP '24) ma 77,9% IoU (u nas d=6: 78,1%)."),
         ],
@@ -1164,7 +1164,54 @@ def build_presentation() -> None:
     )
 
     # =========================================================================
-    # SLAJD 18: PODSUMOWANIE I KOLEJNE KROKI (DARK NAVY CLOSING)
+    # SLAJD 18: WALIDACJA SPRZĘTOWA — FIZYCZNE RASPBERRY PI 5 (ARM64, PEŁNE VGA)
+    # =========================================================================
+    s18_rpi = prs.slides.add_slide(blank)
+    add_header_footer(
+        s18_rpi, 18, "14. WALIDACJA SPRZĘTOWA — FIZYCZNE RASPBERRY PI 5 (ARM64)",
+        "Pełny czas rzeczywisty VGA 640×480 na fizycznym Raspberry Pi 5 (4× Cortex-A76)",
+        "4 pełne sekwencje EVIMO2v2 (--max-windows 0, 882 okna, 69,21 mln zdarzeń) • C++17 STL (-DEVIMO2_NATIVE_ARCH=ON) • 56,0°C • throttled=0x0",
+    )
+
+    add_picture_fit(
+        s18_rpi, REPO / "results/v2_epipolar_foe/sota_eval/rpi5_hardware_benchmark.png",
+        0.50, 1.05, 12.33, 3.30, border=BORDER,
+    )
+
+    # Dolna lewa kolumna: tabela pełnych sekwencji z fizycznego Raspberry Pi 5
+    rpi_headers = ["Pełna sekwencja (VGA)", "Okna / Zdarz.", "1T [ms]", "2T [ms]", "4T śr. [ms]", "4T p95 / max", "4T RT / Mev/s"]
+    rpi_rows = [
+        ["scene13_00 (1,56 s)", "78 / 5,02M",  "19,53", "13,56", "11,79", "13,87 / 14,50", "1,70× / 5,46"],
+        ["scene14_03 (5,42 s)", "244 / 16,41M", "20,29", "13,69", "11,57", "15,28 / 16,76", "1,92× / 5,81"],
+        ["scene13_05 (2,18 s)", "133 / 10,85M", "22,12", "15,18", "12,79", "16,03 / 17,03", "1,28× / 6,38"],
+        ["scene13_01 (6,45 s)", "427 / 36,92M", "22,36", "15,06", "12,57", "15,09 / 20,69", "1,20× / 6,88"],
+        ["Łącznie (15,61 s)",   "882 / 69,21M", "21,48", "14,57", "12,26", "91,8% ≤ wlen",  "1,44× / 6,40"],
+    ]
+    add_styled_table(
+        s18_rpi, 0.50, 4.46, 7.66, 2.48,
+        rpi_headers, rpi_rows,
+        [1.56, 1.12, 0.78, 0.78, 0.94, 1.24, 1.24],
+        font_size=7.9, highlight_rows={4}, highlight_bg=SOFT_GREEN, highlight_color=GREEN,
+        right_align_cols={1, 2, 3, 4, 5, 6},
+    )
+
+    # Dolna prawa kolumna: kluczowe wnioski inżynierskie ARM64 / LPDDR4X
+    add_card(
+        s18_rpi, 8.30, 4.46, 4.53, 2.48,
+        "Kluczowe wnioski sprzętowe (RPi 5)",
+        [
+            ("Przełamanie ściany LPDDR4X (2 MB L3):",
+             "fuzja L1 double_box_blur + maska cell_mask 38 KB (bez mapy D) obniżyła detect z 9,1 → 5,4 ms i dała 1,20–1,92× RT nawet przy ~6 Mev/s."),
+            ("Stabilność termiczna i pełny determinizm:",
+             "ciągłe obciążenie 69,21 mln zdarzeń: 45,0 → 56,0°C, throttled=0x0, 100% parytetu bitowego (1T == 2T == 4T na 882/882 oknach)."),
+            ("Zapas pod docelowy GenX320 (320×320):",
+             "3× mniej pikseli niż VGA + domyślny profil threads=4 w rpi5_genx320_mipi.json dają wielokrotny zapas pod sterownik MIPI i logikę robota."),
+        ],
+        accent=GREEN, bg=SOFT_GREEN, title_size=9.7, body_size=7.9, space_after=3.0,
+    )
+
+    # =========================================================================
+    # SLAJD 19: PODSUMOWANIE I KOLEJNE KROKI (DARK NAVY CLOSING)
     # =========================================================================
     s13 = prs.slides.add_slide(blank)
     set_bg(s13, NAVY)
@@ -1172,7 +1219,7 @@ def build_presentation() -> None:
     add_rect(s13, 0.22, 0.0, 0.06, 7.5, fill=VIOLET)
 
     add_text(s13, 0.85, 0.65, 11.5, 0.30, "PODSUMOWANIE STATUSU PRAC", size=11.0, bold=True, color=ACCENT_CYAN)
-    add_text(s13, 0.85, 1.02, 11.6, 0.55, "Kompletny system czasu rzeczywistego jest gotowy — kolejne kroki do obrony", size=20.5, bold=True, color=WHITE)
+    add_text(s13, 0.85, 1.02, 11.6, 0.55, "Kompletny system czasu rzeczywistego zweryfikowany na RPi 5 — kolejne kroki", size=20.0, bold=True, color=WHITE)
 
     # Lewa karta: Co jest ukończone
     add_rect(s13, 0.85, 1.90, 5.65, 3.65, fill=SLATE_DARK, border=GREEN, border_pt=1.3, rounded=True)
@@ -1181,12 +1228,12 @@ def build_presentation() -> None:
     add_bullets(
         s13, 1.10, 2.55, 5.15, 2.85,
         [
-            ("Pełny autonomiczny potok M1+M2+M3 (DEV-10, ZERO GT):", "MOV-7 F1 = 60,28%, fIoU = 42,18%, FPR = 5,99% (ALL-10: F1 = 66,81%, fIoU = 52,38%) — 97,1% F1 / 93,2% fIoU względem 1:1 Oracle GT (45,24%)."),
-            ("Ślepy Blind Hold-Out (9 nietkniętych sekwencji, pełna dł.):", "MOV-5 fIoU = 45,8% (vs 44,5% 1:1 Oracle), ALL-9 fIoU = 56,1%, px-mIoU = 32,3%, 6,3–8,0 ms (2,0–5,0× RT), 0 różnic 1T==2T."),
-            ("Bezpośredni benchmark SOTA (100 okien EVIMO2v2):", "F1 = 59,4% (vs 40,4% EMSGC unsup / 26,0% VCMax), FPR = 7,4%, ~2 200× szybciej od EMSGC (12,8 ms vs 28,2 s; bez limitu 30k aż 221,6 s)."),
-            ("Produkcyjny silnik C++17 STL (ImoPipeline, 2T M1 ‖ M2):", "bezpieczny rozruch bias+auto-lag, profil GenX320 320×320, Visual-Inertial ZUPT + W3, 32/32 C++17 + 37/37 Python (ASan+UBSan), 100% parytetu."),
+            ("Pełny autonomiczny potok M1+M2+M3 (DEV-10, ZERO GT):", "MOV-7 F1 = 60,28%, fIoU = 42,18%, FPR = 5,99% (ALL-10: F1 = 66,81%, fIoU = 52,38%) — 97,1% F1 / 93,2% fIoU vs 1:1 Oracle GT."),
+            ("Ślepy Blind Hold-Out (9 nietkniętych sekwencji, pełna dł.):", "MOV-5 fIoU = 45,8% (vs 44,5% 1:1 Oracle), ALL-9 fIoU = 56,1%, px-mIoU = 32,3%, 0 różnic bitowych."),
+            ("Bezpośredni benchmark SOTA (100 okien EVIMO2v2):", "F1 = 59,4% (vs 40,4% EMSGC unsup / 26,0% VCMax), FPR = 7,4%, ~2 200× szybciej od EMSGC (12,8 ms vs 28,2 s)."),
+            ("Fizyczne Raspberry Pi 5 (4T, C++17 STL, pełne VGA):", "11,57–12,79 ms/okno (1,20–1,92× RT, łącznie 1,44× RT, do 6,88 Mev/s), 882 okna / 69,2 mln zdarzeń, 56,0°C, throttled=0x0, 33/33 testów (ASan+UBSan), 1T==2T==4T."),
         ],
-        size=9.7, color=LIGHT_TEXT, lead_color=WHITE, space_after=6.0,
+        size=9.4, color=LIGHT_TEXT, lead_color=WHITE, space_after=5.0,
     )
 
     # Prawa karta: Kolejne kroki
@@ -1196,11 +1243,11 @@ def build_presentation() -> None:
     add_bullets(
         s13, 7.10, 2.55, 5.15, 2.85,
         [
-            ("1. Benchmark na fizycznym Raspberry Pi 5 + GenX320:", "rzeczywisty pomiar na ARM64 Cortex-A76 (VGA + docelowy GenX320 320×320 po MIPI CSI-2, wraz z Auto-Sync i autokalibracją biasu) — zastąpi ekstrapolację."),
-            ("2. Walidacja na żywo z własnym nagraniem / robotem:", "test w ruchu jednostajnym (Visual-Inertial ZUPT) oraz rozruch ze spoczynku bez zewnętrznej kalibracji."),
-            ("3. Redakcja tekstu pracy magisterskiej:", "przeniesienie gotowych tabel (DEV-10 + Blind Hold-Out 9/9 + SOTA), wykresów, ablacji, przeglądu literatury i analizy ograniczeń."),
+            ("1. Integracja na żywo z Prophesee GenX320 (MIPI CSI-2):", "podpięcie strumienia live 320×320 do ImoPipeline (profil configs/rpi5_genx320_mipi.json, threads=4) z Auto-Sync i autokalibracją biasu."),
+            ("2. Test terenowy na robocie w ruchu jednostajnym:", "weryfikacja Visual-Inertial ZUPT oraz rozruchu ze spoczynku bez zewnętrznego Vicona."),
+            ("3. Redakcja tekstu pracy magisterskiej:", "przeniesienie gotowych tabel (DEV-10 + Blind Hold-Out 9/9 + SOTA + fizyczne RPi 5), wykresów, ablacji i analizy ograniczeń."),
         ],
-        size=10.1, color=LIGHT_TEXT, lead_color=WHITE, space_after=10.0,
+        size=10.0, color=LIGHT_TEXT, lead_color=WHITE, space_after=10.0,
     )
 
     # Dolny pasek demo na żywo
