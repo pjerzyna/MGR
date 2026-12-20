@@ -47,8 +47,11 @@
     "track_max_dist_px": 24.0,
     "track_noise_scale": 0.5,
     "merge_gap_cells": 1,
-    // 4 rdzenie ARM64 Cortex-A76 na Raspberry Pi 5 (pula PersistentThreadPool, 100% parytetu 1T==2T==4T):
-    "threads": 4,
+    // 2 wątki obliczeniowe dla ImoPipeline + 2 dedykowane rdzenie wolne na Raspberry Pi 5 (4× Cortex-A76)
+    // dla sterownika MIPI CSI-2 (dekoder GenX320 EVT), wątku IMU 1 kHz, logiki robota i systemu Linux.
+    // Weryfikacja na pełnym VGA: 2T (13,78 ms, 1,06–1,72× RT) i 3T (13,64 ms, 1,07–1,74× RT) są niemal
+    // identyczne czasowo (kwantyzacja 4 kanałów: ceil(4/2) == ceil(4/3) == 2 fale), a 2T oszczędza cały rdzeń CPU.
+    "threads": 2,
     "auto_lag": true,
     // Tryb LIVE: automatyczna kalibracja opóźnienia IMU-DVS w tle (bez blokowania wątku detekcji)
     "auto_lag_online": true,

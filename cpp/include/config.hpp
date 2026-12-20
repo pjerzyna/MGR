@@ -351,7 +351,7 @@ struct SensorConfig {
         cfg.pipeline_defaults.has_merge_gap_cells = true;
         cfg.pipeline_defaults.merge_gap_cells = 1;
         cfg.pipeline_defaults.has_threads = true;
-        cfg.pipeline_defaults.threads = 4;
+        cfg.pipeline_defaults.threads = 2; // 2 rdzenie compute (niemal identyczne z 3T) + 2 wolne rdzenie (MIPI CSI-2 + IMU 1 kHz + OS)
         cfg.pipeline_defaults.has_auto_lag_online = true;
         cfg.pipeline_defaults.auto_lag_online = true;
         cfg.pipeline_defaults.has_auto_lag_async = true;

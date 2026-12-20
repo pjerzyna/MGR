@@ -372,7 +372,7 @@ def build_presentation() -> None:
     # 4 kafelki KPI na dole slajdu 1
     kpis = [
         ("61,01% F1 / 43,29% fIoU", "MOVING 7 (adaptive 15–40 ms)\n98,6% F1 / 95,0% fIoU vs 1:1 Oracle", VIOLET),
-        ("11,6 – 12,8 ms (RPi 5)", "RPi 5 baza (4T, VGA: 1,20–1,92× RT)\nPC po L2-SVM+OLS: −19% (4,5–7,6 ms)", GREEN),
+        ("11,2 – 12,2 ms (RPi 5)", "Fizyczne RPi 5 (4T: 1,24–1,99× RT)\n99,5% ≤ wlen • 7,13 Mev/s • 2T/3T: RT", GREEN),
         ("100% ZERO GT & 0 dep.", "Wyłącznie DVS + IMU w runtime\nCzysty C++17 STL (GenX320 / RPi 5)", ACCENT_CYAN),
         ("100,000% Parytetu", "1T == 2T == 4T == Python (0 różnic)\n40/40 C++17 + 41/41 Python", AMBER),
     ]
@@ -509,7 +509,7 @@ def build_presentation() -> None:
             "NASZ POTOK (DVS + IMU)\nM1 + M2 + M3 (ZERO GT)",
             "SO(3) IMU + Auto-Sync + ON/OFF D_pol + GLRT ZUPT + Benosman OLS/R² + Yuan L2-SVM + AdaptNF + Ray-Space DVS-SORT",
             "Niższe surowe IoU (38,4% HUA-5) niż GPU VecKM; fundamentalna ślepa plama epipolarna bez głębi Z",
-            "11,6–12,8 ms RPi 5\n5,5–7,0 ms x86 (4T)",
+            "11,2–12,2 ms RPi 5\n4,9–6,2 ms x86 (4T)",
         ],
     ]
     add_styled_table(
@@ -524,7 +524,7 @@ def build_presentation() -> None:
         s3, 0.70, 6.23, 11.9, 0.68,
         [
             ("Fuzja z 6-osiowym IMU (bez GT i bez sieci NN):", "eliminuje rotację w 0,5–2 ms (Auto-Sync MAP-CMax), daje bramkę Visual-Inertial ZUPT oraz kompensację ΔR dla FOE S² i trackera."),
-            ("Czas rzeczywisty zweryfikowany na RPi 5 + 4 ulepszenia SOTA:", "Dual-Trigger 15–40 ms + Benosman OLS + Yuan L2-SVM + Ray-Space KF → 61,01% F1 / 43,29% fIoU (98,6% / 95,0% 1:1 Oracle), −10,48° błędu 3D FOE, 4,5–7,6 ms PC (RPi 5 baza: 11,6–12,8 ms, 1,20–1,92× RT)."),
+            ("Czas rzeczywisty zweryfikowany na RPi 5 + 4 ulepszenia SOTA:", "Dual-Trigger 15–40 ms + Benosman OLS + Yuan L2-SVM + Ray-Space KF → 61,01% F1 / 43,29% fIoU (98,6% / 95,0% Oracle), −10,48° 3D FOE, RPi 5: 11,2–12,2 ms (4T: 1,24–1,99× RT, 99,5% ≤w; 2T/3T: 1,06–1,74×)."),
         ],
         size=9.1, space_after=2.5,
     )
@@ -761,7 +761,7 @@ def build_presentation() -> None:
     s9 = prs.slides.add_slide(blank)
     add_header_footer(
         s9, 9, "8. Wydajność i inżynieria C++17 (ARM / Raspberry Pi 5)",
-        "Jakość fIoU (vs 1:1 Oracle GT 45,2%) oraz czas obliczeń C++17 (1T vs 2T M1 ‖ M2)",
+        "Jakość fIoU (vs 1:1 Oracle GT 45,6%) oraz czas obliczeń C++17 (1T vs 2T, PersistentThreadPool)",
     )
     add_picture_fit(
         s9, REPO / "results/v2_epipolar_foe/sota_eval/summary_final_m123_10seqs.png",
@@ -769,7 +769,7 @@ def build_presentation() -> None:
     )
     perf_cards = [
         ("Fuzja L1/LPDDR4X + SIMD (C++17 STL)", "In-place double_box_blur w L1D (30–41 KB/rdzeń, −3,5× ruchu RAM) • maska cell_mask 38 KB bez mapy D • LUT 16 B • NormalFlowCache • warp() bez Mat3.", BLUE),
-        ("4-rdzeniowa pula PersistentThreadPool (RPi 5!)", "Równoległe undist/warp/M1/M2 (0 OpenMP/TBB). Fizyczne RPi 5 (4T, pełne VGA): 11,57–12,79 ms (1,20–1,92× RT, do 6,88 Mev/s, 56°C, throttled=0x0).", GREEN),
+        ("4-rdzeniowa pula PersistentThreadPool (RPi 5!)", "Równoległe undist/warp/M1/M2 (0 OpenMP/TBB). Fizyczne RPi 5 (VGA): 4T 11,17–12,24 ms (1,24–1,99× RT, 7,13 Mev/s, 99,5% ≤w, 54,3°C, 0x0); 2T/3T 1,06–1,74× RT.", GREEN),
         ("100,000000% parytetu i rygor testowy", "0 różnic (1T == 2T == 4T == Python; 69,21 mln zdarzeń na RPi 5) • 40/40 sekcji C++17 + 41/41 Python (4 ulepszenia SOTA + live K1–W8) • ASan+UBSan.", VIOLET),
     ]
     for i, (ttl, body, col) in enumerate(perf_cards):
@@ -1108,7 +1108,7 @@ def build_presentation() -> None:
             ("Pasmo metod 0 NN / 0 GPU:",
              "wszystkie klasyczne algorytmy CPU lądują w 25,9–39,7% (nawet EMSGC w 27,7 s: 34,0% unsup / 39,7% oracle) — nasz potok jest na górnej granicy metod bez sieci w 7,5 ms."),
             ("Cena braku GPU VecKM Flow:",
-             "Hua używa nadzorowanej sieci gęstego przepływu na GPU i iteracyjnego scalania offline (brak RT); my stawiamy na determinizm i zweryfikowane 1,20–1,92× RT na fizycznym RPi 5."),
+             "Hua używa nadzorowanej sieci gęstego przepływu na GPU i iteracyjnego scalania offline (brak RT); my stawiamy na determinizm i zweryfikowane 1,24–1,99× RT (99,5% ≤w) na fizycznym RPi 5."),
             ("Uczciwe zastrzeżenie:",
              "liczby Hua pochodzą z publikacji (nie podano wprost left_camera vs samsung_mono); na 13-00 CNN Jiang (VISAPP '24) ma 77,9% IoU (u nas d=6: 78,1%)."),
         ],
@@ -1170,7 +1170,7 @@ def build_presentation() -> None:
     add_header_footer(
         s18_rpi, 18, "14. WALIDACJA SPRZĘTOWA — FIZYCZNE RASPBERRY PI 5 (ARM64)",
         "Pełny czas rzeczywisty VGA 640×480 na fizycznym Raspberry Pi 5 (4× Cortex-A76)",
-        "4 pełne sekwencje EVIMO2v2 (--max-windows 0, 882 okna, 69,21 mln zdarzeń) • C++17 STL (-DEVIMO2_NATIVE_ARCH=ON) • 56,0°C • throttled=0x0",
+        "4 pełne sekwencje EVIMO2v2 (--max-windows 0, 882 okna, 69,21 mln zdarzeń) • C++17 STL (-DEVIMO2_NATIVE_ARCH=ON) • 54,3°C • throttled=0x0",
     )
 
     add_picture_fit(
@@ -1178,20 +1178,20 @@ def build_presentation() -> None:
         0.50, 1.05, 12.33, 3.30, border=BORDER,
     )
 
-    # Dolna lewa kolumna: tabela pełnych sekwencji z fizycznego Raspberry Pi 5
-    rpi_headers = ["Pełna sekwencja (VGA)", "Okna / Zdarz.", "1T [ms]", "2T [ms]", "4T śr. [ms]", "4T p95 / max", "4T RT / Mev/s"]
+    # Dolna lewa kolumna: tabela pełnych sekwencji z fizycznego Raspberry Pi 5 (1T / 2T / 3T / 4T)
+    rpi_headers = ["Pełna sekwencja (VGA)", "1T [ms]", "2T [ms] (RT)", "3T [ms] (RT)", "4T śr.", "4T p95 / max", "4T RT / Mev/s"]
     rpi_rows = [
-        ["scene13_00 (1,56 s)", "78 / 5,02M",  "19,53", "13,56", "11,79", "13,87 / 14,50", "1,70× / 5,46"],
-        ["scene14_03 (5,42 s)", "244 / 16,41M", "20,29", "13,69", "11,57", "15,28 / 16,76", "1,92× / 5,81"],
-        ["scene13_05 (2,18 s)", "133 / 10,85M", "22,12", "15,18", "12,79", "16,03 / 17,03", "1,28× / 6,38"],
-        ["scene13_01 (6,45 s)", "427 / 36,92M", "22,36", "15,06", "12,57", "15,09 / 20,69", "1,20× / 6,88"],
-        ["Łącznie (15,61 s)",   "882 / 69,21M", "21,48", "14,57", "12,26", "91,8% ≤ wlen",  "1,44× / 6,40"],
+        ["scene13_00 (78 ok., 5,0M)",  "19,34", "13,12 (1,53×)", "13,38 (1,50×)", "11,51", "13,50 / 13,82", "1,74× / 5,59"],
+        ["scene14_03 (244 ok., 16,4M)","19,54", "12,94 (1,72×)", "12,81 (1,74×)", "11,17", "13,98 / 15,27", "1,99× / 6,02"],
+        ["scene13_05 (133 ok., 10,9M)","21,18", "14,27 (1,15×)", "14,10 (1,16×)", "12,24", "14,61 / 15,68", "1,34× / 6,67"],
+        ["scene13_01 (427 ok., 36,9M)","21,73", "14,22 (1,06×)", "14,05 (1,07×)", "12,13", "14,08 / 14,78", "1,24× / 7,13"],
+        ["Łącznie (882 ok., 15,61 s)", "20,84", "13,78 (1,28×)", "13,64 (1,30×)", "11,84", "99,5% ≤ wlen!", "1,50× / 6,63"],
     ]
     add_styled_table(
         s18_rpi, 0.50, 4.46, 7.66, 2.48,
         rpi_headers, rpi_rows,
-        [1.56, 1.12, 0.78, 0.78, 0.94, 1.24, 1.24],
-        font_size=7.9, highlight_rows={4}, highlight_bg=SOFT_GREEN, highlight_color=GREEN,
+        [1.82, 0.62, 1.06, 1.06, 0.64, 1.23, 1.23],
+        font_size=7.4, highlight_rows={4}, highlight_bg=SOFT_GREEN, highlight_color=GREEN,
         right_align_cols={1, 2, 3, 4, 5, 6},
     )
 
@@ -1200,12 +1200,12 @@ def build_presentation() -> None:
         s18_rpi, 8.30, 4.46, 4.53, 2.48,
         "Kluczowe wnioski sprzętowe (RPi 5)",
         [
-            ("Przełamanie ściany LPDDR4X (2 MB L3):",
-             "fuzja L1 double_box_blur + maska cell_mask 38 KB (bez mapy D) obniżyła detect z 9,1 → 5,4 ms i dała 1,20–1,92× RT nawet przy ~6 Mev/s."),
+            ("100,0% okien ≤ 15 ms na najcięższej scene13_01:",
+             "Benosman OLS + Yuan L2-SVM ścięło max z 20,69 → 14,78 ms (427/427 okien w budżecie!, 7,13 Mev/s) i 878/882 (99,5%) łącznie."),
+            ("Niemal identyczne 2T i 3T (+1–2 rdzenie I/O):",
+             "już 2T (13,78 ms, 1,28×) i 3T (13,64 ms, 1,30×) wyrabiają pełne VGA w RT (⌈4/2⌉=⌈4/3⌉=2 fale); GenX320 ma domyślnie threads=2."),
             ("Stabilność termiczna i pełny determinizm:",
-             "ciągłe obciążenie 69,21 mln zdarzeń: 45,0 → 56,0°C, throttled=0x0, 100% parytetu bitowego (1T == 2T == 4T na 882/882 oknach)."),
-            ("Zapas pod docelowy GenX320 (320×320):",
-             "3× mniej pikseli niż VGA + domyślny profil threads=4 w rpi5_genx320_mipi.json dają wielokrotny zapas pod sterownik MIPI i logikę robota."),
+             "69,21 mln zdarzeń: 45,0 → 54,3°C, throttled=0x0, 40/40 testów na ARM64, 100% parytetu bitowego (1T == 2T == 4T na 882/882 oknach)."),
         ],
         accent=GREEN, bg=SOFT_GREEN, title_size=9.7, body_size=7.9, space_after=3.0,
     )
@@ -1231,7 +1231,7 @@ def build_presentation() -> None:
             ("Pełny autonomiczny potok M1+M2+M3 (DEV-10, 4 ulepszenia SOTA):", "MOV-7 F1 = 61,01%, fIoU = 43,29%, FPR = 5,99% (ALL-10: F1 = 67,79%, fIoU = 53,74%), −10,48° 3D FOE — 98,6% F1 / 95,0% fIoU vs 1:1 Oracle GT."),
             ("Ślepy Blind Hold-Out (9 nietkniętych sekwencji, pełna dł.):", "ALL-9 fIoU = 56,6% (vs 56,0% Oracle), px-mIoU = 32,6%, MOV-5 fIoU = 45,7% (100% Oracle), C++17 2T: 5,04–6,41 ms (−15..−26%), 0 różnic."),
             ("Bezpośredni benchmark SOTA (100 okien EVIMO2v2):", "F1 = 59,4% (vs 40,4% EMSGC unsup / 26,0% VCMax), FPR = 7,4%, ~2 200× szybciej od EMSGC (12,8 ms vs 28,2 s)."),
-            ("Fizyczne Raspberry Pi 5 (4T, C++17 STL, pełne VGA):", "Baza RPi 5: 11,57–12,79 ms (1,20–1,92× RT, 6,88 Mev/s, 56°C, throttled=0x0); po L2-SVM+OLS na PC −19% (re-test RPi 5); 40/40 C++17 + 41/41 Python."),
+            ("Fizyczne Raspberry Pi 5 (C++17 STL, pełne VGA 640×480):", "4T: 11,17–12,24 ms (1,24–1,99× RT, 99,5% ≤wlen, 100% na s13_01, 7,13 Mev/s, 54,3°C, 0x0); 2T/3T (+1–2 rdzenie I/O): 1,06–1,74× RT; 40/40 C++17 + 41/41 Python."),
         ],
         size=9.4, color=LIGHT_TEXT, lead_color=WHITE, space_after=5.0,
     )
@@ -1243,7 +1243,7 @@ def build_presentation() -> None:
     add_bullets(
         s13, 7.10, 2.55, 5.15, 2.85,
         [
-            ("1. Integracja na żywo z Prophesee GenX320 (MIPI CSI-2):", "podpięcie strumienia live 320×320 do ImoPipeline (profil configs/rpi5_genx320_mipi.json, threads=4) z Auto-Sync i autokalibracją biasu."),
+            ("1. Integracja na żywo z Prophesee GenX320 (MIPI CSI-2):", "podpięcie strumienia live 320×320 do ImoPipeline (profil configs/rpi5_genx320_mipi.json, threads=2) z Auto-Sync i autokalibracją biasu."),
             ("2. Test terenowy na robocie w ruchu jednostajnym:", "weryfikacja Visual-Inertial ZUPT oraz rozruchu ze spoczynku bez zewnętrznego Vicona."),
             ("3. Redakcja tekstu pracy magisterskiej:", "przeniesienie gotowych tabel (DEV-10 + Blind Hold-Out 9/9 + SOTA + fizyczne RPi 5), wykresów, ablacji i analizy ograniczeń."),
         ],
