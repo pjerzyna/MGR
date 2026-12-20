@@ -289,13 +289,20 @@ struct NormalFlowFilterParams {
     double adapt_delta_viol = 0.08;      // Bazowy margines wzrostu viol_frac powyżej p_bg
     double adapt_z_viol = 2.0;           // Mnożnik błędu standardowego (2-sigma) w teście dwumianowym dla viol_frac
 
+    // Wspólne progi silnej detekcji IMO (używane spójnie w ocenie klastrów i bramce Pass 2 JointSeg)
+    int strong_min_vectors = 8;          // Min. liczba / waga wektorów dla flagi strong_imo i maski Pass 2
+    double strong_min_viol_frac = 0.25;  // Próg vfrac dla silnego IMO (w trybie adapt.: max(this, tau_viol + 0.08))
+    double strong_max_mean_dot = 0.20;   // Próg mean_dot dla silnego IMO (w trybie adapt.: min(this, tau_dot - 0.10))
+
     // Pętla zwrotna Moduł III -> Moduł II: Track-Assisted Epipolar Gating (ekskluzywny ratunek 1-do-1 zaginionych tracków)
     double gate_iou_threshold = 0.20;      // Próg IoU dopasowania klastra do predykcji zaginionego tracka
     double gate_radial_iou_threshold = 0.35; // Ciaśniejszy próg IoU dla ruchu czysto radialnego wzdłuż linii epipolarnej
     double gate_max_dist_px = 36.0;        // Próg odległości centroidów [px] dla ruchu ukośnego (z ochroną skali pola)
+    double gate_cover_dist_px = 48.0;      // Próg odległości centroidów [px] uznania ścieżki za już pokrytą (VGA: 48, GenX320: 24)
     double gate_max_area_ratio = 2.5;      // Maks. stosunek pól klaster/track (chroni przed ratowaniem ścian tła przez mały track)
     double gate_max_bbox_frac = 0.25;      // Maks. udział bboxa klastra w polu widzenia (blokuje zlane ściany tła >25% kadru)
-    double gate_min_viol_frac = 0.08;      // Próg naruszeń cheiralności dla ruchu blisko-epipolarnego (z limitem mean_dot < 0.68)
+    double gate_min_viol_frac = 0.08;      // Próg naruszeń cheiralności dla ruchu blisko-epipolarnego
+    double gate_near_epipolar_max_mean_dot = 0.68; // Górny limit mean_dot dla ruchu blisko-epipolarnego przy vfrac >= gate_min_viol_frac
     double gate_max_mean_dot = 0.55;       // Złagodzony próg średniego rzutu n . u_epi dla śledzonego IMO
     int gate_min_epipolar_hits = 2;        // Min. SILNYCH potwierdzeń epipolarnych przed ratunkiem ukośnym
     int gate_radial_min_epipolar_hits = 3; // Min. SILNYCH potwierdzeń przed ratunkiem czysto radialnym
@@ -1381,8 +1388,9 @@ inline void build_normal_flow_cache(
     }
 }
 
-inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
-    DetectResult& result,
+// Niemutująca ewaluacja cheiralności klastrów (zero kopii DetectResult między Pass 1 i Pass 2 JointSeg!)
+inline std::vector<ClusterCheiralityInfo> evaluate_clusters_from_surfaces(
+    const DetectResult& result,
     const TimeSurface* const* surfaces,
     int n_surfaces,
     const Vec3& v_cam,
@@ -1391,8 +1399,10 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
     const std::vector<TrackPrior>* track_priors = nullptr,
     const BackgroundFlowStats* bg_stats = nullptr,
     PersistentThreadPool* pool = nullptr,
-    const std::vector<NormalFlowCache>* nf_caches = nullptr
+    const std::vector<NormalFlowCache>* nf_caches = nullptr,
+    bool* did_filter = nullptr
 ) {
+    if (did_filter) *did_filter = false;
     std::vector<ClusterCheiralityInfo> info(result.clusters.size());
     if (result.n_clusters == 0) return info;
 
@@ -1607,12 +1617,13 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
                 ci.tau_dot_used = tau_dot;
                 ci.tau_viol_used = tau_viol;
                 ci.is_imo = (ci.viol_frac >= tau_viol) || (ci.mean_dot < tau_dot);
-                ci.strong_imo = ci.is_imo && (sum_w >= 8.0) &&
-                                (ci.viol_frac >= std::max(0.25, tau_viol + 0.08) ||
-                                 ci.mean_dot < std::min(0.20, tau_dot - 0.10));
+                ci.strong_imo = ci.is_imo && (sum_w >= static_cast<double>(params.strong_min_vectors)) &&
+                                (ci.viol_frac >= std::max(params.strong_min_viol_frac, tau_viol + 0.08) ||
+                                 ci.mean_dot < std::min(params.strong_max_mean_dot, tau_dot - 0.10));
             } else {
                 ci.is_imo = (ci.viol_frac >= params.min_viol_frac) || (ci.mean_dot < params.max_mean_dot);
-                ci.strong_imo = ci.is_imo && (n_vec >= 8) && (ci.viol_frac >= 0.25 || ci.mean_dot < 0.20);
+                ci.strong_imo = ci.is_imo && (n_vec >= params.strong_min_vectors) &&
+                                (ci.viol_frac >= params.strong_min_viol_frac || ci.mean_dot < params.strong_max_mean_dot);
             }
         }
     };
@@ -1673,7 +1684,7 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
                 const auto& tp = (*track_priors)[p];
                 double iou = epipolar_bbox_iou(tp.x0, tp.y0, tp.w, tp.h, bx0, by0, bw, bh);
                 double dist = std::hypot(tp.cx - bcx, tp.cy - bcy);
-                if (iou >= 0.15 || dist <= 48.0) {
+                if (iou >= 0.15 || dist <= params.gate_cover_dist_px) {
                     prior_covered[p] = 1;
                 }
             }
@@ -1710,7 +1721,7 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
                 const double dist = std::hypot(tp.cx - bcx, tp.cy - bcy);
                 const bool near_epipolar =
                     (info[k].mean_dot < params.gate_max_mean_dot) ||
-                    (info[k].mean_dot < 0.68 && info[k].viol_frac >= params.gate_min_viol_frac);
+                    (info[k].mean_dot < params.gate_near_epipolar_max_mean_dot && info[k].viol_frac >= params.gate_min_viol_frac);
 
                 bool eligible = false;
                 if (near_epipolar) {
@@ -1743,9 +1754,18 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
         }
     }
 
-    // Remapowanie zachowanych klastrów i aktualizacja etykiet zdarzeń w DetectResult
+    if (did_filter) *did_filter = true;
+    return info;
+}
+
+// Jednorazowe in-place remapowanie zachowanych klastrów, etykiet zdarzeń i siatki komórek w DetectResult
+inline void apply_cluster_filter_to_result(
+    DetectResult& result,
+    const std::vector<ClusterCheiralityInfo>& info
+) {
     std::vector<int> remap(result.clusters.size() + 1, 0);
     std::vector<ClusterInfo> kept_clusters;
+    kept_clusters.reserve(result.clusters.size());
     int new_id = 1;
     for (size_t k = 0; k < info.size(); ++k) {
         if (info[k].is_imo) {
@@ -1783,7 +1803,28 @@ inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
             result.cell_cluster[i] = 0;
         }
     }
+}
 
+inline std::vector<ClusterCheiralityInfo> filter_clusters_from_surfaces(
+    DetectResult& result,
+    const TimeSurface* const* surfaces,
+    int n_surfaces,
+    const Vec3& v_cam,
+    const CameraIntrinsics& intr,
+    const NormalFlowFilterParams& params,
+    const std::vector<TrackPrior>* track_priors = nullptr,
+    const BackgroundFlowStats* bg_stats = nullptr,
+    PersistentThreadPool* pool = nullptr,
+    const std::vector<NormalFlowCache>* nf_caches = nullptr
+) {
+    bool did_filter = false;
+    auto info = evaluate_clusters_from_surfaces(
+        result, surfaces, n_surfaces, v_cam, intr, params,
+        track_priors, bg_stats, pool, nf_caches, &did_filter
+    );
+    if (did_filter) {
+        apply_cluster_filter_to_result(result, info);
+    }
     return info;
 }
 
@@ -1951,11 +1992,11 @@ inline FoeEstimate joint_foe_and_filter(
         nf_caches_ptr = &g_nf_caches;
     }
 
-    // Wstępna klasyfikacja klastrów (na kopii, aby móc powtórzyć filtrację na oryginalnych kandydatach M1)
-    DetectResult pass1_res = result;
+    // Wstępna klasyfikacja klastrów (ZERO kopii DetectResult — ewaluacja niemutująca!)
     const BackgroundFlowStats* bg1_ptr = foe1_eff.bg_stats.valid ? &foe1_eff.bg_stats : nullptr;
-    auto info1 = detail::filter_clusters_from_surfaces(
-        pass1_res, surfaces, n_surfaces, foe1_eff.v_dir, intr, nf_params, track_priors, bg1_ptr, pool, nf_caches_ptr
+    bool did_filter1 = false;
+    auto info1 = detail::evaluate_clusters_from_surfaces(
+        result, surfaces, n_surfaces, foe1_eff.v_dir, intr, nf_params, track_priors, bg1_ptr, pool, nf_caches_ptr, &did_filter1
     );
 
     // Przebieg 2 (Joint Segmentation): wykluczenie pewnych, NIE-ratowanych klastrów IMO i ponowna estymacja FOE na tle
@@ -1963,8 +2004,8 @@ inline FoeEstimate joint_foe_and_filter(
         std::vector<uint8_t> conf_cid(result.clusters.size() + 1, 0);
         bool any_conf = false;
         for (const auto& ci : info1) {
-            if (ci.is_imo && !ci.track_rescued && ci.n_vectors >= 8 &&
-                (ci.viol_frac >= 0.25 || ci.mean_dot < 0.20)) {
+            if (ci.is_imo && !ci.track_rescued && ci.n_vectors >= nf_params.strong_min_vectors &&
+                (ci.viol_frac >= nf_params.strong_min_viol_frac || ci.mean_dot < nf_params.strong_max_mean_dot)) {
                 if (ci.cluster_id > 0 && ci.cluster_id < static_cast<int>(conf_cid.size())) {
                     conf_cid[ci.cluster_id] = 1;
                     any_conf = true;
@@ -1991,9 +2032,13 @@ inline FoeEstimate joint_foe_and_filter(
                         foe_smoother->update(foe2, tc, pred, false);
                     }
                     const BackgroundFlowStats* bg2_ptr = foe2.bg_stats.valid ? &foe2.bg_stats : nullptr;
-                    auto info2 = detail::filter_clusters_from_surfaces(
-                        result, surfaces, n_surfaces, foe2.v_dir, intr, nf_params, track_priors, bg2_ptr, pool, nf_caches_ptr
+                    bool did_filter2 = false;
+                    auto info2 = detail::evaluate_clusters_from_surfaces(
+                        result, surfaces, n_surfaces, foe2.v_dir, intr, nf_params, track_priors, bg2_ptr, pool, nf_caches_ptr, &did_filter2
                     );
+                    if (did_filter2) {
+                        detail::apply_cluster_filter_to_result(result, info2);
+                    }
                     int n_resc = 0;
                     for (const auto& ci : info2) if (ci.track_rescued) ++n_resc;
                     foe2.n_track_rescued = n_resc;
@@ -2006,10 +2051,12 @@ inline FoeEstimate joint_foe_and_filter(
     if (foe_smoother) {
         foe_smoother->update(foe, tc, pred, false);
     }
+    if (did_filter1) {
+        detail::apply_cluster_filter_to_result(result, info1);
+    }
     int n_resc = 0;
     for (const auto& ci : info1) if (ci.track_rescued) ++n_resc;
     foe.n_track_rescued = n_resc;
-    result = std::move(pass1_res);
     return foe;
 }
 

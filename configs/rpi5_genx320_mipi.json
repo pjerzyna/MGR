@@ -42,12 +42,18 @@
     "joint_min_imo_cells": 40,
     "foe_min_median_grad_t": 0.015,
     "gate_max_dist_px": 18.0,
+    "gate_cover_dist_px": 24.0,
     "track_instant_events": 1200,
     "track_max_dist_px": 24.0,
+    "track_noise_scale": 0.5,
     "merge_gap_cells": 1,
     // 4 rdzenie ARM64 Cortex-A76 na Raspberry Pi 5 (pula PersistentThreadPool, 100% parytetu 1T==2T==4T):
     "threads": 4,
     "auto_lag": true,
+    // Tryb LIVE: automatyczna kalibracja opóźnienia IMU-DVS w tle (bez blokowania wątku detekcji)
+    "auto_lag_online": true,
+    "auto_lag_warmup_s": 1.0,
+    "auto_lag_async": true,
     // Na fizycznym robocie uruchamianym w spoczynku ustaw `auto_gyro_bias_online: true`,
     // aby automatycznie wyestymować `gyro_bias` z początkowego okna 0.5-1.0 s bezruchu (ZERO GT).
     "auto_gyro_bias_online": false,

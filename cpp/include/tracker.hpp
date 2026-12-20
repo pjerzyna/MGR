@@ -36,6 +36,30 @@ struct TrackerParams {
     double max_dist_px = 48.0;          // Próg odległości centroidów [px] (ratuje szybkie cienkie krawędzie DVS)
     int instant_confirm_events = 3500;  // Natychmiastowe potwierdzenie ogromnych klastrów IMO (<= 0 wyłącza)
     double max_dt_s = 0.25;             // Maks. przerwa między oknami przed resetem ścieżek
+
+    // Wariancje filtra Kalmana 6D w jednostkach [px^2] / [(px/s)^2] (domyślne dla VGA 640x480; skalowalne dla GenX320)
+    double q_pos = 4.0;
+    double q_vel = 4000.0;
+    double q_sz = 6.0;
+    double r_pos = 9.0;
+    double r_sz = 16.0;
+    double init_pos_var = 16.0;
+    double init_vel_var = 40000.0;
+    double init_sz_var = 25.0;
+
+    // Skaluje wszystkie wariancje szumu procesu/pomiaru oraz P0 kwadratem skali liniowej (np. s=0.5 -> s^2=0.25 dla GenX320)
+    void apply_pixel_scale(double linear_scale) {
+        if (linear_scale <= 0.0 || std::abs(linear_scale - 1.0) < 1e-12) return;
+        const double s2 = linear_scale * linear_scale;
+        q_pos *= s2;
+        q_vel *= s2;
+        q_sz *= s2;
+        r_pos *= s2;
+        r_sz *= s2;
+        init_pos_var *= s2;
+        init_vel_var *= s2;
+        init_sz_var *= s2;
+    }
 };
 
 struct TrackedObject {
@@ -268,7 +292,7 @@ public:
         for (const auto& tr : tracks_) {
             if (!is_confirmed(tr)) continue;
             KalmanTrack tr_p = tr;
-            tr_p.predict(raw_dt, has_dR ? &dR : nullptr, intr);
+            tr_p.predict(raw_dt, has_dR ? &dR : nullptr, intr, params_);
             TrackPrior tp;
             tp.track_id = tr_p.id;
             tp.cx = tr_p.cx;
@@ -321,7 +345,7 @@ public:
 
         // 1. Predykcja wszystkich istniejących ścieżek
         for (auto& tr : tracks_) {
-            tr.predict(dt, has_dR ? &dR : nullptr, intr);
+            tr.predict(dt, has_dR ? &dR : nullptr, intr, params_);
         }
 
         // 2. Macierz kosztu (hybrydowy IoU + odległość centroidów) i asocjacja węgierska
@@ -365,7 +389,7 @@ public:
         std::vector<int> confirmed_cids;
         for (const auto& pr : matches) {
             auto& tr = tracks_[pr.first];
-            tr.update(dets[pr.second]);
+            tr.update(dets[pr.second], params_);
             if (is_confirmed(tr)) {
                 confirmed_cids.push_back(dets[pr.second].cid);
             }
@@ -374,7 +398,7 @@ public:
         // 4. Nowe ścieżki dla niedopasowanych detekcji
         for (int di = 0; di < n_d; ++di) {
             if (matched_d[di]) continue;
-            KalmanTrack tr(next_id_++, dets[di]);
+            KalmanTrack tr(next_id_++, dets[di], params_);
             if (is_confirmed(tr)) {
                 confirmed_cids.push_back(dets[di].cid);
             }
@@ -487,16 +511,18 @@ private:
         int time_since_update = 0;
         int last_events = 0;
 
-        KalmanTrack(int track_id, const ClusterDetection& det)
+        KalmanTrack(int track_id, const ClusterDetection& det, const TrackerParams& tp)
             : id(track_id), matched_cid(det.cid),
-              cx(det.cx), cy(det.cy),
-              w(std::max(det.w, 4.0)), h(std::max(det.h, 4.0)),
+              cx(det.cx), px00(tp.init_pos_var), px11(tp.init_vel_var),
+              cy(det.cy), py00(tp.init_pos_var), py11(tp.init_vel_var),
+              w(std::max(det.w, 4.0)), pw(tp.init_sz_var),
+              h(std::max(det.h, 4.0)), ph(tp.init_sz_var),
               intrinsic_hits(det.epipolar_rescued ? 0 : 1),
               epipolar_hits((!det.epipolar_rescued && det.epipolar_strong) ? 1 : 0),
               consec_rescues(det.epipolar_rescued ? 1 : 0),
               last_events(det.n_events) {}
 
-        void predict(double dt, const Mat3* dR, const CameraIntrinsics* intr) {
+        void predict(double dt, const Mat3* dR, const CameraIntrinsics* intr, const TrackerParams& tp) {
             if (dR && intr) {
                 double rx = (cx - intr->cx) / intr->fx;
                 double ry = (cy - intr->cy) / intr->fy;
@@ -508,9 +534,9 @@ private:
             }
 
             double dt_n = std::max(dt / 0.033, 0.25);
-            double q_pos = 4.0 * dt_n;
-            double q_vel = 4000.0 * dt_n;
-            double q_sz = 6.0 * dt_n;
+            double q_pos = tp.q_pos * dt_n;
+            double q_vel = tp.q_vel * dt_n;
+            double q_sz = tp.q_sz * dt_n;
 
             cx += vx * dt;
             px00 = px00 + 2.0 * dt * px01 + dt * dt * px11 + q_pos;
@@ -530,9 +556,9 @@ private:
             matched_cid = -1;
         }
 
-        void update(const ClusterDetection& det) {
-            constexpr double r_pos = 9.0;
-            constexpr double r_sz = 16.0;
+        void update(const ClusterDetection& det, const TrackerParams& tp) {
+            const double r_pos = tp.r_pos;
+            const double r_sz = tp.r_sz;
 
             double sx = px00 + r_pos;
             double kx0 = px00 / sx;

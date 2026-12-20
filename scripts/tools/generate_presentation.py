@@ -374,7 +374,7 @@ def build_presentation() -> None:
         ("60,28% F1 / 42,18% fIoU", "MOVING 7 (adaptive 15–40 ms)\n97,1% F1 / 93,2% fIoU vs 1:1 Oracle", VIOLET),
         ("11,6 – 12,8 ms (RPi 5)", "Fizyczne RPi 5 (4T, VGA 640×480)\n1,20× – 1,92× RT (do 6,88 Mev/s)", GREEN),
         ("100% ZERO GT & 0 dep.", "Wyłącznie DVS + IMU w runtime\nCzysty C++17 STL (GenX320 / RPi 5)", ACCENT_CYAN),
-        ("100,000% Parytetu", "1T == 2T == 4T == Python (0 różnic)\n33/33 C++17 + 37/37 Python", AMBER),
+        ("100,000% Parytetu", "1T == 2T == 4T == Python (0 różnic)\n39/39 C++17 + 37/37 Python", AMBER),
     ]
     for i, (big, sub, col) in enumerate(kpis):
         x = 0.85 + i * 2.98
@@ -770,7 +770,7 @@ def build_presentation() -> None:
     perf_cards = [
         ("Fuzja L1/LPDDR4X + SIMD (C++17 STL)", "In-place double_box_blur w L1D (30–41 KB/rdzeń, −3,5× ruchu RAM) • maska cell_mask 38 KB bez mapy D • LUT 16 B • NormalFlowCache • warp() bez Mat3.", BLUE),
         ("4-rdzeniowa pula PersistentThreadPool (RPi 5!)", "Równoległe undist/warp/M1/M2 (0 OpenMP/TBB). Fizyczne RPi 5 (4T, pełne VGA): 11,57–12,79 ms (1,20–1,92× RT, do 6,88 Mev/s, 56°C, throttled=0x0).", GREEN),
-        ("100,000000% parytetu i rygor testowy", "0 różnic (1T == 2T == 4T == Python; 69,21 mln zdarzeń na RPi 5) • 33/33 testów C++17 + 37/37 Python (IMU-CMC, rozruch live, GenX320) • ASan+UBSan.", VIOLET),
+        ("100,000000% parytetu i rygor testowy", "0 różnic (1T == 2T == 4T == Python; 69,21 mln zdarzeń na RPi 5) • 39/39 sekcji C++17 + 37/37 Python (live K1/W1/K3/W2/W8, GenX320) • ASan+UBSan.", VIOLET),
     ]
     for i, (ttl, body, col) in enumerate(perf_cards):
         x = 0.50 + i * 4.18
@@ -1231,7 +1231,7 @@ def build_presentation() -> None:
             ("Pełny autonomiczny potok M1+M2+M3 (DEV-10, ZERO GT):", "MOV-7 F1 = 60,28%, fIoU = 42,18%, FPR = 5,99% (ALL-10: F1 = 66,81%, fIoU = 52,38%) — 97,1% F1 / 93,2% fIoU vs 1:1 Oracle GT."),
             ("Ślepy Blind Hold-Out (9 nietkniętych sekwencji, pełna dł.):", "MOV-5 fIoU = 45,8% (vs 44,5% 1:1 Oracle), ALL-9 fIoU = 56,1%, px-mIoU = 32,3%, 0 różnic bitowych."),
             ("Bezpośredni benchmark SOTA (100 okien EVIMO2v2):", "F1 = 59,4% (vs 40,4% EMSGC unsup / 26,0% VCMax), FPR = 7,4%, ~2 200× szybciej od EMSGC (12,8 ms vs 28,2 s)."),
-            ("Fizyczne Raspberry Pi 5 (4T, C++17 STL, pełne VGA):", "11,57–12,79 ms/okno (1,20–1,92× RT, łącznie 1,44× RT, do 6,88 Mev/s), 882 okna / 69,2 mln zdarzeń, 56,0°C, throttled=0x0, 33/33 testów (ASan+UBSan), 1T==2T==4T."),
+            ("Fizyczne Raspberry Pi 5 (4T, C++17 STL, pełne VGA):", "11,57–12,79 ms/okno (1,20–1,92× RT, łącznie 1,44× RT, do 6,88 Mev/s), 882 okna / 69,2 mln zdarzeń, 56,0°C, throttled=0x0, 39/39 sekcji C++17 (ASan+UBSan), 1T==2T==4T."),
         ],
         size=9.4, color=LIGHT_TEXT, lead_color=WHITE, space_after=5.0,
     )

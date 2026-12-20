@@ -10,6 +10,7 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
 
 OUT_PATH = Path(__file__).resolve().parents[2] / "results/v2_epipolar_foe/sota_eval/pipeline_block_diagram_sota.png"
+DOCS_OUT_PATH = Path(__file__).resolve().parents[2] / "docs/pipeline_block_diagram_sota.png"
 
 
 def draw_box(
@@ -107,8 +108,8 @@ def build_diagram():
     )
     ax.text(
         9.25, 14.16,
-        "W pełni autonomiczna fuzja DVS + IMU (parytet Python ↔ C++17: 99,995–100%)  |  Ground Truth wyłącznie w torze walidacji offline",
-        ha="center", va="center", fontsize=9.8, color="#475569",
+        "W pełni autonomiczna fuzja DVS + IMU (parytet Python ↔ C++17: 100,000%, 0 diff; 1T == 2T == 4T)  |  Ground Truth wyłącznie offline",
+        ha="center", va="center", fontsize=9.6, color="#475569",
     )
 
     # =========================================================================
@@ -130,14 +131,14 @@ def build_diagram():
     draw_box(
         ax, 5.15, 12.20, 4.00, 1.16,
         "0b. Inicjalizacja: LUT O(1) + Auto-Sync",
-        "Prekomputacja UndistortLUT (640×480)\nMAP-CMax ON/OFF (d_sync, prior d_0 = −15,7 ms)",
+        "UndistortLUT (16 B/px) + auto_gyro_bias_online\nMAP-CMax ON/OFF (d_sync, prior d_0 = −19,3 ms)",
         fc="#dbeafe", ec="#2563eb", title_color="#1e3a8a",
-        badge="SOTA #3", badge_fc="#1d4ed8", title_fs=9.8,
+        badge="AUTORSKIE", badge_fc="#1d4ed8", title_fs=9.6, body_fs=7.9,
     )
     draw_box(
         ax, 9.65, 12.20, 3.90, 1.16,
         "1. Okienkowanie hybrydowe",
-        "Stałe 40 ms lub adaptacyjne Dual-Trigger\n(15–40 ms, N_target = 60 000 zdarzeń)",
+        "Dual-Trigger Adaptive (15–40 ms, N = 60k)\nlub stałe 40 ms (GenX320: N = 20k)",
         fc="#f1f5f9", ec="#64748b", title_color="#1e293b",
     )
     draw_box(
@@ -151,7 +152,7 @@ def build_diagram():
     draw_box(
         ax, 9.65, 10.44, 3.90, 1.12,
         "4. Warping rotacją SO(3)",
-        "Rzutowanie promieni b_i → (x_w, y_w)\ndo chwili środkowej okna t_c",
+        "Rzutowanie promieni b_i → (x_w, y_w)\ndo chwili środkowej t_c (fuzja Taylor-4)",
         fc="#f1f5f9", ec="#64748b", title_color="#1e293b",
     )
     draw_box(
@@ -169,7 +170,7 @@ def build_diagram():
     arrow(ax, [(14.05, 11.00), (13.55, 11.00)], color="#334155")
     arrow(
         ax, [(7.15, 12.20), (7.15, 11.88), (15.30, 11.88), (15.30, 11.56)],
-        color="#2563eb", ls="--", lw=1.35, label="d_sync [s] (jednorazowo)", label_pos=(11.2, 11.88), label_bg="#f8fafc",
+        color="#2563eb", ls="--", lw=1.35, label="d_sync [s] (jednorazowo / tło)", label_pos=(11.2, 11.88), label_bg="#f8fafc",
     )
 
     # =========================================================================
@@ -186,25 +187,25 @@ def build_diagram():
         "5. Akumulacja biliniowa ON/OFF",
         "Rozdzielne obrazy połówek (Bilinear)\n(t < t_c): E+, E−  |  (t ≥ t_c): L+, L−",
         fc="#fef3c7", ec="#d97706", title_color="#92400e",
-        badge="SOTA #1", badge_fc="#d97706", title_fs=9.7,
+        badge="AUTORSKIE", badge_fc="#d97706", title_fs=9.6,
     )
     draw_box(
         ax, 4.92, 8.06, 3.55, 1.18,
         "6. Normalizacja + 2× Box Blur",
-        "Wspólna normalizacja n_E, n_L\n2× Box Blur (r=3; adapt. r=2 dla wlen<25 ms)",
-        fc="#fef3c7", ec="#d97706", title_color="#92400e", title_fs=9.6, body_fs=7.9,
+        "Wspólna normalizacja n_E, n_L + fuzja L1D\n2× Box Blur (r=3; adapt. r=2 dla wlen<25 ms)",
+        fc="#fef3c7", ec="#d97706", title_color="#92400e", title_fs=9.5, body_fs=7.8,
     )
     draw_box(
         ax, 4.92, 6.52, 3.55, 1.18,
         "7. Mapa niespójności D_pol i S",
         "D_pol = (|E+ − L+| + |E− − L−|) / (S + ε)\nWsparcie S = E+ + E− + L+ + L−",
         fc="#fef3c7", ec="#d97706", title_color="#92400e",
-        badge="SOTA #1", badge_fc="#d97706", title_fs=9.7,
+        badge="AUTORSKIE", badge_fc="#d97706", title_fs=9.6,
     )
     draw_box(
         ax, 0.98, 5.18, 7.49, 1.04,
         "8. Progowanie, siatka komórek 4×4 px i klasteryzacja CCL (8-sąsiedztwo)",
-        "D_pol ≥ τ (0,30 / 0,50),  S ≥ support·mean(S),  min_cells = 8\n→ Kandydaci IMO (etykiety klastrów + dokładna maska komórek lab)",
+        "D_pol ≥ τ (0,30 / 0,50),  S ≥ support·mean(S),  min_cells = 8 (GenX320: 6)\n→ Kandydaci IMO (etykiety klastrów + dokładna maska komórek lab)",
         fc="#fde68a", ec="#b45309", title_color="#78350f", title_fs=9.8,
     )
 
@@ -223,37 +224,38 @@ def build_diagram():
 
     draw_box(
         ax, 9.54, 8.08, 3.85, 1.16,
-        "9. Bramka stacjonarności IMU ZUPT",
-        "Analiza |ω| oraz σ(|a|) z surowego IMU\nSpoczynek → bypass M2 + reset FOE S²",
-        fc="#d1fae5", ec="#059669", title_color="#065f46", title_fs=9.6,
+        "9. Visual-Inertial ZUPT",
+        "IMU (|ω|<0,04, σ(|a|)<0,07) + override v=const\nSpoczynek → bypass M2 + reset FOE S²",
+        fc="#d1fae5", ec="#059669", title_color="#065f46",
+        badge="AUTORSKIE", badge_fc="#047857", title_fs=9.4, body_fs=7.8,
     )
     draw_box(
         ax, 13.85, 8.08, 3.96, 1.16,
         "10. Znormalizowane SAE ON/OFF",
         "Rozdzielne powierzchnie czasu T+, T−\nSkalowanie T_norm = (t − t_c)/wlen (320×240)",
         fc="#d1fae5", ec="#059669", title_color="#065f46",
-        badge="SOTA #1", badge_fc="#047857", title_fs=9.6,
+        badge="AUTORSKIE", badge_fc="#047857", title_fs=9.5,
     )
     draw_box(
         ax, 9.54, 6.50, 4.00, 1.24,
-        "12. Autonomiczne FOE + Wygładzanie S²",
-        "Sfera Fibonacciego (320 pkt) + Pattern Search\nCauchy-IRLS + SLERP na S² z IMU ΔR (reset >55°)\n+ statystyki tła BackgroundFlowStats (μ, σ, p_bg)",
+        "12. Autonomiczne FOE + SLERP S²",
+        "48 kafelków + Fibon. 320 pkt + Cauchy-IRLS + W3\nSLERP na S² z IMU ΔR (reset >55°)\n+ statystyki tła BackgroundFlowStats (μ, σ, p_bg)",
         fc="#a7f3d0", ec="#047857", title_color="#064e3b",
-        badge="SOTA #4 + S²", badge_fc="#047857", title_fs=9.2, body_fs=7.6,
+        badge="INSPIR. SOTA + S²", badge_fc="#0f766e", title_fs=9.2, body_fs=7.5,
     )
     draw_box(
         ax, 13.95, 6.50, 3.86, 1.24,
         "11. Normal Flow: Sobel 3×3 + Hesjan",
-        "Pełne wsparcie 3×3 + gradient Sobela\nFiltr krzywizny ||H_T||_F ≤ κ·||∇T||\n(eliminacja skrzyżowań i punktów siodłowych)",
+        "Pełne wsparcie 3×3 + gradient Sobela\nFiltr krzywizny ||H_T||_F ≤ κ·||∇T||\n(autorska aproks. Benosman '14 pod CPU)",
         fc="#d1fae5", ec="#059669", title_color="#065f46",
-        badge="SOTA #5", badge_fc="#047857", title_fs=9.3, body_fs=7.7,
+        badge="AUTORSKIE", badge_fc="#047857", title_fs=9.2, body_fs=7.6,
     )
     draw_box(
         ax, 9.54, 5.14, 8.27, 1.14,
         "13. Adaptacyjna filtracja Cheirality + Strefa FOE + JointSeg",
-        "Test Z / 2σ względem tła (μ_bg, σ_bg, p_bg, n_indep) + strefa niepewności FOE (w_i = cos Δφ)\nPass 2 JointSeg (≥120 silnych kom.) + ekskluzywny ratunek 1-do-1 ścieżek M3 (≤25% FOV)",
+        "Test adaptacyjny (z=1,5 / 2,0; n_ind) + strefa niepewności FOE (w_i = cos Δφ)\nPass 2 JointSeg (≥120 silnych kom.) + ekskluzywny ratunek 1-do-1 M3 (5 bezpieczników)",
         fc="#6ee7b7", ec="#047857", title_color="#064e3b",
-        badge="AdaptNF + M3→M2", badge_fc="#065f46", title_fs=9.6, body_fs=7.8,
+        badge="AUTORSKIE + M3→M2", badge_fc="#065f46", title_fs=9.5, body_fs=7.8,
     )
 
     arrow(ax, [(13.39, 8.66), (13.85, 8.66)], color="#047857", label="ruch", label_pos=(13.62, 8.85), label_bg="#ecfdf5")
@@ -310,21 +312,21 @@ def build_diagram():
         "14. Konsolidacja (M2) + Centroid + IMU-CMC",
         "Scalanie fragmentów po M2 (gap=2 kom., 0 dodanych px)\nEkstrakcja O(N): (x̄_ev, ȳ_ev, w, h) + flagi strong/rescued\nCałkowanie ΔR = R_wc(t_k)^T R_wc(t_{k−1}) → obrót predykcji",
         fc="#ede9fe", ec="#7c3aed", title_color="#4c1d95",
-        badge="Merge + IMU-CMC", badge_fc="#6d28d9", title_fs=9.2, body_fs=7.6,
+        badge="ADAPTACJA + CMC", badge_fc="#6d28d9", title_fs=9.2, body_fs=7.6,
     )
     draw_box(
         ax, 6.55, 2.34, 5.45, 1.48,
         "15. Predykcja Kalmana 6D + Asocjacja węgierska",
-        "Stan blokowy [cx, cy, vx, vy, w, h] z realnym Δt [s]\nKuhn–Munkres O(M³) na koszcie hybrydowym (IoU + dystans)\n+ niemutujący podgląd predykcji dla pętli M3→M2",
+        "Stan blokowy [cx, cy, vx, vy, w, h] z realnym Δt [s]\nKuhn–Munkres O(R²C) / O(M³) na koszcie (IoU + dystans)\n+ niemutujący podgląd predykcji dla pętli M3→M2",
         fc="#ede9fe", ec="#7c3aed", title_color="#4c1d95",
-        badge="KALMAN 6D", badge_fc="#6d28d9", title_fs=9.5, body_fs=7.8,
+        badge="ADAPTACJA SORT", badge_fc="#6d28d9", title_fs=9.5, body_fs=7.8,
     )
     draw_box(
         ax, 12.52, 2.34, 5.30, 1.48,
         "16. Aktualizacja (Joseph) + Domknięcie M3",
         "min_hits = 2, max_age = 3, instant ≥ 3500 zd., rescues ≤ 2\nDomknięcie close=1 + fill_holes (ROI) TYLKO na potwierdzonych\n(wycina migotania 1-klatkowe; frg 1,52→1,04; fIoU +9 pp)",
         fc="#ede9fe", ec="#7c3aed", title_color="#4c1d95",
-        badge="M3 + Close/Fill", badge_fc="#6d28d9", title_fs=9.2, body_fs=7.5,
+        badge="AUTORSKIE + M3", badge_fc="#6d28d9", title_fs=9.2, body_fs=7.5,
     )
 
     arrow(ax, [(6.03, 3.08), (6.55, 3.08)], color="#6d28d9")
@@ -360,11 +362,11 @@ def build_diagram():
     # =========================================================================
     draw_box(
         ax, 0.72, 0.24, 8.35, 1.38,
-        "WYNIK RUNTIME (100% ZERO GT): Śledzone obiekty IMO (ID, maska, v_x, v_y)",
-        "Potwierdzone zdarzenia IMO + stabilne ścieżki (id, cx, cy, vx, vy, w, h) bez 1-klatkowych migotań\n"
-        "C++17 (M1+M2+M3, 2 wątki M1‖M2): 5–18 ms/okno (2,2–5,6× RT; 1 rdzeń: 7–22 ms)\n"
-        "Parytet wielooknowy Python ↔ C++17: 100,000% (0 diff)  |  Testy: 22/22 C++17 + 32/32 Python",
-        fc="#dcfce7", ec="#15803d", title_color="#14532d", lw=1.8, title_fs=10.0, body_fs=8.0,
+        "WYNIK RUNTIME (100% ZERO GT): Śledzone IMO (ID, maska, v_x, v_y) + Health",
+        "Potwierdzone zdarzenia IMO + stabilne ścieżki (id, cx, cy, vx, vy, w, h) + telemetria PipelineHealth\n"
+        "C++17 4T (PersistentThreadPool): 4,7–7,0 ms (PC) | 11,6–12,8 ms na RPi 5 (1,20–1,92× RT, 6,88 Mev/s)\n"
+        "Parytet bitowy: 100,000% (Python == C++ 1T == 2T == 4T)  |  Testy: 39/39 C++17 (34 fn) + 37/37 Python",
+        fc="#dcfce7", ec="#15803d", title_color="#14532d", lw=1.8, title_fs=9.8, body_fs=7.7,
     )
     draw_box(
         ax, 9.72, 0.24, 8.35, 1.38,
@@ -386,10 +388,12 @@ def build_diagram():
     )
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    DOCS_OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     plt.subplots_adjust(left=0.01, right=0.99, top=0.99, bottom=0.01)
     fig.savefig(OUT_PATH, dpi=210, facecolor="white", bbox_inches="tight", pad_inches=0.18)
+    fig.savefig(DOCS_OUT_PATH, dpi=210, facecolor="white", bbox_inches="tight", pad_inches=0.18)
     plt.close(fig)
-    print(f"Saved updated block diagram -> {OUT_PATH}")
+    print(f"Saved updated block diagram -> {OUT_PATH} & {DOCS_OUT_PATH}")
 
 
 if __name__ == "__main__":

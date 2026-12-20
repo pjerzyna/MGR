@@ -921,9 +921,11 @@ def filter_clusters_normal_flow(
     gate_iou_threshold: float = 0.20,
     gate_radial_iou_threshold: float = 0.35,
     gate_max_dist_px: float = 36.0,
+    gate_cover_dist_px: float = 48.0,
     gate_max_area_ratio: float = 2.5,
     gate_max_bbox_frac: float = 0.25,
     gate_min_viol_frac: float = 0.08,
+    gate_near_epipolar_max_mean_dot: float = 0.68,
     gate_max_mean_dot: float = 0.55,
     gate_min_epipolar_hits: int = 2,
     gate_radial_min_epipolar_hits: int = 3,
@@ -1053,7 +1055,7 @@ def filter_clusters_normal_flow(
                 tp = track_priors[p]
                 iou = _epipolar_bbox_iou(tp.x0, tp.y0, tp.w, tp.h, bx0, by0, bw, bh)
                 dist = math.hypot(tp.cx - bcx, tp.cy - bcy)
-                if iou >= 0.15 or dist <= 48.0:
+                if iou >= 0.15 or dist <= gate_cover_dist_px:
                     prior_covered[p] = True
 
         # Krok 2: Zbierz dopuszczalne pary (niepokryty track <-> odrzucony klaster) i przydziel ściśle 1-do-1
@@ -1087,7 +1089,7 @@ def filter_clusters_normal_flow(
                 near_epipolar = (
                     clusters[k]["nf_mean_dot"] < gate_max_mean_dot
                     or (
-                        clusters[k]["nf_mean_dot"] < 0.68
+                        clusters[k]["nf_mean_dot"] < gate_near_epipolar_max_mean_dot
                         and clusters[k]["nf_viol_frac"] >= gate_min_viol_frac
                     )
                 )

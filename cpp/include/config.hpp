@@ -280,11 +280,16 @@ struct PipelineConfigDefaults {
     bool has_joint_min_imo_cells = false; int joint_min_imo_cells = 120;
     bool has_foe_min_median_grad_t = false; double foe_min_median_grad_t = 0.015;
     bool has_gate_max_dist_px = false; double gate_max_dist_px = 36.0;
+    bool has_gate_cover_dist_px = false; double gate_cover_dist_px = 48.0;
     bool has_track_instant_events = false; int track_instant_events = 3500;
     bool has_track_max_dist_px = false; double track_max_dist_px = 48.0;
+    bool has_track_noise_scale = false; double track_noise_scale = 1.0;
     bool has_merge_gap_cells = false;  int merge_gap_cells = 2;
     bool has_threads = false;          int threads = 2;
     bool has_auto_lag = false;         bool auto_lag = true;
+    bool has_auto_lag_online = false;  bool auto_lag_online = false;
+    bool has_auto_lag_warmup_s = false; double auto_lag_warmup_s = 1.0;
+    bool has_auto_lag_async = false;   bool auto_lag_async = false;
     bool has_auto_gyro_bias_online = false;   bool auto_gyro_bias_online = false;
     bool has_auto_gyro_bias_window_s = false; double auto_gyro_bias_window_s = 1.0;
     bool has_use_lut = false;          bool use_lut = true;
@@ -335,14 +340,22 @@ struct SensorConfig {
         cfg.pipeline_defaults.foe_min_median_grad_t = 0.015;
         cfg.pipeline_defaults.has_gate_max_dist_px = true;
         cfg.pipeline_defaults.gate_max_dist_px = 18.0;
+        cfg.pipeline_defaults.has_gate_cover_dist_px = true;
+        cfg.pipeline_defaults.gate_cover_dist_px = 24.0;
         cfg.pipeline_defaults.has_track_instant_events = true;
         cfg.pipeline_defaults.track_instant_events = 1200;
         cfg.pipeline_defaults.has_track_max_dist_px = true;
         cfg.pipeline_defaults.track_max_dist_px = 24.0;
+        cfg.pipeline_defaults.has_track_noise_scale = true;
+        cfg.pipeline_defaults.track_noise_scale = 0.5;
         cfg.pipeline_defaults.has_merge_gap_cells = true;
         cfg.pipeline_defaults.merge_gap_cells = 1;
         cfg.pipeline_defaults.has_threads = true;
         cfg.pipeline_defaults.threads = 4;
+        cfg.pipeline_defaults.has_auto_lag_online = true;
+        cfg.pipeline_defaults.auto_lag_online = true;
+        cfg.pipeline_defaults.has_auto_lag_async = true;
+        cfg.pipeline_defaults.auto_lag_async = true;
         return cfg;
     }
 
@@ -527,11 +540,17 @@ inline bool load_sensor_config_json(const std::string& path,
         if (const auto* v = pipe->find("joint_min_imo_cells"); v && v->is_number()) { d.has_joint_min_imo_cells = true; d.joint_min_imo_cells = static_cast<int>(std::llround(v->num)); }
         if (const auto* v = pipe->find("foe_min_median_grad_t"); v && v->is_number()) { d.has_foe_min_median_grad_t = true; d.foe_min_median_grad_t = v->num; }
         if (const auto* v = pipe->find("gate_max_dist_px"); v && v->is_number()) { d.has_gate_max_dist_px = true; d.gate_max_dist_px = v->num; }
+        if (const auto* v = pipe->find("gate_cover_dist_px"); v && v->is_number()) { d.has_gate_cover_dist_px = true; d.gate_cover_dist_px = v->num; }
         if (const auto* v = pipe->find("track_instant_events"); v && v->is_number()) { d.has_track_instant_events = true; d.track_instant_events = static_cast<int>(std::llround(v->num)); }
         if (const auto* v = pipe->find("track_max_dist_px"); v && v->is_number()) { d.has_track_max_dist_px = true; d.track_max_dist_px = v->num; }
+        if (const auto* v = pipe->find("track_noise_scale"); v && v->is_number()) { d.has_track_noise_scale = true; d.track_noise_scale = v->num; }
         if (const auto* v = pipe->find("merge_gap_cells"); v && v->is_number()) { d.has_merge_gap_cells = true; d.merge_gap_cells = static_cast<int>(std::llround(v->num)); }
         if (const auto* v = pipe->find("threads"); v && v->is_number()) { d.has_threads = true; d.threads = static_cast<int>(std::llround(v->num)); }
         if (const auto* v = pipe->find("auto_lag"); v && v->is_bool()) { d.has_auto_lag = true; d.auto_lag = v->b; }
+        if (const auto* v = pipe->find("auto_lag_online"); v && v->is_bool()) { d.has_auto_lag_online = true; d.auto_lag_online = v->b; }
+        if (const auto* v = pipe->find("auto_lag_warmup_s"); v && v->is_number()) { d.has_auto_lag_warmup_s = true; d.auto_lag_warmup_s = v->num; }
+        else if (const auto* v_ms = pipe->find("auto_lag_warmup_ms"); v_ms && v_ms->is_number()) { d.has_auto_lag_warmup_s = true; d.auto_lag_warmup_s = v_ms->num * 1e-3; }
+        if (const auto* v = pipe->find("auto_lag_async"); v && v->is_bool()) { d.has_auto_lag_async = true; d.auto_lag_async = v->b; }
         if (const auto* v = pipe->find("auto_gyro_bias_online"); v && v->is_bool()) { d.has_auto_gyro_bias_online = true; d.auto_gyro_bias_online = v->b; }
         if (const auto* v = pipe->find("auto_gyro_bias_window_s"); v && v->is_number()) { d.has_auto_gyro_bias_window_s = true; d.auto_gyro_bias_window_s = v->num; }
         else if (const auto* v_ms = pipe->find("auto_gyro_bias_window_ms"); v_ms && v_ms->is_number()) { d.has_auto_gyro_bias_window_s = true; d.auto_gyro_bias_window_s = v_ms->num * 1e-3; }
