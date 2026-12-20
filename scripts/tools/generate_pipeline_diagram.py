@@ -224,10 +224,10 @@ def build_diagram():
 
     draw_box(
         ax, 9.54, 8.08, 3.85, 1.16,
-        "9. Visual-Inertial ZUPT",
-        "IMU (|ω|<0,04, σ(|a|)<0,07) + override v=const\nSpoczynek → bypass M2 + reset FOE S²",
+        "9. Visual-Inertial GLRT ZUPT",
+        "Skog '10 3D GLRT (MV+ARE, γ=2,5) + v=const\nSpoczynek → bypass M2 + reset FOE S²",
         fc="#d1fae5", ec="#059669", title_color="#065f46",
-        badge="AUTORSKIE", badge_fc="#047857", title_fs=9.4, body_fs=7.8,
+        badge="SOTA TBME '10 + W1", badge_fc="#047857", title_fs=9.3, body_fs=7.7,
     )
     draw_box(
         ax, 13.85, 8.08, 3.96, 1.16,
@@ -238,17 +238,17 @@ def build_diagram():
     )
     draw_box(
         ax, 9.54, 6.50, 4.00, 1.24,
-        "12. Autonomiczne FOE + SLERP S²",
-        "48 kafelków + Fibon. 320 pkt + Cauchy-IRLS + W3\nSLERP na S² z IMU ΔR (reset >55°)\n+ statystyki tła BackgroundFlowStats (μ, σ, p_bg)",
+        "12. Autonomiczne FOE: L2-SVM + S²",
+        "48 kafelków + Primal L2-SVM 3×3 Newton (Yuan '25)\n+ Cauchy-IRLS + W3 + SLERP S² z IMU ΔR (reset >55°)\n+ statystyki tła BackgroundFlowStats (μ, σ, p_bg)",
         fc="#a7f3d0", ec="#047857", title_color="#064e3b",
-        badge="INSPIR. SOTA + S²", badge_fc="#0f766e", title_fs=9.2, body_fs=7.5,
+        badge="SOTA ICCV '25 + S²", badge_fc="#0f766e", title_fs=9.1, body_fs=7.3,
     )
     draw_box(
         ax, 13.95, 6.50, 3.86, 1.24,
-        "11. Normal Flow: Sobel 3×3 + Hesjan",
-        "Pełne wsparcie 3×3 + gradient Sobela\nFiltr krzywizny ||H_T||_F ≤ κ·||∇T||\n(autorska aproks. Benosman '14 pod CPU)",
+        "11. Normal Flow: Benosman 3×3 OLS",
+        "Pełne wsparcie 3×3 + dokładna płaszczyzna OLS\nBezpierwiastkowy test planarności R² ≥ 0,80 / 0,65\n(Benosman et al., IEEE TNNLS 2014)",
         fc="#d1fae5", ec="#059669", title_color="#065f46",
-        badge="AUTORSKIE", badge_fc="#047857", title_fs=9.2, body_fs=7.6,
+        badge="SOTA TNNLS '14", badge_fc="#047857", title_fs=9.1, body_fs=7.4,
     )
     draw_box(
         ax, 9.54, 5.14, 8.27, 1.14,
@@ -310,16 +310,16 @@ def build_diagram():
     draw_box(
         ax, 0.98, 2.34, 5.05, 1.48,
         "14. Konsolidacja (M2) + Centroid + IMU-CMC",
-        "Scalanie fragmentów po M2 (gap=2 kom., 0 dodanych px)\nEkstrakcja O(N): (x̄_ev, ȳ_ev, w, h) + flagi strong/rescued\nCałkowanie ΔR = R_wc(t_k)^T R_wc(t_{k−1}) → obrót predykcji",
+        "Scalanie fragmentów po M2 (gap=2 kom., 0 dodanych px)\nEkstrakcja O(N) → promienie z=1: (x_n, y_n, w_n, h_n)\nCałkowanie ΔR → obrót pozycji i Jacobian prędkości SO(3)",
         fc="#ede9fe", ec="#7c3aed", title_color="#4c1d95",
-        badge="ADAPTACJA + CMC", badge_fc="#6d28d9", title_fs=9.2, body_fs=7.6,
+        badge="SOTA + SO(3) CMC", badge_fc="#6d28d9", title_fs=9.2, body_fs=7.5,
     )
     draw_box(
         ax, 6.55, 2.34, 5.45, 1.48,
-        "15. Predykcja Kalmana 6D + Asocjacja węgierska",
-        "Stan blokowy [cx, cy, vx, vy, w, h] z realnym Δt [s]\nKuhn–Munkres O(R²C) / O(M³) na koszcie (IoU + dystans)\n+ niemutujący podgląd predykcji dla pętli M3→M2",
+        "15. Kalman 6D (Ray-Space) + Węgierski",
+        "Stan [x_n, v_xn, y_n, v_yn, w_n, h_n] [rad, rad/s] (niezm. na f)\nKuhn–Munkres O(R²C) / O(M³) na koszcie (IoU + d_rad)\n+ niemutujący podgląd predykcji dla pętli M3→M2",
         fc="#ede9fe", ec="#7c3aed", title_color="#4c1d95",
-        badge="ADAPTACJA SORT", badge_fc="#6d28d9", title_fs=9.5, body_fs=7.8,
+        badge="SOTA RAY-KF", badge_fc="#6d28d9", title_fs=9.3, body_fs=7.6,
     )
     draw_box(
         ax, 12.52, 2.34, 5.30, 1.48,
@@ -363,10 +363,10 @@ def build_diagram():
     draw_box(
         ax, 0.72, 0.24, 8.35, 1.38,
         "WYNIK RUNTIME (100% ZERO GT): Śledzone IMO (ID, maska, v_x, v_y) + Health",
-        "Potwierdzone zdarzenia IMO + stabilne ścieżki (id, cx, cy, vx, vy, w, h) + telemetria PipelineHealth\n"
-        "C++17 4T (PersistentThreadPool): 4,7–7,0 ms (PC) | 11,6–12,8 ms na RPi 5 (1,20–1,92× RT, 6,88 Mev/s)\n"
-        "Parytet bitowy: 100,000% (Python == C++ 1T == 2T == 4T)  |  Testy: 39/39 C++17 (34 fn) + 37/37 Python",
-        fc="#dcfce7", ec="#15803d", title_color="#14532d", lw=1.8, title_fs=9.8, body_fs=7.7,
+        "Potwierdzone zdarzenia IMO + stabilne ścieżki (id, x_n, y_n, v_xn, v_yn, cx, cy) + telemetria PipelineHealth\n"
+        "C++17 2T/4T (PersistentThreadPool): 4,5–7,6 ms (PC, −19%) | RPi 5 baza: 11,6–12,8 ms (1,20–1,92× RT)\n"
+        "Parytet bitowy: 100,000% (Python == C++ 1T == 2T == 4T)  |  Testy: 40/40 C++17 (35 fn) + 41/41 Python",
+        fc="#dcfce7", ec="#15803d", title_color="#14532d", lw=1.8, title_fs=9.8, body_fs=7.6,
     )
     draw_box(
         ax, 9.72, 0.24, 8.35, 1.38,

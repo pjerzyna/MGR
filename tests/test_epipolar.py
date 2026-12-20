@@ -268,7 +268,7 @@ def test_exact_cluster_mask_vs_bbox_l_shaped_imo():
 
 
 def test_sobel_hessian_planarity_rejects_saddles_and_ridges():
-    """Weryfikacja filtra jakości płaszczyzny (Sobel 3x3 + norma Frobeniusa Hesjanu, Ren ECCV 2024)."""
+    """Weryfikacja filtrów jakości płaszczyzny: SOTA Benosman 3x3 OLS + R^2 (2014) oraz legacy Sobel 3x3 + Hesjan."""
     intr = {"fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0}
     v_cam = np.array([0.0, -1.0, 0.0])  # u_epi = [0, +1]
 
@@ -277,12 +277,11 @@ def test_sobel_hessian_planarity_rejects_saddles_and_ridges():
     valid = np.zeros((Hs, Ws), dtype=bool)
     yy, xx = np.meshgrid(np.arange(Hs, dtype=np.float32), np.arange(Ws, dtype=np.float32), indexing="ij")
 
-    # 1. Płaska krawędź: T = 0.08 * y -> ||H_T||_F == 0 (wszystkie punkty przechodzą!)
+    # 1. Płaska krawędź: T = 0.08 * y -> R^2 == 1.0 oraz ||H_T||_F == 0 (wszystkie punkty przechodzą!)
     T[30:70, 30:70] = 0.08 * yy[30:70, 30:70]
     valid[30:70, 30:70] = True
 
     # 2. Punkt siodłowy / skrzyżowanie krawędzi: T = 0.15 * (x - 150) * (y - 150)
-    # Laplasjan == 0, ale pełna norma Frobeniusa Hesjanu wykrywa siodło i je odrzuca!
     T[146:155, 146:155] = 0.15 * (xx[146:155, 146:155] - 150.0) * (yy[146:155, 146:155] - 150.0)
     valid[146:155, 146:155] = True
 
@@ -290,16 +289,27 @@ def test_sobel_hessian_planarity_rejects_saddles_and_ridges():
         {"cid": 1, "bbox": (70, 130, 70, 130)},
         {"cid": 2, "bbox": (298, 303, 298, 303)},
     ]
+    # A. SOTA #2: Benosman 3x3 OLS + R^2 >= 0.80 (domyślny poziom FOE odrzuca całe siodło!)
+    cl_ben_nor2 = [dict(c) for c in clusters]
+    cl_ben_r80 = [dict(c) for c in clusters]
+    filter_clusters_normal_flow(cl_ben_nor2, T, valid, v_cam, intr, use_benosman_plane=True, min_plane_r2=0.0)
+    filter_clusters_normal_flow(cl_ben_r80, T, valid, v_cam, intr, use_benosman_plane=True, min_plane_r2=0.80)
+    assert cl_ben_r80[0]["nf_vectors"] > 500 and cl_ben_r80[0]["nf_mean_dot"] > 0.99 and cl_ben_r80[0]["is_imo"] is False
+    assert cl_ben_nor2[1]["nf_vectors"] > 0
+    assert cl_ben_r80[1]["nf_vectors"] == 0
+
+    # B. Legacy: Sobel 3x3 + norma Frobeniusa Hesjanu
     cl_nocurv = [dict(c) for c in clusters]
+    cl_hess = [dict(c) for c in clusters]
     filter_clusters_normal_flow(
-        cl_nocurv, T, valid, v_cam, intr, use_sobel_planarity=True, max_curv_ratio=0.0
+        cl_nocurv, T, valid, v_cam, intr, use_benosman_plane=False, use_sobel_planarity=True, max_curv_ratio=0.0
     )
     filter_clusters_normal_flow(
-        clusters, T, valid, v_cam, intr, use_sobel_planarity=True, max_curv_ratio=0.5
+        cl_hess, T, valid, v_cam, intr, use_benosman_plane=False, use_sobel_planarity=True, max_curv_ratio=0.5
     )
-    assert clusters[0]["nf_vectors"] > 500 and clusters[0]["nf_mean_dot"] > 0.99 and clusters[0]["is_imo"] is False
-    assert cl_nocurv[1]["nf_vectors"] > 0  # bez filtra Hesjanu punkt siodłowy przechodzi
-    assert clusters[1]["nf_vectors"] == 0  # z filtrem Hesjanu punkt siodłowy jest odrzucany!
+    assert cl_hess[0]["nf_vectors"] > 500 and cl_hess[0]["nf_mean_dot"] > 0.99 and cl_hess[0]["is_imo"] is False
+    assert cl_nocurv[1]["nf_vectors"] > 0
+    assert cl_hess[1]["nf_vectors"] == 0
 
 
 def test_foe_temporal_smoother_imu_slerp_and_reversal():
@@ -621,3 +631,70 @@ def test_translation_observability_gate_border_and_flat_flicker():
     assert f_flat["border_tile_coverage"] > 0.90
     assert 0.0125 < f_flat["median_grad_t"] < 0.015
     assert f_flat["valid"] is False
+
+
+def test_glrt_zupt_detects_3d_tilt_and_ignores_gravity_bias():
+    """SOTA #1 (Skog et al. IEEE TBME 2010): 3D GLRT MV+ARE jest niezmienniczy na bias g i wykrywa czysty przechył 3D."""
+    imu_ts = np.linspace(0.0, 2.0, 1001)
+    cal_w = np.zeros((len(imu_ts), 3), dtype=np.float64)
+
+    # 1. Spoczynek z realistycznym stałym biasem akcelerometru (+0.12 m/s^2 -> ||a|| = 9.93 vs 9.807)
+    raw_acc_biased = np.tile([0.05, -0.04, 9.93], (len(imu_ts), 1))
+    assert imu_is_stationary(imu_ts, cal_w, raw_acc_biased, tc=1.0) is True
+
+    # 2. Czysty powolny przechył 3D przy stałej normie ||a_k|| == g (std(||a||) == 0, ale 3D wariancja wektora a_k > 0!)
+    # Przypadek: powolna zmiana kierunku wektora g o 4 stopnie w 200 ms przy zerowym żyro (lub małym żyro < 0.10 rad/s)
+    theta = np.deg2rad(6.0) * np.sin(2.0 * np.pi * 2.5 * imu_ts)
+    raw_acc_tilt = np.column_stack([
+        9.81 * np.sin(theta),
+        np.zeros_like(theta),
+        9.81 * np.cos(theta),
+    ])
+    # Skalarna norma ||a_k|| jest dokładnie stała (= 9.81), ale 3D GLRT MV wykrywa ruch wektora przyspieszenia!
+    assert np.std(np.linalg.norm(raw_acc_tilt, axis=1)) < 1e-12
+    assert imu_is_stationary(imu_ts, cal_w, raw_acc_tilt, tc=1.0) is False
+
+
+def test_benosman_3x3_ols_plane_and_r2():
+    """SOTA #2 (Benosman et al. IEEE TNNLS 2014): zamknięty OLS 3x3 i bezpierwiastkowy test R^2."""
+    from evimo2.epipolar import _extract_nf_samples
+
+    Hs, Ws = 60, 80
+    yy, xx = np.meshgrid(np.arange(Hs, dtype=np.float32), np.arange(Ws, dtype=np.float32), indexing="ij")
+    # Dokładna płaszczyzna T(x, y) = 0.06 * x - 0.08 * y + 1.0 -> ||grad T|| = 0.10, R^2 = 1.0
+    T = 0.06 * xx - 0.08 * yy + 1.0
+    valid = np.ones((Hs, Ws), dtype=bool)
+    res = _extract_nf_samples(
+        T, valid, stride=4, min_grad_t=0.01, use_benosman_plane=True, min_plane_r2=0.99
+    )
+    assert res is not None
+    _, _, nx, ny, gnorm = res
+    assert len(nx) > 50
+    # Kierunek normal flow n = grad T / ||grad T|| = [0.6, -0.8] i norma = 0.10 z dokładnością numeryczną!
+    assert np.max(np.abs(nx - 0.6)) < 1e-4
+    assert np.max(np.abs(ny - (-0.8))) < 1e-4
+    assert np.max(np.abs(gnorm - 0.10)) < 1e-4
+
+    # Płaszczyzna z dużym szumem (niskie R^2) musi zostać odrzucona przez min_plane_r2=0.80
+    rng = np.random.default_rng(42)
+    T_noisy = T + rng.normal(0.0, 0.35, size=T.shape).astype(np.float32)
+    res_n = _extract_nf_samples(
+        T_noisy, valid, stride=4, min_grad_t=0.01, use_benosman_plane=True, min_plane_r2=0.80
+    )
+    n_noisy = 0 if res_n is None else len(res_n[2])
+    assert n_noisy < 0.25 * len(nx)
+
+
+def test_yuan_max_margin_l2_svm_foe():
+    """SOTA #3 (Yuan et al. ICCV 2025): Primal L2-SVM 3x3 Newton maksymalizujący margines cheiralności."""
+    intr = {"fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0}
+    # Test zarówno ruchu wprzód (+Z), jak i ruchu bocznego (-Y) — solver L2-SVM musi odzyskać FOE z błędem < 1.5°
+    for v_true in (np.array([0.0, 0.0, 1.0]), np.array([0.0, -1.0, 0.0])):
+        xs, ys, te = _synth_translating_events(v_true * 0.5, intr, wlen=0.040, tc=1.0)
+        est = estimate_foe_normal_flow(
+            xs, ys, te, 1.0, intr, wlen=0.040, use_max_margin_svm=True, use_benosman_plane=True
+        )
+        assert est["valid"] is True
+        ang = float(np.degrees(np.arccos(np.clip(np.dot(est["v_dir"], v_true), -1.0, 1.0))))
+        assert ang < 1.5
+

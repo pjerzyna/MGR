@@ -23,7 +23,7 @@
 using namespace evimo2;
 
 void test_basic_math() {
-    std::cout << "[1/39] Testowanie podstawowych struktur Vec3 i Mat3... ";
+    std::cout << "[1/40] Testowanie podstawowych struktur Vec3 i Mat3... ";
     Vec3 v1{1.0, 2.0, 3.0};
     Vec3 v2{4.0, 5.0, 6.0};
     Vec3 v3 = v1 + v2;
@@ -42,7 +42,7 @@ void test_basic_math() {
 }
 
 void test_rodrigues() {
-    std::cout << "[2/39] Testowanie wzoru Rodriguesa... ";
+    std::cout << "[2/40] Testowanie wzoru Rodriguesa... ";
     // Obrót zerowy -> macierz jednostkowa
     Mat3 R0 = rodrigues(Vec3{0.0, 0.0, 0.0});
     for (int r = 0; r < 3; ++r) {
@@ -69,7 +69,7 @@ void test_rodrigues() {
 }
 
 void test_calibration() {
-    std::cout << "[3/39] Testowanie kalibracji żyroskopu... ";
+    std::cout << "[3/40] Testowanie kalibracji żyroskopu... ";
     Vec3 raw_gyro{GYRO_BIAS_ARR[0], GYRO_BIAS_ARR[1], GYRO_BIAS_ARR[2]};
     Vec3 cal = calibrated_gyro(raw_gyro);
     assert(std::abs(cal.x) < 1e-12 && std::abs(cal.y) < 1e-12 && std::abs(cal.z) < 1e-12);
@@ -105,7 +105,7 @@ void test_python_reference(const std::string& data_dir) {
         }
     }
 
-    std::cout << "[4/39] Wczytywanie danych referencyjnych z Pythona (" << data_dir << ")\n"
+    std::cout << "[4/40] Wczytywanie danych referencyjnych z Pythona (" << data_dir << ")\n"
               << "      [Sekwencja: " << seq_name << " | t_c = 1.433 s, wlen = 40 ms]... ";
     NpyArray npy_t(data_dir + "/t_ev.npy");
     NpyArray npy_pix(data_dir + "/pix_ev.npy");
@@ -149,7 +149,7 @@ void test_python_reference(const std::string& data_dir) {
     const double* ref_bearing = static_cast<const double*>(npy_bearing.data());
 
     // 1. Walidacja undistort i make_window (zarówno direct jak i przez tablicę LUT)
-    std::cout << "[5/39] Walidacja numeryczna undistort, UndistortLUT & make_window... ";
+    std::cout << "[5/40] Walidacja numeryczna undistort, UndistortLUT & make_window... ";
     std::vector<double> ev_t(ref_t, ref_t + n_ev);
     std::vector<double> ev_x(n_ev), ev_y(n_ev);
     std::vector<uint8_t> ev_p(ref_p, ref_p + n_ev);
@@ -198,7 +198,7 @@ void test_python_reference(const std::string& data_dir) {
     std::cout << " (OK)\n";
 
     // 2. Walidacja rot_matrices i warp
-    std::cout << "[6/39] Walidacja numeryczna rot_matrices & warp... ";
+    std::cout << "[6/40] Walidacja numeryczna rot_matrices & warp... ";
     const double* imu_ts = static_cast<const double*>(npy_imu_ts.data());
     const double* imu_w_raw = static_cast<const double*>(npy_imu_w.data());
     std::vector<Vec3> imu_w(n_imu);
@@ -232,7 +232,7 @@ void test_python_reference(const std::string& data_dir) {
     std::cout << " (OK)\n";
 
     // 3. Walidacja IWE, residual_map i detect_imo
-    std::cout << "[7/39] Walidacja numeryczna detektora IMO v0... ";
+    std::cout << "[7/40] Walidacja numeryczna detektora IMO v0... ";
     DetectParams params;
     params.blur = 3;
     params.tau = 0.5f;
@@ -263,11 +263,13 @@ void test_python_reference(const std::string& data_dir) {
     std::cout << " -> ZGODNOŚĆ 100% (OK)\n";
 
     // 4. Walidacja parzystości Modułu II (Normal Flow FOE + Cheirality Filter) na prawdziwych danych EVIMO2
-    std::cout << "[8/39] Parzystość Python<->C++ Modułu II (1-pass agnostyczny na 233k zdarzeń)... ";
+    std::cout << "[8/40] Parzystość Python<->C++ Modułu II (1-pass agnostyczny na 233k zdarzeń)... ";
     TimeSurface ts = build_time_surface(xs.data(), ys.data(), te.data(), n_ev, tc, wlen, 2);
     FoeEstParams legacy_foe_p;
     legacy_foe_p.irls_iters = 0;
     legacy_foe_p.use_sobel_planarity = false;
+    legacy_foe_p.use_benosman_plane = false;
+    legacy_foe_p.use_max_margin_svm = false;
     FoeEstimate foe = estimate_foe_normal_flow(
         xs.data(), ys.data(), te.data(), n_ev, tc, intr, wlen, legacy_foe_p, DEFAULT_W, DEFAULT_H, &ts
     );
@@ -291,6 +293,7 @@ void test_python_reference(const std::string& data_dir) {
     legacy_nf.max_mean_dot = 0.30;
     legacy_nf.use_cluster_mask = false;
     legacy_nf.use_sobel_planarity = false;
+    legacy_nf.use_benosman_plane = false;
     filter_clusters_normal_flow(det_v2, ts, foe.v_dir_raw, intr, legacy_nf);
     size_t v2_mismatches = 0;
     for (size_t i = 0; i < n_ev; ++i) {
@@ -301,8 +304,8 @@ void test_python_reference(const std::string& data_dir) {
     assert(v2_mismatches == 0);
     std::cout << " -> ZGODNOŚĆ 100% (OK)\n";
 
-    // 5. Walidacja parzystości pełnego potoku SOTA (ON/OFF + Sobel/Hesjan + Cauchy-IRLS + JointSeg + Maska Klastra)
-    std::cout << "[9/39] Parzystość Python<->C++ SOTA (ON/OFF + Sobel/Hesjan + IRLS + JointSeg + Maska)... ";
+    // 5. Walidacja parzystości pełnego potoku SOTA (ON/OFF + Benosman 3x3 OLS/R^2 + Yuan L2-SVM + Cauchy-IRLS + JointSeg + Maska Klastra)
+    std::cout << "[9/40] Parzystość Python<->C++ SOTA (ON/OFF + Benosman OLS/R^2 + L2-SVM + IRLS + JointSeg)... ";
     DetectResult det_pol = detect_imo(xs.data(), ys.data(), te.data(), n_ev, tc, params,
                                       nullptr, nullptr, DEFAULT_W, DEFAULT_H, ev_p.data());
     NpyArray npy_pol_pred(data_dir + "/pol_pred_imo.npy");
@@ -348,7 +351,7 @@ void test_python_reference(const std::string& data_dir) {
 }
 
 void test_epipolar() {
-    std::cout << "[10/39] Testowanie kierunku epipolarnego i FOE (epipolar.hpp)... ";
+    std::cout << "[10/40] Testowanie kierunku epipolarnego i FOE (epipolar.hpp)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0;
@@ -372,7 +375,7 @@ void test_epipolar() {
 }
 
 void test_adaptive_slicer() {
-    std::cout << "[11/39] Testowanie okienkowania adaptacyjnego Dual-Trigger (rotcomp.hpp)... ";
+    std::cout << "[11/40] Testowanie okienkowania adaptacyjnego Dual-Trigger (rotcomp.hpp)... ";
 
     // 1. Szybki ruch: 20 000 zdarzeń w 15 ms
     std::vector<double> t_fast(20000);
@@ -403,7 +406,7 @@ void test_adaptive_slicer() {
 }
 
 void test_iwe_contrast_and_peak_detector() {
-    std::cout << "[12/39] Testowanie statystyk kontrastu IWE i detektora iwe_peak... ";
+    std::cout << "[12/40] Testowanie statystyk kontrastu IWE i detektora iwe_peak... ";
 
     // 1. Ostra krawędź (wysoki kontrast) vs rozmyta chmura (niski kontrast)
     std::vector<float> sharp_x(500, 100.0f), sharp_y(500, 100.0f);
@@ -451,7 +454,7 @@ void test_iwe_contrast_and_peak_detector() {
 }
 
 void test_self_contained_foe_normal_flow() {
-    std::cout << "[13/39] Testowanie autonomicznej estymacji FOE z Normal Flow (bez GT)... ";
+    std::cout << "[13/40] Testowanie autonomicznej estymacji FOE z Normal Flow (bez GT)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -523,7 +526,7 @@ void test_self_contained_foe_normal_flow() {
 }
 
 void test_normal_flow_cheirality_filter() {
-    std::cout << "[14/39] Testowanie filtru Normal Flow Cheirality (Problem Apertury vs IMO)... ";
+    std::cout << "[14/40] Testowanie filtru Normal Flow Cheirality (Problem Apertury vs IMO)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -571,7 +574,7 @@ void test_normal_flow_cheirality_filter() {
 }
 
 void test_polarity_dual_channel_cancellation() {
-    std::cout << "[15/39] Testowanie separacji polaryzacji ON/OFF (brak znoszenia krawędzi)... ";
+    std::cout << "[15/40] Testowanie separacji polaryzacji ON/OFF (brak znoszenia krawędzi)... ";
 
     // Syntetyczny cienki obiekt IMO: w pierwszej połówce (Early) generuje krawędź ON w (200, 200),
     // w drugiej połówce (Late) w tym samym miejscu pojawia się krawędź spływu OFF.
@@ -600,7 +603,7 @@ void test_polarity_dual_channel_cancellation() {
 }
 
 void test_joint_segmentation_giant_imo() {
-    std::cout << "[16/39] Testowanie odporności IRLS + JointSeg na gigantyczne IMO (38% kadru)... ";
+    std::cout << "[16/40] Testowanie odporności IRLS + JointSeg na gigantyczne IMO (38% kadru)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -669,7 +672,7 @@ void test_joint_segmentation_giant_imo() {
 }
 
 void test_sobel_hessian_planarity_filter() {
-    std::cout << "[17/39] Testowanie filtra jakości płaszczyzny (Sobel 3x3 + krzywizna Hesjanu)... ";
+    std::cout << "[17/40] Testowanie filtrów jakości płaszczyzny (Benosman 3x3 OLS+R^2 & legacy Sobel+Hesjan)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -680,7 +683,7 @@ void test_sobel_hessian_planarity_filter() {
     ts.T.assign(320 * 240, 0.0f);
     ts.valid.assign(320 * 240, 0);
 
-    // Łata 1 (płaska krawędź): T(x, y) = 0.08 * y -> ||H_T||_F == 0, wszystkie punkty przechodzą!
+    // Łata 1 (płaska krawędź): T(x, y) = 0.08 * y -> R^2 == 1.0 i ||H_T||_F == 0!
     for (int y = 30; y < 70; ++y) {
         for (int x = 30; x < 70; ++x) {
             ts.T[y * 320 + x] = 0.08f * y;
@@ -688,7 +691,6 @@ void test_sobel_hessian_planarity_filter() {
         }
     }
     // Łata 2 (punkt siodłowy / skrzyżowanie krawędzi): T(x, y) = 0.15 * (x - 150) * (y - 150)
-    // Uwaga: Laplasjan Txx + Tyy == 0, ale pełny Hesjan ||H_T||_F = sqrt(2)*|Txy| jest duży w centrum siodła!
     for (int y = 146; y < 155; ++y) {
         for (int x = 146; x < 155; ++x) {
             ts.T[y * 320 + x] = 0.15f * (x - 150.0f) * (y - 150.0f);
@@ -705,8 +707,20 @@ void test_sobel_hessian_planarity_filter() {
         ClusterInfo{2, 298, 298, 303, 303, 10, 16},
     };
 
+    // A. SOTA #2: Benosman 3x3 OLS + R^2 >= 0.80
+    DetectResult det_b0 = det, det_b80 = det;
+    NormalFlowFilterParams pb0, pb80;
+    pb0.use_benosman_plane = true; pb0.min_plane_r2 = 0.0f; pb0.use_cluster_mask = false; pb0.margin = 0;
+    pb80.use_benosman_plane = true; pb80.min_plane_r2 = 0.80f; pb80.use_cluster_mask = false; pb80.margin = 0;
+    auto info_b0 = filter_clusters_normal_flow(det_b0, ts, v_cam, intr, pb0);
+    auto info_b80 = filter_clusters_normal_flow(det_b80, ts, v_cam, intr, pb80);
+    assert(info_b80[0].n_vectors > 500 && !info_b80[0].is_imo && info_b80[0].mean_dot > 0.99);
+    assert(info_b0[1].n_vectors > 0 && info_b80[1].n_vectors == 0);
+
+    // B. Legacy: Sobel 3x3 + norma Hesjanu
     DetectResult det_nc = det;
     NormalFlowFilterParams p_nc;
+    p_nc.use_benosman_plane = false;
     p_nc.use_sobel_planarity = true;
     p_nc.max_curv_ratio = 0.0f;
     p_nc.use_cluster_mask = false;
@@ -714,6 +728,7 @@ void test_sobel_hessian_planarity_filter() {
     auto info_nc = filter_clusters_normal_flow(det_nc, ts, v_cam, intr, p_nc);
 
     NormalFlowFilterParams p;
+    p.use_benosman_plane = false;
     p.use_sobel_planarity = true;
     p.max_curv_ratio = 0.5f;
     p.use_cluster_mask = false;
@@ -722,13 +737,14 @@ void test_sobel_hessian_planarity_filter() {
 
     assert(info[0].n_vectors > 500 && !info[0].is_imo && info[0].mean_dot > 0.99);
     assert(info_nc[1].n_vectors > 0);
-    // W okolicy centrum siodła krzywizna Hesjanu odrzuca skrzyżowane krawędzie (n_vectors == 0!)
     assert(info[1].n_vectors == 0);
-    std::cout << "planar_n=" << info[0].n_vectors << ", saddle_n=" << info_nc[1].n_vectors << "->" << info[1].n_vectors << " (OK)\n";
+    std::cout << "Benosman R^2: planar=" << info_b80[0].n_vectors
+              << ", saddle=" << info_b0[1].n_vectors << "->" << info_b80[1].n_vectors
+              << "; Legacy Hesjan: saddle=" << info_nc[1].n_vectors << "->" << info[1].n_vectors << " (OK)\n";
 }
 
 void test_auto_imu_lag_sync() {
-    std::cout << "[18/39] Testowanie automatycznej synchronizacji IMU-DVS (CMax: d<0, d>0, ZUPT)... ";
+    std::cout << "[18/40] Testowanie automatycznej synchronizacji IMU-DVS (CMax: d<0, d>0, ZUPT)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -805,7 +821,7 @@ void test_auto_imu_lag_sync() {
 }
 
 void test_dvs_sort_tracker() {
-    std::cout << "[19/39] Testowanie Modułu III DVS-SORT (Kalman 6D + Węgierski + IMU-CMC)... ";
+    std::cout << "[19/40] Testowanie Modułu III DVS-SORT (Kalman 6D + Węgierski + IMU-CMC)... ";
 
     // 1. Test algorytmu węgierskiego (3x3 oraz 3x2)
     std::vector<double> C3 = {9.0, 1.0, 5.0, 2.0, 8.0, 6.0, 7.0, 4.0, 1.0};
@@ -887,7 +903,7 @@ void test_dvs_sort_tracker() {
 }
 
 void test_foe_temporal_smoother_s2() {
-    std::cout << "[20/39] Testowanie czasowego wygładzania FOE na sferze S^2 (IMU dR + SLERP)... ";
+    std::cout << "[20/40] Testowanie czasowego wygładzania FOE na sferze S^2 (IMU dR + SLERP)... ";
 
     Vec3 v_mid = slerp_s2(Vec3{1.0, 0.0, 0.0}, Vec3{0.0, 1.0, 0.0}, 0.5);
     assert(std::abs(v_mid.x - std::sqrt(0.5)) < 1e-9 && std::abs(v_mid.y - std::sqrt(0.5)) < 1e-9);
@@ -951,7 +967,7 @@ void test_foe_temporal_smoother_s2() {
 }
 
 void test_track_assisted_epipolar_gating() {
-    std::cout << "[21/39] Testowanie pętli zwrotnej M3->M2 (Track-Assisted Epipolar Gating)... ";
+    std::cout << "[21/40] Testowanie pętli zwrotnej M3->M2 (Track-Assisted Epipolar Gating)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -1031,7 +1047,7 @@ void test_track_assisted_epipolar_gating() {
 }
 
 void test_adaptive_thresholds_and_foe_zone() {
-    std::cout << "[22/39] Testowanie adaptacyjnych progów statystycznych i strefy niepewności FOE... ";
+    std::cout << "[22/40] Testowanie adaptacyjnych progów statystycznych i strefy niepewności FOE... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -1125,7 +1141,7 @@ void test_adaptive_thresholds_and_foe_zone() {
 }
 
 void test_adaptive_blur_and_post_consolidation() {
-    std::cout << "[23/39] Test adaptacyjnego blur oraz konsolidacji fragmentów po M2 (consolidate_imo_clusters)... ";
+    std::cout << "[23/40] Test adaptacyjnego blur oraz konsolidacji fragmentów po M2 (consolidate_imo_clusters)... ";
     // 1. Adaptacyjny promień rozmycia dla krótkich okien Dual-Trigger (<25 ms)
     assert(adaptive_blur_radius(3, 0.040) == 3);
     assert(adaptive_blur_radius(3, 0.025) == 3);
@@ -1179,7 +1195,7 @@ void test_adaptive_blur_and_post_consolidation() {
 }
 
 void test_refine_confirmed_mask_post_m3() {
-    std::cout << "[24/39] Test domknięcia i wypełnienia dziur po M3 (refine_confirmed_mask)... ";
+    std::cout << "[24/40] Test domknięcia i wypełnienia dziur po M3 (refine_confirmed_mask)... ";
     const int Wg = 160, Hg = 120;
     DetectResult res;
     res.grid_w = Wg;
@@ -1214,7 +1230,7 @@ void test_refine_confirmed_mask_post_m3() {
 }
 
 void test_sensor_config_json_loader() {
-    std::cout << "[25/39] Test wczytywania plików konfiguracyjnych JSON (EVIMO2 640x480 + GenX320 320x320)... ";
+    std::cout << "[25/40] Test wczytywania plików konfiguracyjnych JSON (EVIMO2 640x480 + GenX320 320x320)... ";
     // 1. Profil EVIMO2
     SensorConfig ev_cfg;
     std::string err;
@@ -1254,7 +1270,7 @@ void test_sensor_config_json_loader() {
 }
 
 void test_streaming_pipeline_genx320_mipi() {
-    std::cout << "[26/39] Test strumieniowy ImoPipeline na konfiguracji GenX320 MIPI (320x320, paczki 2ms)... ";
+    std::cout << "[26/40] Test strumieniowy ImoPipeline na konfiguracji GenX320 MIPI (320x320, paczki 2ms)... ";
     PipelineConfig cfg;
     std::string err;
     bool ok_cfg = load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err);
@@ -1333,7 +1349,7 @@ void test_streaming_pipeline_genx320_mipi() {
 }
 
 void test_streaming_pipeline_thread_safety_and_parity() {
-    std::cout << "[27/39] Test wielowątkowości strumienia (MIPI || IMU || Consumer) i parytetu 1T==2T... ";
+    std::cout << "[27/40] Test wielowątkowości strumienia (MIPI || IMU || Consumer) i parytetu 1T==2T... ";
     PipelineConfig cfg1;
     std::string err;
     bool ok_cfg = load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg1.sensor, &err);
@@ -1426,7 +1442,7 @@ void test_streaming_pipeline_thread_safety_and_parity() {
 }
 
 void test_native_png_writer() {
-    std::cout << "[28/39] Test natywnego zapisu PNG bez std::system/ImageMagick (ISO/IEC 15948)... ";
+    std::cout << "[28/40] Test natywnego zapisu PNG bez std::system/ImageMagick (ISO/IEC 15948)... ";
     // Obraz GenX320 (320x320) z celowo wieloma blokami DEFLATE (> 65535 B -> 320*961 = 307520 B)
     ImageRGB img(320, 320, ColorRGB{14, 16, 20});
     img.fill_rect(40, 40, 120, 120, ColorRGB{255, 60, 60});
@@ -1459,7 +1475,7 @@ void test_native_png_writer() {
 }
 
 void test_auto_gyro_bias_static_startup() {
-    std::cout << "[29/39] Test automatycznej estymacji gyro_bias z początkowego okna spoczynku (ImoPipeline)... ";
+    std::cout << "[29/40] Test automatycznej estymacji gyro_bias z początkowego okna spoczynku (ImoPipeline)... ";
 
     // 1. Bezpośrednia estymacja na 0.8 s spoczynku (500 Hz, deterministyczny drobny szum + znany bias)
     const Vec3 true_bias{-0.031, 0.017, 0.022};
@@ -1575,7 +1591,7 @@ void test_auto_gyro_bias_static_startup() {
 }
 
 void test_visual_inertial_zupt_constant_velocity() {
-    std::cout << "[30/39] Test hybrydowego Visual-Inertial ZUPT (stała prędkość v=const vs prawdziwy spoczynek, W1)... ";
+    std::cout << "[30/40] Test hybrydowego Visual-Inertial ZUPT (stała prędkość v=const vs prawdziwy spoczynek, W1)... ";
 
     PipelineConfig cfg;
     cfg.sensor = SensorConfig::evimo2_default();
@@ -1692,7 +1708,7 @@ void test_visual_inertial_zupt_constant_velocity() {
 }
 
 void test_translation_observability_gate_w3() {
-    std::cout << "[31/39] Test bramki obserwowalności translacji (scentrowane IMO + płaskie migotanie, W3)... ";
+    std::cout << "[31/40] Test bramki obserwowalności translacji (scentrowane IMO + płaskie migotanie, W3)... ";
     CameraIntrinsics intr{500.0, 500.0, 320.0, 240.0, 0, 0, 0, 0, 0};
 
     // 1. Sytuacja czystej rotacji z dużym scentrowanym IMO (brak sygnału w 24 zewnętrznych kafelkach brzegowych)
@@ -1733,7 +1749,7 @@ void test_translation_observability_gate_w3() {
 }
 
 void test_imu_wait_lag_sign_live() {
-    std::cout << "[32/39] Test znaku lag_s w strażniku IMU strumienia LIVE (lag>0 vs lag<0)... ";
+    std::cout << "[32/40] Test znaku lag_s w strażniku IMU strumienia LIVE (lag>0 vs lag<0)... ";
     PipelineConfig cfg;
     std::string err;
     assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err));
@@ -1786,7 +1802,7 @@ void test_imu_wait_lag_sign_live() {
 }
 
 void test_live_startup_bias_and_auto_lag_no_collision() {
-    std::cout << "[33/39] Test rozruchu LIVE (auto_gyro_bias + auto_lag + retry po wzbudzeniu)... ";
+    std::cout << "[33/40] Test rozruchu LIVE (auto_gyro_bias + auto_lag + retry po wzbudzeniu)... ";
     PipelineConfig cfg;
     std::string err;
     assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err));
@@ -1795,7 +1811,7 @@ void test_live_startup_bias_and_auto_lag_no_collision() {
     cfg.auto_gyro_bias_window_s = 0.5;
     cfg.auto_gyro_bias_flush_events = true;
     cfg.auto_lag_online = true;
-    cfg.auto_lag_async = false; // Deterministyczny tryb synchroniczny (tryb async testowany osobno w [39/39])
+    cfg.auto_lag_async = false; // Deterministyczny tryb synchroniczny (tryb async testowany osobno w [39/40])
     cfg.auto_lag_warmup_s = 0.5;
     cfg.auto_lag_retry_interval_s = 0.4;
     cfg.auto_lag_retry_min_omega = 0.4;
@@ -1913,7 +1929,7 @@ void test_live_startup_bias_and_auto_lag_no_collision() {
 }
 
 void test_genx320_scaled_thresholds() {
-    std::cout << "[34/39] Test przeskalowanych progów GenX320 (320x320) w config.hpp i ImoPipeline... ";
+    std::cout << "[34/40] Test przeskalowanych progów GenX320 (320x320) w config.hpp i ImoPipeline... ";
     SensorConfig gx_json;
     std::string err;
     assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", gx_json, &err));
@@ -1959,7 +1975,7 @@ void test_genx320_scaled_thresholds() {
 }
 
 void test_thread_pool_parallel_stress() {
-    std::cout << "[35/39] Test PersistentThreadPool (1/2/3/4T, n_tasks<T, nested anti-deadlock)... ";
+    std::cout << "[35/40] Test PersistentThreadPool (1/2/3/4T, n_tasks<T, nested anti-deadlock)... ";
     const size_t counts[] = {0, 1, 2, 3, 4, 5, 9, 320, 4096};
     for (int nt : {1, 2, 3, 4}) {
         PersistentThreadPool pool(nt);
@@ -1997,7 +2013,7 @@ void test_thread_pool_parallel_stress() {
 
 // K1: regresja zawieszenia auto_lag_online=true powyżej 120 kev/s (test 200 kev/s i 1 Mev/s!)
 void test_live_auto_lag_high_rate_no_stall() {
-    std::cout << "[36/39] Test K1: auto_lag_online=true bez zawieszenia przy 200 kev/s i 1 Mev/s... ";
+    std::cout << "[36/40] Test K1: auto_lag_online=true bez zawieszenia przy 200 kev/s i 1 Mev/s... ";
     const double rates[] = {200000.0, 1000000.0};
     for (double rate : rates) {
         PipelineConfig cfg;
@@ -2116,7 +2132,7 @@ void test_live_auto_lag_high_rate_no_stall() {
 
 // W1 + W8: auto_lag_online/async z JSON + skalowanie gate_cover_dist_px i szumu Kalmana dla GenX320
 void test_json_auto_lag_online_and_genx320_scaling() {
-    std::cout << "[37/39] Test W1+W8: auto_lag_online z JSON, gate_cover_dist_px i skala Kalmana GenX320... ";
+    std::cout << "[37/40] Test W1+W8: auto_lag_online z JSON, gate_cover_dist_px i skala Kalmana GenX320... ";
     PipelineConfig gx;
     std::string err;
     assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", gx.sensor, &err));
@@ -2211,7 +2227,7 @@ void test_json_auto_lag_online_and_genx320_scaling() {
 
 // K3 + W4(timeout): telemetria PipelineHealth dla dziury IMU, braku IMU, nieposortowanej paczki, resetu zegara, przepełnienia i timeoutu biasu
 void test_live_health_telemetry_and_corrupted_inputs() {
-    std::cout << "[38/39] Test K3+W4: telemetria PipelineHealth (dziura IMU, odwrócona paczka, reset zegara, drop, timeout bias)... ";
+    std::cout << "[38/40] Test K3+W4: telemetria PipelineHealth (dziura IMU, odwrócona paczka, reset zegara, drop, timeout bias)... ";
     PipelineConfig cfg;
     std::string err;
     assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err));
@@ -2318,7 +2334,7 @@ void test_live_health_telemetry_and_corrupted_inputs() {
 
 // W2: wyzwalacz przyspieszenia kątowego (stały zakręt nie odpala retry) + nieblokujący Auto-Sync w tle (auto_lag_async=true)
 void test_live_auto_lag_async_and_alpha_retry_gate() {
-    std::cout << "[39/39] Test W2: bramka przyspieszenia kątowego retry + asynchroniczny Auto-Sync w tle... ";
+    std::cout << "[39/40] Test W2: bramka przyspieszenia kątowego retry + asynchroniczny Auto-Sync w tle... ";
     PipelineConfig cfg;
     std::string err;
     assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err));
@@ -2419,6 +2435,170 @@ void test_live_auto_lag_async_and_alpha_retry_gate() {
     std::cout << "const-turn ignored + async bg Auto-Sync d=" << (pipe.lag_s() * 1e3) << "ms (true +18ms) OK\n";
 }
 
+void test_four_sota_upgrades_glrt_benosman_svm_raykf() {
+    std::cout << "[40/40] Test 4 ulepszeń SOTA (Skog GLRT 3D + Benosman OLS/R^2 + Yuan L2-SVM + Ray-Space KF)... ";
+
+    // 1. SOTA #1: Skog et al. (IEEE TBME 2010) 3D GLRT MV+ARE — odporny na bias g, wykrywa czysty przechył 3D
+    {
+        const size_t N = 1001;
+        std::vector<double> ts(N);
+        std::vector<Vec3> w(N, Vec3{0.0, 0.0, 0.0});
+        std::vector<Vec3> acc_bias(N, Vec3{0.05, -0.04, 9.93});
+        std::vector<Vec3> acc_tilt(N);
+        for (size_t i = 0; i < N; ++i) {
+            ts[i] = 2.0 * static_cast<double>(i) / static_cast<double>(N - 1);
+            double th = (6.0 * M_PI / 180.0) * std::sin(2.0 * M_PI * 2.5 * ts[i]);
+            acc_tilt[i] = Vec3{9.81 * std::sin(th), 0.0, 9.81 * std::cos(th)};
+        }
+        assert(imu_is_stationary(ts.data(), w.data(), acc_bias.data(), N, 1.0) == true);
+        assert(imu_is_stationary(ts.data(), w.data(), acc_tilt.data(), N, 1.0) == false);
+    }
+
+    // 2. SOTA #2: Benosman et al. (IEEE TNNLS 2014) dokładne dopasowanie płaszczyzny 3x3 OLS + bezpierwiastkowe R^2
+    {
+        const int Ws = 80, Hs = 60;
+        std::vector<float> T_buf(static_cast<size_t>(Ws) * Hs);
+        std::vector<uint8_t> valid_buf(static_cast<size_t>(Ws) * Hs, 1);
+        for (int y = 0; y < Hs; ++y) {
+            for (int x = 0; x < Ws; ++x) {
+                T_buf[static_cast<size_t>(y) * Ws + x] = 0.06f * x - 0.08f * y + 1.0f;
+            }
+        }
+        const size_t c_idx = static_cast<size_t>(30) * Ws + 40;
+        double nx = 0.0, ny = 0.0, gn = 0.0;
+        bool ok = detail::eval_normal_flow_at(T_buf.data(), valid_buf.data(), c_idx, Ws, true, 0.99f, true, 0.5f, 0.01f, nx, ny, gn);
+        assert(ok);
+        assert(std::abs(nx - 0.6) < 1e-4);
+        assert(std::abs(ny - (-0.8)) < 1e-4);
+        assert(std::abs(gn - 0.10) < 1e-4);
+
+        // Zakrzywione siodło w punkcie (40,30): t = 0.1*(dx^2 - dy^2) -> px=py=0, R^2=0 -> odrzucone!
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                T_buf[static_cast<size_t>(30 + dy) * Ws + (40 + dx)] = 0.1f * (dx * dx - dy * dy);
+            }
+        }
+        bool ok_saddle = detail::eval_normal_flow_at(T_buf.data(), valid_buf.data(), c_idx, Ws, true, 0.80f, true, 0.5f, 0.01f, nx, ny, gn);
+        assert(!ok_saddle);
+    }
+
+    // 3. SOTA #3: Yuan et al. (ICCV 2025) Primal L2-SVM 3x3 Newton dla FOE (+Z i -Y)
+    {
+        CameraIntrinsics intr;
+        intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
+        const Vec3 dirs[2] = {Vec3{0.0, 0.0, 1.0}, Vec3{0.0, -1.0, 0.0}};
+        const double speeds[2] = {0.8, 0.5};
+        for (int di = 0; di < 2; ++di) {
+            const Vec3 v_true = dirs[di];
+            const Vec3 v_cam = v_true * speeds[di];
+            std::vector<float> xs, ys;
+            std::vector<double> te;
+            double tc = 1.0, wlen = 0.040;
+            for (int iu = 0; iu < 16; ++iu) {
+                double u0 = 30.0 + iu * (580.0 / 15.0);
+                for (int iv = 0; iv < 12; ++iv) {
+                    double v0 = 30.0 + iv * (420.0 / 11.0);
+                    double xn = (u0 - intr.cx) / intr.fx;
+                    double yn = (v0 - intr.cy) / intr.fy;
+                    double vx_px = intr.fx * (-v_cam.x + xn * v_cam.z);
+                    double vy_px = intr.fy * (-v_cam.y + yn * v_cam.z);
+                    bool horiz = ((iu + iv) % 2 == 0);
+                    for (int k = 0; k < 24; ++k) {
+                        double dt = -wlen * 0.5 + wlen * k / 23.0;
+                        double uc = u0 + vx_px * dt;
+                        double vc = v0 + vy_px * dt;
+                        for (int io = 0; io < 15; ++io) {
+                            double off = -14.0 + 2.0 * io;
+                            double u = horiz ? (uc + off) : uc;
+                            double v = horiz ? vc : (vc + off);
+                            if (u >= 2 && u < 638 && v >= 2 && v < 478) {
+                                xs.push_back(static_cast<float>(u));
+                                ys.push_back(static_cast<float>(v));
+                                te.push_back(tc + dt);
+                            }
+                        }
+                    }
+                }
+            }
+            FoeEstParams fp;
+            fp.use_benosman_plane = true;
+            fp.use_max_margin_svm = true;
+            FoeEstimate est = estimate_foe_normal_flow(xs.data(), ys.data(), te.data(), xs.size(), tc, intr, wlen, fp);
+            assert(est.valid);
+            double ang = std::acos(std::clamp(est.v_dir.dot(v_true), -1.0, 1.0)) * 180.0 / M_PI;
+            assert(ang < 1.5);
+        }
+    }
+
+    // 4. SOTA #4: Ray-Space 6D Kalman (niezmienniczość na skalę 0.5x ogniskowej/rozdzielczości + Jacobian roll 90°)
+    {
+        CameraIntrinsics intr_vga;
+        intr_vga.fx = 556.0; intr_vga.fy = 556.0; intr_vga.cx = 320.0; intr_vga.cy = 240.0;
+        CameraIntrinsics intr_half;
+        intr_half.fx = 278.0; intr_half.fy = 278.0; intr_half.cx = 160.0; intr_half.cy = 120.0;
+
+        TrackerParams tp;
+        tp.min_hits = 2;
+        tp.max_age = 3;
+        tp.instant_confirm_events = 5000;
+        DvsSortTracker tr_vga(tp), tr_half(tp);
+
+        for (int k = 0; k < 6; ++k) {
+            double t = k * 0.04;
+            double cx_v = 200.0 + 140.0 * t;
+            double cy_v = 180.0 - 60.0 * t;
+            double w_v = 40.0, h_v = 32.0;
+            std::vector<ClusterDetection> dv = {ClusterDetection{1, cx_v, cy_v, cx_v - w_v * 0.5, cy_v - h_v * 0.5, w_v, h_v, 600, false, false}};
+            std::vector<ClusterDetection> dh = {ClusterDetection{1, 0.5 * cx_v, 0.5 * cy_v, 0.5 * (cx_v - w_v * 0.5), 0.5 * (cy_v - h_v * 0.5), 0.5 * w_v, 0.5 * h_v, 600, false, false}};
+            auto rv = tr_vga.step(dv, t, &intr_vga);
+            auto rh = tr_half.step(dh, t, &intr_half);
+            assert(rv.confirmed_cids == rh.confirmed_cids);
+            if (k == 0) {
+                assert(rv.tracks.empty() && rh.tracks.empty());
+                continue;
+            }
+            const auto& tv = rv.tracks[0];
+            const auto& th = rh.tracks[0];
+            assert(tv.id == th.id);
+            assert(std::abs(tv.xn - th.xn) < 1e-12);
+            assert(std::abs(tv.yn - th.yn) < 1e-12);
+            assert(std::abs(tv.vxn - th.vxn) < 1e-12);
+            assert(std::abs(tv.vyn - th.vyn) < 1e-12);
+            assert(std::abs(tv.wn - th.wn) < 1e-12);
+            assert(std::abs(tv.hn - th.hn) < 1e-12);
+            assert(std::abs(tv.vx - 2.0 * th.vx) < 1e-9);
+            assert(std::abs(tv.vy - 2.0 * th.vy) < 1e-9);
+        }
+
+        // Jacobian prędkości przy czystym roll +90° (dR = Rz(+90°)): ruch +X przechodzi w +Y
+        TrackerParams tp_roll;
+        tp_roll.min_hits = 1;
+        tp_roll.max_age = 2;
+        tp_roll.max_dist_rad = 0.25;
+        DvsSortTracker tr_roll(tp_roll);
+        TrackStepResult last_r;
+        for (int k = 0; k < 5; ++k) {
+            double t = k * 0.04;
+            double cx = 260.0 + 200.0 * t;
+            last_r = tr_roll.step({ClusterDetection{1, cx, 240.0, cx - 15.0, 225.0, 30.0, 30.0, 500, false, false}}, t, &intr_vga);
+        }
+        assert(last_r.tracks.size() == 1);
+        double vx_before = last_r.tracks[0].vx;
+        assert(vx_before > 140.0 && std::abs(last_r.tracks[0].vy) < 1e-4);
+
+        const double dt = 0.04;
+        std::vector<double> cal_ts(401);
+        std::vector<Vec3> cal_w(401, Vec3{0.0, 0.0, -(M_PI * 0.5) / dt});
+        for (size_t i = 0; i < 401; ++i) cal_ts[i] = 0.4 * i / 400.0;
+        auto roll_r = tr_roll.step({}, 0.20, &intr_vga, cal_ts.data(), cal_w.data(), cal_ts.size(), 0.0);
+        assert(roll_r.tracks.size() == 1);
+        assert(std::abs(roll_r.tracks[0].vx) < 12.0);
+        assert(std::abs(roll_r.tracks[0].vy - vx_before) < 12.0);
+    }
+
+    std::cout << "GLRT(3D-tilt+bias) + Benosman(OLS/R^2) + Yuan(L2-SVM) + RayKF(0.5x-inv+roll-J) OK\n";
+}
+
 int main(int argc, char** argv) {
     std::cout << "============================================================\n";
     std::cout << "      TESTY JEDNOSTKOWE I WALIDACJA NUMERYCZNA C++ (EVIMO2) \n";
@@ -2463,9 +2643,10 @@ int main(int argc, char** argv) {
     test_json_auto_lag_online_and_genx320_scaling();
     test_live_health_telemetry_and_corrupted_inputs();
     test_live_auto_lag_async_and_alpha_retry_gate();
+    test_four_sota_upgrades_glrt_benosman_svm_raykf();
 
     std::cout << "============================================================\n";
-    std::cout << "     WSZYSTKIE 39 SEKCJI TESTOWYCH ZAKOŃCZONE SUKCESEM!     \n";
+    std::cout << "     WSZYSTKIE 40 SEKCJI TESTOWYCH ZAKOŃCZONE SUKCESEM!     \n";
     std::cout << "============================================================\n";
     return 0;
 }

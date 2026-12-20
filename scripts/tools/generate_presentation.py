@@ -371,10 +371,10 @@ def build_presentation() -> None:
 
     # 4 kafelki KPI na dole slajdu 1
     kpis = [
-        ("60,28% F1 / 42,18% fIoU", "MOVING 7 (adaptive 15–40 ms)\n97,1% F1 / 93,2% fIoU vs 1:1 Oracle", VIOLET),
-        ("11,6 – 12,8 ms (RPi 5)", "Fizyczne RPi 5 (4T, VGA 640×480)\n1,20× – 1,92× RT (do 6,88 Mev/s)", GREEN),
+        ("61,01% F1 / 43,29% fIoU", "MOVING 7 (adaptive 15–40 ms)\n98,6% F1 / 95,0% fIoU vs 1:1 Oracle", VIOLET),
+        ("11,6 – 12,8 ms (RPi 5)", "RPi 5 baza (4T, VGA: 1,20–1,92× RT)\nPC po L2-SVM+OLS: −19% (4,5–7,6 ms)", GREEN),
         ("100% ZERO GT & 0 dep.", "Wyłącznie DVS + IMU w runtime\nCzysty C++17 STL (GenX320 / RPi 5)", ACCENT_CYAN),
-        ("100,000% Parytetu", "1T == 2T == 4T == Python (0 różnic)\n39/39 C++17 + 37/37 Python", AMBER),
+        ("100,000% Parytetu", "1T == 2T == 4T == Python (0 różnic)\n40/40 C++17 + 41/41 Python", AMBER),
     ]
     for i, (big, sub, col) in enumerate(kpis):
         x = 0.85 + i * 2.98
@@ -500,14 +500,14 @@ def build_presentation() -> None:
             "15–60 ms\nGPU (RTX / Jetson)",
         ],
         [
-            "Normal Flow + Cheiralność / FOE\nFermüller IJCV '95, Ren ECCV '24, Hua arXiv '25",
-            "Znak przepływu normalnego (Z>0) / gęsty Normal Flow z sieci VecKM Flow (+ IMU w Hua arXiv:2507.14500)",
+            "Normal Flow + Cheiralność / FOE\nFermüller '95, Ren '24, Yuan ICCV '25, Hua '25",
+            "Znak Normal Flow (Z>0) / max-margin SVC (Yuan ICCV '25) i sieć VecKM Flow (+ IMU w Hua arXiv:2507.14500)",
             "Hua arXiv '25 (77,4% IoU EVIMO2v2) wymaga GPU (VecKM Flow) i jest offline (brak budżetu RT)",
             "Brak RT + GPU\n(Hua arXiv:2507.14500)",
         ],
         [
             "NASZ POTOK (DVS + IMU)\nM1 + M2 + M3 (ZERO GT)",
-            "SO(3) IMU + Auto-Sync + ON/OFF D_pol + ZUPT + Sobel/Hesjan + FOE S² + AdaptNF + DVS-SORT",
+            "SO(3) IMU + Auto-Sync + ON/OFF D_pol + GLRT ZUPT + Benosman OLS/R² + Yuan L2-SVM + AdaptNF + Ray-Space DVS-SORT",
             "Niższe surowe IoU (38,4% HUA-5) niż GPU VecKM; fundamentalna ślepa plama epipolarna bez głębi Z",
             "11,6–12,8 ms RPi 5\n5,5–7,0 ms x86 (4T)",
         ],
@@ -524,7 +524,7 @@ def build_presentation() -> None:
         s3, 0.70, 6.23, 11.9, 0.68,
         [
             ("Fuzja z 6-osiowym IMU (bez GT i bez sieci NN):", "eliminuje rotację w 0,5–2 ms (Auto-Sync MAP-CMax), daje bramkę Visual-Inertial ZUPT oraz kompensację ΔR dla FOE S² i trackera."),
-            ("Czas rzeczywisty zweryfikowany na fizycznym RPi 5:", "Dual-Trigger 15–40 ms + AdaptNF + M3→M2 → 60,28% F1 / 42,18% fIoU (97,1% / 93,2% 1:1 Oracle) w 11,6–12,8 ms na RPi 5 (1,20–1,92× RT; ~2 200× szybciej od EMSGC)."),
+            ("Czas rzeczywisty zweryfikowany na RPi 5 + 4 ulepszenia SOTA:", "Dual-Trigger 15–40 ms + Benosman OLS + Yuan L2-SVM + Ray-Space KF → 61,01% F1 / 43,29% fIoU (98,6% / 95,0% 1:1 Oracle), −10,48° błędu 3D FOE, 4,5–7,6 ms PC (RPi 5 baza: 11,6–12,8 ms, 1,20–1,92× RT)."),
         ],
         size=9.1, space_after=2.5,
     )
@@ -545,7 +545,7 @@ def build_presentation() -> None:
     strips = [
         ("Tor wspólny (0–4)", "Auto-Sync + LUT O(1) + Dual-Trigger 15–40 ms + SO(3)", SKY),
         ("Moduł I (5–8)", "ON/OFF IWE + Adapt. Blur + D_pol + CCL 4×4", AMBER),
-        ("Moduł II (9–13)", "ZUPT + SAE + Sobel/Hesjan + FOE S² + AdaptNF + JointSeg", GREEN),
+        ("Moduł II (9–13)", "GLRT ZUPT + SAE + Benosman OLS/R² + Yuan L2-SVM + AdaptNF + JointSeg", GREEN),
         ("Moduł III (14–16)", "Merge po M2 + Kalman 6D + Węgierski + Close/Fill + M3→M2", VIOLET),
     ]
     for i, (ttl, txt, col) in enumerate(strips):
@@ -621,7 +621,7 @@ def build_presentation() -> None:
     add_header_footer(
         s6, 6, "5. Moduł II — Filtr paralaksy translacyjnej (Bloki 9–13)",
         "Dlaczego samo SO(3) nie wystarcza? Dowód Oracle 3D i filtr FOE Normal Flow",
-        "Odrzucanie paralaksy bez głębi Z(u,v) i bez Vicona (Fermüller & Aloimonos IJCV '95; insp. Hua arXiv '25; autorskie Sobel/Hesjan, S² i AdaptNF)",
+        "Odrzucanie paralaksy bez głębi Z(u,v) i bez Vicona (Fermüller '95; Skog '10 GLRT; Benosman '14 OLS/R²; Yuan ICCV '25 L2-SVM; insp. Hua arXiv '25)",
     )
 
     add_picture_fit(
@@ -632,9 +632,9 @@ def build_presentation() -> None:
 
     # 4 kafelki opisujące Moduł II
     m2_cards = [
-        ("9. Visual-Inertial ZUPT", "Spoczynek IMU (|ω|<0,04, σ(|a|)<0,07) + nadpisanie wizualne (tCov≥0,72, bCov≥0,625): aktywne bocznie od v/Z≥0,25 s⁻¹ (0% FA na 7/7 ZUPT; luka dla czystego forward_Z).", SKY),
-        ("10–11. SAE + Sobel/Hesjan", "Znormalizowane SAE ON/OFF T=(t−t_c)/wlen (Benosman '14). Autorski filtr płaskości Sobel 3×3 + ‖H_T‖_F ≤ κ‖∇T‖ usuwa narożniki.", GREEN),
-        ("12. FOE S² + Cauchy-IRLS", "48 makrokafelków + 320 pkt Fibonacciego + Cauchy-IRLS (strefa martwa 0,25) + JointSeg Pass 2 (błąd FOE 62,5°→0,1°) + SLERP z IMU ΔR.", BLUE),
+        ("9. Visual-Inertial GLRT ZUPT", "Skog '10 3D GLRT MV+ARE (γ=2,5; bias-inv., wykrywa 3D przechył) + override v=const (0% FA na 7/7 ZUPT; aktywny bocznie ≥0,25 i forward_Z 0,60 s⁻¹!).", SKY),
+        ("10–11. SAE + Benosman OLS/R²", "Znormalizowane SAE ON/OFF T=(t−t_c)/wlen + dokładny OLS 3×3 i bezpierwiastkowy test planarności R² ≥ 0,80/0,65 (Benosman TNNLS '14).", GREEN),
+        ("12. FOE: Yuan L2-SVM + S²", "48 makrokafelków + Primal L2-SVM 3×3 Newton (Yuan ICCV '25, ~60× mniej FLOP, −10,5° błędu 3D, −55% jittera) + Cauchy-IRLS + JointSeg + SLERP ΔR.", BLUE),
         ("13. AdaptNF + Strefa FOE", "Progi τ_dot, τ_viol wyznaczane z rozkładu tła okna (μ, σ, p_bg; n_ind=W/8) + waga wiarygodności cos(Δφ) wyciszająca okolice FOE.", VIOLET),
     ]
     for i, (ttl, body, col) in enumerate(m2_cards):
@@ -666,13 +666,13 @@ def build_presentation() -> None:
     )
     add_card(
         s7, 6.81, 1.24, 6.02, 2.70,
-        "Blok 15: 6-stanowy Kalman + IMU-CMC + Węgierski O(M³)",
+        "Blok 15: Ray-Space Kalman 6D + SO(3) IMU-CMC + Węgierski O(M³)",
         [
-            ("Czas ciągły Δt (uwaga #8):", "stan [cx, vx, cy, vy, w, h] z rzeczywistym Δt ∈ [15..40 ms] w F(Δt), Q(Δt); brak dw/dt, dh/dt przeciw „oddychaniu” ramek DVS."),
-            ("IMU-CMC + Centroid ev.:", "przed asocjacją obracamy promień centroidu macierzą ΔR z IMU; centroid ważony zdarzeniami nie skacze na szumie."),
-            ("Forma Josepha + Węgierski:", "gwarancja dodatniej określoności P; koszt 0,7(1−IoU) + 0,3·d/48 (czysty C++17, zero SciPy)."),
+            ("Przestrzeń promieni z=1 [rad, rad/s]:", "stan [x_n, v_xn, y_n, v_yn, w_n, h_n] z realnym Δt (niezmienniczy na rozdzielczość/ogniskową VGA ↔ GenX320 z błędem <10⁻¹²); brak dw_n/dt, dh_n/dt."),
+            ("Natywne SO(3) IMU-CMC + Jacobian:", "macierz ΔR obraca promień pozycji ORAZ wektor prędkości dokładnym Jacobianem rzutowym (poprawny nawet przy roll 90°)."),
+            ("Forma Josepha + Węgierski:", "gwarancja dodatniej określoności P; koszt kątowy 0,7(1−IoU) + 0,3·d_rad/max_d_rad (czysty C++17, zero SciPy)."),
         ],
-        accent=BLUE, bg=SOFT_BLUE, title_size=11.0, body_size=9.5,
+        accent=BLUE, bg=SOFT_BLUE, title_size=10.6, body_size=9.2,
     )
     add_card(
         s7, 0.50, 4.14, 6.02, 2.80,
@@ -710,12 +710,12 @@ def build_presentation() -> None:
         ["MOV-7", "Ref A — Brak kompensacji (R = I, 40 ms)", "25,08", "72,40", "16,83", "45,18", "24,20"],
         ["MOV-7", "Ref B — SO(3) + pik IWE (pomysł prom.)", "13,34", "56,44", "7,75", "70,83", "13,09"],
         ["MOV-7", "Moduł I — SO(3) IMU + Auto-Sync (40 ms)", "31,75", "68,80", "23,07", "27,42", "27,70"],
-        ["MOV-7", "Moduł I + II — FOE S² + AdaptNF (40 ms, bez M3)", "45,97", "57,79", "42,16", "8,45", "31,78"],
-        ["MOV-7", "Moduł I + II Oracle — GT FOE (40 ms, bez M3)", "46,81", "63,01", "40,07", "9,85", "34,22"],
-        ["MOV-7", "Pełny M1+M2+M3 — fixed 40 ms (ZERO GT)", "50,66", "71,63", "42,90", "10,11", "37,45"],
-        ["MOV-7", "Pełny M1+M2+M3 — adaptive 15–40 ms (ZERO GT)", "60,28", "72,29", "56,49", "5,99", "42,18"],
-        ["MOV-7", "1:1 Górna gr.: Pełny Adapt + Oracle GT FOE", "62,10", "75,13", "57,09", "6,01", "45,24"],
-        ["ALL-10", "Pełny M1+M2+M3 — adaptive 15–40 ms (ZERO GT)", "66,81", "76,51", "63,23", "13,23", "52,38"],
+        ["MOV-7", "Moduł I + II — FOE S² + AdaptNF (40 ms, bez M3)", "44,63", "57,36", "40,18", "8,63", "32,48"],
+        ["MOV-7", "Moduł I + II Oracle — GT FOE (40 ms, bez M3)", "43,26", "66,51", "35,12", "13,00", "33,29"],
+        ["MOV-7", "Pełny M1+M2+M3 — fixed 40 ms (ZERO GT)", "49,52", "71,55", "41,17", "10,24", "38,98"],
+        ["MOV-7", "Pełny M1+M2+M3 — adaptive 15–40 ms (ZERO GT)", "61,01", "73,26", "56,33", "5,99", "43,29"],
+        ["MOV-7", "1:1 Górna gr.: Pełny Adapt + Oracle GT FOE", "61,84", "75,09", "56,29", "6,01", "45,58"],
+        ["ALL-10", "Pełny M1+M2+M3 — adaptive 15–40 ms (ZERO GT)", "67,79", "78,06", "63,26", "13,24", "53,74"],
         ["ALL-10", "1:1 Górna gr.: Pełny Adapt + Oracle GT FOE", "68,56", "79,36", "63,80", "13,25", "55,10"],
     ]
     add_styled_table(
@@ -739,7 +739,7 @@ def build_presentation() -> None:
         s8, 8.90, 3.06, 3.93, 1.88,
         "2. Uczciwe porównanie 1:1 z Oracle GT",
         [
-            ("vs 1:1 Full Adapt Oracle:", "nasz potok ZERO GT (60,28% F1, 42,18% fIoU) osiąga 97,1% F1 i 93,2% fIoU wyroczni z Viconem (62,10% / 45,24%) przy identycznym FPR!"),
+            ("vs 1:1 Full Adapt Oracle:", "nasz potok ZERO GT (61,01% F1, 43,29% fIoU) osiąga 98,6% F1 i 95,0% fIoU wyroczni z Viconem (61,84% / 45,58%) przy identycznym FPR oraz −10,48° błędu 3D FOE!"),
             ("Osobny wkład M3 + Adapt:", "surowy M1+M2 Oracle 40 ms bez M3 daje 46,81% F1 / 34,22% fIoU."),
         ],
         accent=VIOLET, bg=SOFT_VIOLET, title_size=10.2, body_size=8.5, space_after=2.0,
@@ -770,7 +770,7 @@ def build_presentation() -> None:
     perf_cards = [
         ("Fuzja L1/LPDDR4X + SIMD (C++17 STL)", "In-place double_box_blur w L1D (30–41 KB/rdzeń, −3,5× ruchu RAM) • maska cell_mask 38 KB bez mapy D • LUT 16 B • NormalFlowCache • warp() bez Mat3.", BLUE),
         ("4-rdzeniowa pula PersistentThreadPool (RPi 5!)", "Równoległe undist/warp/M1/M2 (0 OpenMP/TBB). Fizyczne RPi 5 (4T, pełne VGA): 11,57–12,79 ms (1,20–1,92× RT, do 6,88 Mev/s, 56°C, throttled=0x0).", GREEN),
-        ("100,000000% parytetu i rygor testowy", "0 różnic (1T == 2T == 4T == Python; 69,21 mln zdarzeń na RPi 5) • 39/39 sekcji C++17 + 37/37 Python (live K1/W1/K3/W2/W8, GenX320) • ASan+UBSan.", VIOLET),
+        ("100,000000% parytetu i rygor testowy", "0 różnic (1T == 2T == 4T == Python; 69,21 mln zdarzeń na RPi 5) • 40/40 sekcji C++17 + 41/41 Python (4 ulepszenia SOTA + live K1–W8) • ASan+UBSan.", VIOLET),
     ]
     for i, (ttl, body, col) in enumerate(perf_cards):
         x = 0.50 + i * 4.18
@@ -1134,11 +1134,11 @@ def build_presentation() -> None:
     ho_headers = ["Grupa (pełna dł.)", "Wariant", "Std F1", "FPR", "ev-fIoU", "AllMov F1", "px-mIoU"]
     ho_rows = [
         ["MOV-5 Hold-Out", "Ref A (R=I) / Moduł I", "14,0 / 20,9%", "42,3 / 21,2%", "26,4 / 33,0%", "15,7 / 20,6%", "11,2 / 14,1%"],
-        ["MOV-5 Hold-Out", "M1+M2+M3 Adapt (ZERO GT)", "43,2%", "3,5%", "45,8%", "40,8%", "29,4%"],
-        ["MOV-5 Hold-Out", "1:1 Full Adapt + Oracle GT FOE", "43,4%", "3,0%", "44,5%", "40,2%", "29,0%"],
-        ["ALL-9 Hold-Out", "M1+M2+M3 Adapt (ZERO GT)", "49,1%", "8,0%", "56,1%", "49,4%", "32,3%"],
-        ["ALL-9 Hold-Out", "Adapt (100% ZERO-GT cal)", "49,2%", "8,0%", "56,4%", "49,7%", "32,6%"],
-        ["ALL-9 Hold-Out", "1:1 Full Adapt + Oracle GT FOE", "49,4%", "7,7%", "55,3%", "50,2%", "32,0%"],
+        ["MOV-5 Hold-Out", "M1+M2+M3 Adapt (ZERO GT)", "42,6%", "3,6%", "45,7%", "40,3%", "29,3%"],
+        ["MOV-5 Hold-Out", "1:1 Full Adapt + Oracle GT FOE", "44,0%", "3,3%", "45,7%", "40,8%", "29,7%"],
+        ["ALL-9 Hold-Out", "M1+M2+M3 Adapt (ZERO GT)", "49,0%", "8,0%", "56,6%", "46,0%", "32,6%"],
+        ["ALL-9 Hold-Out", "Adapt (100% ZERO-GT cal)", "49,0%", "8,0%", "56,3%", "45,9%", "32,5%"],
+        ["ALL-9 Hold-Out", "1:1 Full Adapt + Oracle GT FOE", "49,6%", "7,9%", "56,0%", "50,5%", "32,4%"],
     ]
     add_styled_table(
         s17_ho, 0.50, 4.46, 7.58, 2.50,
@@ -1154,11 +1154,11 @@ def build_presentation() -> None:
         "Wnioski z Blind Hold-Out (zero przeuczenia)",
         [
             ("Parytet 1:1 z górną granicą Vicona (9/9 scen):",
-             "MOV-5: 99,5% F1 (43,2% vs 43,4%), +1,3 pp fIoU (45,8% vs 44,5%), +0,4 pp px-mIoU (29,4% vs 29,0%); FPR 12× niżej niż Ref A. 100% ZERO-GT cal: +0,1..+0,3 pp."),
-            ("Audyt P=0, AllMov i przypadek scene14_00:",
-             "AllMov F1=49,4% (brak inflacji); MOV-5 EmpFPR=4,2% (40,7% 0-FA na 13_03). Niskie F1 na 14_00 (1,0% vs 1:1 Oracle 1,7%) wynika z P=0,08% (1:1300) przy FPR=2,4%."),
-            ("C++17 2T & Visual-Inertial ZUPT:",
-             "6,3–8,0 ms/okno (2,0–5,0× RT), 0 różnic 1T==2T, 0,0% fałszywych nadpisań ZUPT na STAT-4."),
+             "ALL-9: +0,6 pp fIoU (56,6% vs 56,0%), +0,2 pp px-mIoU (32,6% vs 32,4%), 98,7% F1; MOV-5: 100% fIoU Oracle (45,7%), FPR 12× niżej niż Ref A."),
+            ("Audyt P=0, GLRT ZUPT i przypadek scene14_00:",
+             "STAT-4 GLRT fIoU +1,1 pp (70,1%) przy 0,0% FA ZUPT. Niskie F1 na 14_00 (0,9% vs Oracle 1,7%) z P=0,08% (1:1300) przy FPR=3,1%."),
+            ("C++17 2T przyspieszył o 15–26% na 9/9 scen:",
+             "5,04–6,41 ms/okno (2,53–6,13× RT), 0 różnic 1T==2T na wszystkich 9 sekwencjach hold-out."),
         ],
         accent=GREEN, bg=SOFT_GREEN, title_size=9.8, body_size=7.9, space_after=3.0,
     )
@@ -1228,10 +1228,10 @@ def build_presentation() -> None:
     add_bullets(
         s13, 1.10, 2.55, 5.15, 2.85,
         [
-            ("Pełny autonomiczny potok M1+M2+M3 (DEV-10, ZERO GT):", "MOV-7 F1 = 60,28%, fIoU = 42,18%, FPR = 5,99% (ALL-10: F1 = 66,81%, fIoU = 52,38%) — 97,1% F1 / 93,2% fIoU vs 1:1 Oracle GT."),
-            ("Ślepy Blind Hold-Out (9 nietkniętych sekwencji, pełna dł.):", "MOV-5 fIoU = 45,8% (vs 44,5% 1:1 Oracle), ALL-9 fIoU = 56,1%, px-mIoU = 32,3%, 0 różnic bitowych."),
+            ("Pełny autonomiczny potok M1+M2+M3 (DEV-10, 4 ulepszenia SOTA):", "MOV-7 F1 = 61,01%, fIoU = 43,29%, FPR = 5,99% (ALL-10: F1 = 67,79%, fIoU = 53,74%), −10,48° 3D FOE — 98,6% F1 / 95,0% fIoU vs 1:1 Oracle GT."),
+            ("Ślepy Blind Hold-Out (9 nietkniętych sekwencji, pełna dł.):", "ALL-9 fIoU = 56,6% (vs 56,0% Oracle), px-mIoU = 32,6%, MOV-5 fIoU = 45,7% (100% Oracle), C++17 2T: 5,04–6,41 ms (−15..−26%), 0 różnic."),
             ("Bezpośredni benchmark SOTA (100 okien EVIMO2v2):", "F1 = 59,4% (vs 40,4% EMSGC unsup / 26,0% VCMax), FPR = 7,4%, ~2 200× szybciej od EMSGC (12,8 ms vs 28,2 s)."),
-            ("Fizyczne Raspberry Pi 5 (4T, C++17 STL, pełne VGA):", "11,57–12,79 ms/okno (1,20–1,92× RT, łącznie 1,44× RT, do 6,88 Mev/s), 882 okna / 69,2 mln zdarzeń, 56,0°C, throttled=0x0, 39/39 sekcji C++17 (ASan+UBSan), 1T==2T==4T."),
+            ("Fizyczne Raspberry Pi 5 (4T, C++17 STL, pełne VGA):", "Baza RPi 5: 11,57–12,79 ms (1,20–1,92× RT, 6,88 Mev/s, 56°C, throttled=0x0); po L2-SVM+OLS na PC −19% (re-test RPi 5); 40/40 C++17 + 41/41 Python."),
         ],
         size=9.4, color=LIGHT_TEXT, lead_color=WHITE, space_after=5.0,
     )

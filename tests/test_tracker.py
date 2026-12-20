@@ -221,3 +221,65 @@ def test_imu_cmc_independent_real_evimo2_iwe_correlation():
     assert ncc_dR > 0.25
     assert ncc_dR > 2.5 * ncc_I
     assert ncc_dR > 2.5 * ncc_dRT
+
+
+def test_ray_space_kalman_resolution_invariance_and_roll_jacobian():
+    """SOTA #4: Niezmienniczość 6D Kalmana w przestrzeni promieni na zmianę rozdzielczości/ogniskowej 0.5x + Jacobian roll."""
+    intr_vga = {"fx": 556.0, "fy": 556.0, "cx": 320.0, "cy": 240.0}
+    intr_half = {"fx": 278.0, "fy": 278.0, "cx": 160.0, "cy": 120.0}
+
+    # Identical physical 3D angular trajectory projected onto 640x480 vs 320x240 (0.5x focal & sensor scale)
+    tr_vga = DvsSortTracker(TrackerParams(min_hits=2, max_age=3, instant_confirm_events=5000))
+    tr_half = DvsSortTracker(TrackerParams(min_hits=2, max_age=3, instant_confirm_events=5000))
+
+    for k in range(6):
+        t = k * 0.04
+        cx_v = 200.0 + 140.0 * t
+        cy_v = 180.0 - 60.0 * t
+        w_v, h_v = 40.0, 32.0
+        d_v = [ClusterDetection(cid=1, cx=cx_v, cy=cy_v, x0=cx_v - w_v / 2, y0=cy_v - h_v / 2, w=w_v, h=h_v, n_events=600)]
+        d_h = [ClusterDetection(cid=1, cx=0.5 * cx_v, cy=0.5 * cy_v, x0=0.5 * (cx_v - w_v / 2), y0=0.5 * (cy_v - h_v / 2), w=0.5 * w_v, h=0.5 * h_v, n_events=600)]
+        rv = tr_vga.step(d_v, t_curr=t, intr=intr_vga)
+        rh = tr_half.step(d_h, t_curr=t, intr=intr_half)
+        assert rv["confirmed_cids"] == rh["confirmed_cids"]
+        if k == 0:
+            assert len(rv["tracks"]) == 0 and len(rh["tracks"]) == 0
+            continue
+        tv = rv["tracks"][0]
+        th = rh["tracks"][0]
+        assert tv.id == th.id
+        # Stan w przestrzeni promieni (xn, yn, vxn, vyn, wn, hn) musi być IDENTYCZNY co do dokładności maszynowej!
+        assert abs(tv.xn - th.xn) < 1e-12
+        assert abs(tv.yn - th.yn) < 1e-12
+        assert abs(tv.vxn - th.vxn) < 1e-12
+        assert abs(tv.vyn - th.vyn) < 1e-12
+        assert abs(tv.wn - th.wn) < 1e-12
+        assert abs(tv.hn - th.hn) < 1e-12
+        # Prędkość rzutowana z powrotem na piksele skaluje się dokładnie o 0.5x!
+        assert abs(tv.vx - 2.0 * th.vx) < 1e-9
+        assert abs(tv.vy - 2.0 * th.vy) < 1e-9
+
+    # Test dokładnego Jacobianu prędkości przy obrocie roll o 90° wokół osi Z:
+    # Obiekt poruszający się w +X w klatce k po obrocie obrazu o +90° (dR = Rz(+90°)) musi poruszać się w +Y!
+    tr_roll = DvsSortTracker(TrackerParams(min_hits=1, max_age=2, max_dist_rad=0.2))
+    # Zbuduj ustaloną prędkość w +X (vx > 0, vy = 0)
+    for k in range(5):
+        t = k * 0.04
+        cx = 260.0 + 200.0 * t
+        tr_roll.step([ClusterDetection(cid=1, cx=cx, cy=240.0, x0=cx - 15, y0=225.0, w=30, h=30, n_events=500)], t_curr=t, intr=intr_vga)
+    vx_before = tr_roll._tracks[0].vxn
+    vy_before = tr_roll._tracks[0].vyn
+    assert vx_before > 0.25 and abs(vy_before) < 1e-6
+    # Zastosuj czysty obrót roll o +90° wokół osi Z przez cal_w = [0, 0, -pi/(2*dt)] (dR = R_wc(t1)^T R_wc(t0) = Rz(+90°))
+    dt = 0.04
+    cal_ts = np.linspace(0.0, 0.4, 401)
+    cal_w = np.zeros((len(cal_ts), 3), dtype=np.float64)
+    cal_w[:, 2] = -(np.pi / 2.0) / dt
+    # Predykcja bez nowego pomiaru sprawdza sam obrót wektora prędkości przez Jacobian!
+    dR = integrate_delta_rotation(0.16, 0.20, cal_ts, cal_w, 0.0)
+    assert abs(dR[1, 0] - 1.0) < 1e-3  # Rz(+90°): [1,0,0] -> [0,1,0]
+    tr_roll._tracks[0].predict(dt, tr_roll.params, dR=dR)
+    # Po Rz(+90°): dawny ruch w +X przeszedł w +Y (vyn > 0.25, |vxn| ≈ 0)!
+    assert abs(tr_roll._tracks[0].vxn) < 0.02
+    assert abs(tr_roll._tracks[0].vyn - vx_before) < 0.02
+

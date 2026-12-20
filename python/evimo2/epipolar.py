@@ -255,20 +255,30 @@ def imu_is_stationary(
     half_win_s: float = 0.10,
     w_thr: float = 0.04,
     acc_std_thr: float = 0.07,
+    glrt_gamma: float = 2.5,
 ) -> bool:
-    """Bramka stacjonarności ZUPT (Zero-Velocity Update) na podstawie surowych odczytów IMU (bez GT).
+    """Formalna bramka stacjonarności ZUPT oparta o statystykę GLRT (Skog et al., IEEE TBME 2010 — 3D MV + ARE).
 
-    Chroni autonomiczny estymator FOE przed złudzeniem „pociągu na stacji” (object hijacking),
-    gdy kamera spoczywa, a duży obiekt IMO wypełnia większość kadru (np. scene15_05).
+    Wyznacza znormalizowaną, odporną na bias/skalę grawitacji statystykę testu ilorazu wiarygodności:
+        T_GLRT = (1/W) * sum_k ( ||a_k - a_bar||^2 / sigma_a^2 + ||w_k||^2 / sigma_w^2 ) < gamma
+    gdzie sigma_a = acc_std_thr (0.07 m/s^2), sigma_w = w_thr (0.04 rad/s), gamma = 2.5.
+    W przeciwieństwie do prostego progu na skalarne std(||a||), pełna wariancja 3D ||a_k - a_bar||^2
+    wykrywa również czyste przechyły (zmianę kierunku wektora grawitacji w układzie IMU).
+
     Uwaga: w połączeniu z `visual_motion_overrides_zupt` (hybrydowe Visual-Inertial ZUPT)
-    rozróżnia fizyczny spoczynek od translacji ze stałą prędkością (v = const, a ≈ g).
+    rozróżnia fizyczny spoczynek od translacji ze stałą prędkością (v = const, w ≈ 0, a ≈ g).
     """
     m = (imu_ts >= tc - half_win_s) & (imu_ts <= tc + half_win_s)
     if int(m.sum()) < 5:
         return False
-    w_mean = float(np.mean(np.linalg.norm(cal_w[m], axis=1)))
-    acc_std = float(np.std(np.linalg.norm(raw_acc[m], axis=1)))
-    return (w_mean < w_thr) and (acc_std < acc_std_thr)
+    wm = np.asarray(cal_w[m], dtype=np.float64)
+    am = np.asarray(raw_acc[m], dtype=np.float64)
+    a_bar = np.mean(am, axis=0)
+    da = am - a_bar
+    inv_sa2 = 1.0 / max(acc_std_thr * acc_std_thr, 1e-12)
+    inv_sw2 = 1.0 / max(w_thr * w_thr, 1e-12)
+    t_glrt = float(np.mean(np.sum(da * da, axis=1) * inv_sa2 + np.sum(wm * wm, axis=1) * inv_sw2))
+    return t_glrt < glrt_gamma
 
 
 def visual_motion_overrides_zupt(
@@ -391,6 +401,100 @@ def epipolar_direction(
     return np.array([u_dot / epi_norm, v_dot / epi_norm], dtype=np.float32), epi_norm
 
 
+def _solve_l2_svm_max_margin(
+    Q: np.ndarray,
+    weights: np.ndarray,
+    C: float = 20.0,
+    w_init: Optional[np.ndarray] = None,
+    max_newton: int = 12,
+) -> np.ndarray:
+    """Primal L2-SVM bez wyrazu wolnego (Yuan et al., ICCV 2025 — Positive Depth Constraint):
+        min_w  0.5 * ||w||^2 + C * sum_i alpha_i * max(0, 1 - q_i^T w)^2
+    Rozwiązywany dokładną metodą Newtona 3x3 z zamkniętą inwersją kofaktorową (0 zależności, 100% parytetu z C++17).
+    """
+    n = Q.shape[0]
+    w_sum = float(np.sum(weights))
+    if n == 0 or w_sum <= 1e-12:
+        return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    alpha = weights * (1.0 / w_sum)
+
+    if w_init is not None:
+        wx, wy, wz = float(w_init[0]), float(w_init[1]), float(w_init[2])
+    else:
+        w0 = np.sum(alpha[:, None] * Q, axis=0)
+        wn = math.sqrt(float(w0[0] * w0[0] + w0[1] * w0[1] + w0[2] * w0[2]))
+        if wn > 1e-9:
+            wx, wy, wz = float(w0[0]) / wn, float(w0[1]) / wn, float(w0[2]) / wn
+        else:
+            wx, wy, wz = 0.0, 0.0, 1.0
+
+    qx, qy, qz = Q[:, 0], Q[:, 1], Q[:, 2]
+    two_C = 2.0 * float(C)
+
+    for _ in range(max_newton):
+        margins = 1.0 - (qx * wx + qy * wy + qz * wz)
+        act = margins > 0.0
+        if not act.any():
+            break
+        qxa, qya, qza = qx[act], qy[act], qz[act]
+        aa = alpha[act]
+        ma = margins[act]
+        am = aa * ma
+
+        g0 = wx - two_C * float(np.sum(am * qxa))
+        g1 = wy - two_C * float(np.sum(am * qya))
+        g2 = wz - two_C * float(np.sum(am * qza))
+
+        h00 = 1.0 + two_C * float(np.sum(aa * qxa * qxa))
+        h01 = two_C * float(np.sum(aa * qxa * qya))
+        h02 = two_C * float(np.sum(aa * qxa * qza))
+        h11 = 1.0 + two_C * float(np.sum(aa * qya * qya))
+        h12 = two_C * float(np.sum(aa * qya * qza))
+        h22 = 1.0 + two_C * float(np.sum(aa * qza * qza))
+
+        c00 = h11 * h22 - h12 * h12
+        c01 = h02 * h12 - h01 * h22
+        c02 = h01 * h12 - h02 * h11
+        c11 = h00 * h22 - h02 * h02
+        c12 = h01 * h02 - h00 * h12
+        c22 = h00 * h11 - h01 * h01
+        det = h00 * c00 + h01 * c01 + h02 * c02
+        if det <= 1e-18:
+            break
+        inv_det = 1.0 / det
+        sx = -(c00 * g0 + c01 * g1 + c02 * g2) * inv_det
+        sy = -(c01 * g0 + c11 * g1 + c12 * g2) * inv_det
+        sz = -(c02 * g0 + c12 * g1 + c22 * g2) * inv_det
+
+        g_dot_s = g0 * sx + g1 * sy + g2 * sz
+        if g_dot_s >= -1e-12:
+            break
+        f0 = 0.5 * (wx * wx + wy * wy + wz * wz) + C * float(np.sum(aa * ma * ma))
+
+        step_t = 1.0
+        accepted = False
+        for _ls in range(8):
+            tx = wx + step_t * sx
+            ty = wy + step_t * sy
+            tz = wz + step_t * sz
+            mt = np.maximum(0.0, 1.0 - (qx * tx + qy * ty + qz * tz))
+            ft = 0.5 * (tx * tx + ty * ty + tz * tz) + C * float(np.sum(alpha * mt * mt))
+            if ft <= f0 + 1e-4 * step_t * g_dot_s:
+                wx, wy, wz = tx, ty, tz
+                accepted = True
+                break
+            step_t *= 0.5
+        if not accepted:
+            break
+        if math.sqrt((step_t * sx) ** 2 + (step_t * sy) ** 2 + (step_t * sz) ** 2) < 1e-7:
+            break
+
+    nrm = math.sqrt(wx * wx + wy * wy + wz * wz)
+    if nrm > 1e-12:
+        return np.array([wx / nrm, wy / nrm, wz / nrm], dtype=np.float64)
+    return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+
 def _extract_nf_samples(
     T: np.ndarray,
     valid: np.ndarray,
@@ -398,18 +502,53 @@ def _extract_nf_samples(
     min_grad_t: float,
     use_sobel_planarity: bool = True,
     max_curv_ratio: float = 0.5,
-) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    use_benosman_plane: bool = True,
+    min_plane_r2: float = 0.80,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """Ekstrahuje wektory jednostkowe przepływu normalnego z pojedynczej powierzchni czasu T_norm.
 
-    W trybie planarnym (`use_sobel_planarity=True`, autorska szybka aproksymacja dopasowania płaszczyzny, por. Benosman TNNLS 2014):
-      - wymaga pełnego sąsiedztwa 3x3 (eliminacja krawędzi okluzji przy pustych pikselach),
-      - wyznacza izotropowy gradient operatorem Sobela 3x3 (unormowanym przez 1/8),
-      - odrzuca punkty o dużej krzywiźnie (skrzyżowania krawędzi, punkty siodłowe, grzbiety)
-        bezwymiarowym kryterium normy Frobeniusa Hesjanu: ||H_T||_F <= max_curv_ratio * ||grad T||.
+    Domyślnie (`use_benosman_plane=True`, Benosman et al., IEEE TNNLS 2014):
+      - pełne wsparcie 3x3 (eliminacja krawędzi okluzji przy pustych pikselach),
+      - dokładne dopasowanie lokalnej płaszczyzny OLS t(dx,dy) = p_x*dx + p_y*dy + t_0 w formie zamkniętej,
+      - bezpierwiastkowy statystyczny test planarności R^2 = 6*(p_x^2 + p_y^2) / SST >= min_plane_r2.
+    Opcjonalnie zachowuje tryb legacy (`use_benosman_plane=False`): Sobel 3x3 + norma Hesjanu lub różnica centralna.
     """
     Hs, Ws = T.shape
     gy, gx = np.meshgrid(np.arange(4, Hs - 4, stride), np.arange(4, Ws - 4, stride), indexing="ij")
     gy, gx = gy.ravel(), gx.ravel()
+
+    if use_benosman_plane:
+        v_ok = (
+            valid[gy, gx]
+            & valid[gy - 1, gx - 1] & valid[gy - 1, gx] & valid[gy - 1, gx + 1]
+            & valid[gy, gx - 1]                         & valid[gy, gx + 1]
+            & valid[gy + 1, gx - 1] & valid[gy + 1, gx] & valid[gy + 1, gx + 1]
+        )
+        gy, gx = gy[v_ok], gx[v_ok]
+        if len(gx) == 0:
+            return None
+
+        t00 = T[gy - 1, gx - 1].astype(np.float64); t01 = T[gy - 1, gx].astype(np.float64); t02 = T[gy - 1, gx + 1].astype(np.float64)
+        t10 = T[gy, gx - 1].astype(np.float64);     t11 = T[gy, gx].astype(np.float64);     t12 = T[gy, gx + 1].astype(np.float64)
+        t20 = T[gy + 1, gx - 1].astype(np.float64); t21 = T[gy + 1, gx].astype(np.float64); t22 = T[gy + 1, gx + 1].astype(np.float64)
+
+        dTx = ((t02 + t12 + t22) - (t00 + t10 + t20)) * (1.0 / 6.0)
+        dTy = ((t20 + t21 + t22) - (t00 + t01 + t02)) * (1.0 / 6.0)
+        gn2 = dTx * dTx + dTy * dTy
+        keep = gn2 > (float(min_grad_t) * float(min_grad_t))
+        if min_plane_r2 > 0.0:
+            s1 = t00 + t01 + t02 + t10 + t11 + t12 + t20 + t21 + t22
+            s2 = t00 * t00 + t01 * t01 + t02 * t02 + t10 * t10 + t11 * t11 + t12 * t12 + t20 * t20 + t21 * t21 + t22 * t22
+            sst = np.maximum(s2 - (s1 * s1) * (1.0 / 9.0), 1e-12)
+            keep = keep & (6.0 * gn2 >= float(min_plane_r2) * sst)
+        if not keep.any():
+            return None
+        gnorm = np.sqrt(gn2[keep])
+        gx_f = (gx[keep].astype(np.float64) + 0.5) * 2.0
+        gy_f = (gy[keep].astype(np.float64) + 0.5) * 2.0
+        nx = (dTx[keep] / gnorm).astype(np.float64)
+        ny = (dTy[keep] / gnorm).astype(np.float64)
+        return gx_f, gy_f, nx, ny, gnorm.astype(np.float64)
 
     if not use_sobel_planarity:
         v_ok = (
@@ -491,6 +630,11 @@ def estimate_foe_normal_flow(
     exclude_grid: Optional[np.ndarray] = None,
     use_sobel_planarity: bool = True,
     max_curv_ratio: float = 0.5,
+    use_benosman_plane: bool = True,
+    min_plane_r2: float = 0.80,
+    use_max_margin_svm: bool = True,
+    svm_C: float = 20.0,
+    svm_max_newton: int = 12,
     v_prior: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Autonomiczna estymacja kierunku translacji kamery v_hat in S^2 (FOE) ze zdarzeń po SO(3).
@@ -556,6 +700,7 @@ def estimate_foe_normal_flow(
         ext = _extract_nf_samples(
             T, valid, stride=stride, min_grad_t=min_grad_t,
             use_sobel_planarity=use_sobel_planarity, max_curv_ratio=max_curv_ratio,
+            use_benosman_plane=use_benosman_plane, min_plane_r2=min_plane_r2,
         )
         if ext is not None:
             gxs.append(ext[0])
@@ -632,41 +777,69 @@ def estimate_foe_normal_flow(
             step *= 0.45
         return vb
 
-    # Przebieg 0: globalna siatka Fibonacciego 320 pkt (+ opcjonalny prior czasowy v_prior) + 3-etapowe dostrojenie styczne
-    scores0 = eval_cands(_SPHERE_CANDS, w_base)
-    best_i = int(np.argmax(scores0))
-    best_sc = float(scores0[best_i])
-    v_best = _SPHERE_CANDS[best_i].copy()
     vp_unit: Optional[np.ndarray] = None
     if v_prior is not None:
         vp_raw = np.asarray(v_prior, dtype=np.float64)
         vp_norm = float(np.linalg.norm(vp_raw))
         if vp_norm > 0.5:
             vp_unit = vp_raw / vp_norm
+
+    irls_done = 0
+    inv_scale = 1.0 / max(float(irls_scale), 1e-6)
+
+    if use_max_margin_svm:
+        # SOTA #3 (Yuan et al., ICCV 2025): Primal L2-SVM 3x3 Newton na warunku dodatniej głębokości q_i^T v > 0 + Cauchy-IRLS
+        q0 = -fx * nx
+        q1 = -fy * ny
+        q2 = fx * xn * nx + fy * yn * ny
+        qn = np.sqrt(q0 * q0 + q1 * q1 + q2 * q2)
+        qn = np.maximum(qn, 1e-12)
+        Q_unit = np.column_stack([q0 / qn, q1 / qn, q2 / qn])
+
+        v_best = _solve_l2_svm_max_margin(Q_unit, w_base, C=svm_C, w_init=None, max_newton=svm_max_newton)
+        for _ in range(max(int(irls_iters), 0)):
+            ud = fx * (-v_best[0] + xn * v_best[2])
+            vd = fy * (-v_best[1] + yn * v_best[2])
+            en = np.hypot(ud, vd) + 1e-9
+            dots = (ud / en) * nx + (vd / en) * ny
+
+            excess = np.maximum(0.0, -dots - irls_deadzone)
+            r_w = 1.0 / (1.0 + (excess * inv_scale) ** 2)
+            w_irls = w_base * r_w
+            v_new = _solve_l2_svm_max_margin(Q_unit, w_irls, C=svm_C, w_init=v_best, max_newton=svm_max_newton)
+            irls_done += 1
+            cos_chg = float(np.dot(v_best, v_new))
+            v_best = v_new
+            if cos_chg > 0.9999985:  # zbieżność < 0.1 deg
+                break
+    else:
+        # Tryb legacy: globalna siatka Fibonacciego 320 pkt (+ opcjonalny prior czasowy v_prior) + Cauchy-IRLS
+        scores0 = eval_cands(_SPHERE_CANDS, w_base)
+        best_i = int(np.argmax(scores0))
+        best_sc = float(scores0[best_i])
+        v_best = _SPHERE_CANDS[best_i].copy()
+        if vp_unit is not None:
             sc_p = float(eval_cands(vp_unit[None, :], w_base)[0])
             if sc_p > best_sc:
                 best_sc = sc_p
                 v_best = vp_unit.copy()
-    v_best = refine_tangent(v_best, w_base, 0.12, 3)
+        v_best = refine_tangent(v_best, w_base, 0.12, 3)
 
-    # Przebieg IRLS (autorska kompozycja z wagą Cauchy'ego i strefą martwą): tłumienie silnych outlierów cheiralności
-    irls_done = 0
-    inv_scale = 1.0 / max(float(irls_scale), 1e-6)
-    for _ in range(max(int(irls_iters), 0)):
-        ud = fx * (-v_best[0] + xn * v_best[2])
-        vd = fy * (-v_best[1] + yn * v_best[2])
-        en = np.hypot(ud, vd) + 1e-9
-        dots = (ud / en) * nx + (vd / en) * ny
+        for _ in range(max(int(irls_iters), 0)):
+            ud = fx * (-v_best[0] + xn * v_best[2])
+            vd = fy * (-v_best[1] + yn * v_best[2])
+            en = np.hypot(ud, vd) + 1e-9
+            dots = (ud / en) * nx + (vd / en) * ny
 
-        excess = np.maximum(0.0, -dots - irls_deadzone)
-        r_w = 1.0 / (1.0 + (excess * inv_scale) ** 2)
-        w_irls = w_base * r_w
-        v_new = refine_tangent(v_best, w_irls, 0.10, 3)
-        irls_done += 1
-        cos_chg = float(np.dot(v_best, v_new))
-        v_best = v_new
-        if cos_chg > 0.9999985:  # zbieżność < 0.1 deg
-            break
+            excess = np.maximum(0.0, -dots - irls_deadzone)
+            r_w = 1.0 / (1.0 + (excess * inv_scale) ** 2)
+            w_irls = w_base * r_w
+            v_new = refine_tangent(v_best, w_irls, 0.10, 3)
+            irls_done += 1
+            cos_chg = float(np.dot(v_best, v_new))
+            v_best = v_new
+            if cos_chg > 0.9999985:  # zbieżność < 0.1 deg
+                break
 
     # Ocena wiarygodności ZAWSZE na pierwotnych wagach kafelkowych w_base (brak sztucznego zawyżania)
     total_w = float(np.sum(w_base))
@@ -768,6 +941,8 @@ def _cluster_cheirality_accum(
     half_mask: Optional[np.ndarray] = None,
     use_sobel_planarity: bool = True,
     max_curv_ratio: float = 1.0,
+    use_benosman_plane: bool = True,
+    min_plane_r2: float = 0.65,
     sin_dfoe: float = 0.0,
     foe_margin_scale: float = 0.6,
     use_foe_zone: bool = False,
@@ -781,7 +956,42 @@ def _cluster_cheirality_accum(
     if hx1 <= hx0 + 1 or hy1 <= hy0 + 1:
         return 0.0, 0.0, 0.0, 0
 
-    if not use_sobel_planarity:
+    if use_benosman_plane:
+        sub_v = (
+            valid[hy0:hy1, hx0:hx1]
+            & valid[hy0 - 1 : hy1 - 1, hx0 - 1 : hx1 - 1]
+            & valid[hy0 - 1 : hy1 - 1, hx0:hx1]
+            & valid[hy0 - 1 : hy1 - 1, hx0 + 1 : hx1 + 1]
+            & valid[hy0:hy1, hx0 - 1 : hx1 - 1]
+            & valid[hy0:hy1, hx0 + 1 : hx1 + 1]
+            & valid[hy0 + 1 : hy1 + 1, hx0 - 1 : hx1 - 1]
+            & valid[hy0 + 1 : hy1 + 1, hx0:hx1]
+            & valid[hy0 + 1 : hy1 + 1, hx0 + 1 : hx1 + 1]
+        )
+        if half_mask is not None:
+            sub_v = sub_v & half_mask[hy0:hy1, hx0:hx1]
+        if not sub_v.any():
+            return 0.0, 0.0, 0.0, 0
+        t00 = T[hy0 - 1 : hy1 - 1, hx0 - 1 : hx1 - 1].astype(np.float64)
+        t01 = T[hy0 - 1 : hy1 - 1, hx0:hx1].astype(np.float64)
+        t02 = T[hy0 - 1 : hy1 - 1, hx0 + 1 : hx1 + 1].astype(np.float64)
+        t10 = T[hy0:hy1, hx0 - 1 : hx1 - 1].astype(np.float64)
+        t11 = T[hy0:hy1, hx0:hx1].astype(np.float64)
+        t12 = T[hy0:hy1, hx0 + 1 : hx1 + 1].astype(np.float64)
+        t20 = T[hy0 + 1 : hy1 + 1, hx0 - 1 : hx1 - 1].astype(np.float64)
+        t21 = T[hy0 + 1 : hy1 + 1, hx0:hx1].astype(np.float64)
+        t22 = T[hy0 + 1 : hy1 + 1, hx0 + 1 : hx1 + 1].astype(np.float64)
+        dTx = ((t02 + t12 + t22) - (t00 + t10 + t20)) * (1.0 / 6.0)
+        dTy = ((t20 + t21 + t22) - (t00 + t01 + t02)) * (1.0 / 6.0)
+        gn2 = dTx * dTx + dTy * dTy
+        m = sub_v & (gn2 > (float(min_grad_t) * float(min_grad_t)))
+        if min_plane_r2 > 0.0:
+            s1 = t00 + t01 + t02 + t10 + t11 + t12 + t20 + t21 + t22
+            s2 = t00 * t00 + t01 * t01 + t02 * t02 + t10 * t10 + t11 * t11 + t12 * t12 + t20 * t20 + t21 * t21 + t22 * t22
+            sst = np.maximum(s2 - (s1 * s1) * (1.0 / 9.0), 1e-12)
+            m = m & (6.0 * gn2 >= float(min_plane_r2) * sst)
+        gn = np.sqrt(np.maximum(gn2, 0.0))
+    elif not use_sobel_planarity:
         sub_v = (
             valid[hy0:hy1, hx0:hx1]
             & valid[hy0:hy1, hx0 - 1 : hx1 - 1]
@@ -917,6 +1127,8 @@ def filter_clusters_normal_flow(
     mask_dilate_cells: int = 1,
     use_sobel_planarity: bool = True,
     max_curv_ratio: float = 1.0,
+    use_benosman_plane: bool = True,
+    min_plane_r2: float = 0.65,
     track_priors: Optional[List[TrackPrior]] = None,
     gate_iou_threshold: float = 0.20,
     gate_radial_iou_threshold: float = 0.35,
@@ -990,6 +1202,7 @@ def filter_clusters_normal_flow(
                 Ts, vs, x0, x1, y0, y1, v_cam, intr,
                 min_grad_t=min_grad_t, half_mask=half_mask,
                 use_sobel_planarity=use_sobel_planarity, max_curv_ratio=max_curv_ratio,
+                use_benosman_plane=use_benosman_plane, min_plane_r2=min_plane_r2,
                 sin_dfoe=sin_dfoe, foe_margin_scale=foe_margin_scale, use_foe_zone=use_adapt,
             )
             sum_dot += sd

@@ -1,4 +1,4 @@
-// tracker.hpp: Module III — Lightweight DVS-SORT (6-state Event-Centroid Kalman + Hungarian + IMU-CMC)
+// tracker.hpp: Module III — Lightweight DVS-SORT (6-state Normalized Ray-Space Kalman + Hungarian + SO(3) Jacobian IMU-CMC)
 // Adaptacja: Bewley et al. (ICIP 2016, SORT) oraz Falanga, Kleber & Scaramuzza (Science Robotics 2020, śledzenie IMO z DVS+IMU).
 // Zero external dependencies (pure C++17 STL), 100% numerical parity with `python/evimo2/tracker.py`.
 #pragma once
@@ -30,14 +30,30 @@ struct ClusterDetection {
 };
 
 struct TrackerParams {
+    static constexpr double kRefFocalPx = 555.0;
+    static constexpr double kDefaultMaxDistRad = 48.0 / kRefFocalPx;
+
     int min_hits = 2;                   // Histereza narodzin (wycina 1-klatkowe migotania FP)
     int max_age = 3;                    // Maks. liczba kolejnych okien bez pomiaru przed usunięciem
     double iou_threshold = 0.15;        // Próg IoU dla bramki dopasowania
-    double max_dist_px = 48.0;          // Próg odległości centroidów [px] (ratuje szybkie cienkie krawędzie DVS)
+    double max_dist_px = 48.0;          // Opcjonalne nadpisanie progu w pikselach (domyślnie używane jest max_dist_rad!)
     int instant_confirm_events = 3500;  // Natychmiastowe potwierdzenie ogromnych klastrów IMO (<= 0 wyłącza)
     double max_dt_s = 0.25;             // Maks. przerwa między oknami przed resetem ścieżek
 
-    // Wariancje filtra Kalmana 6D w jednostkach [px^2] / [(px/s)^2] (domyślne dla VGA 640x480; skalowalne dla GenX320)
+    // Parametry fizyczne w znormalizowanej przestrzeni promieni (z=1, [rad, rad/s]) — z natury niezmiennicze na ogniskową i rozdzielczość!
+    double ref_focal_px = kRefFocalPx;
+    double max_dist_rad = kDefaultMaxDistRad;
+    double q_pos_rad2 = 4.0 / (kRefFocalPx * kRefFocalPx);
+    double q_vel_rad2 = 4000.0 / (kRefFocalPx * kRefFocalPx);
+    double q_sz_rad2 = 6.0 / (kRefFocalPx * kRefFocalPx);
+    double r_pos_rad2 = 9.0 / (kRefFocalPx * kRefFocalPx);
+    double r_sz_rad2 = 16.0 / (kRefFocalPx * kRefFocalPx);
+    double init_pos_var_rad2 = 16.0 / (kRefFocalPx * kRefFocalPx);
+    double init_vel_var_rad2 = 40000.0 / (kRefFocalPx * kRefFocalPx);
+    double init_sz_var_rad2 = 25.0 / (kRefFocalPx * kRefFocalPx);
+    double min_sz_rad = 4.0 / kRefFocalPx;
+
+    // Zachowane pola zgodności wstecznej w jednostkach pikselowych (dla testów / raportów konfiguracji)
     double q_pos = 4.0;
     double q_vel = 4000.0;
     double q_sz = 6.0;
@@ -47,7 +63,7 @@ struct TrackerParams {
     double init_vel_var = 40000.0;
     double init_sz_var = 25.0;
 
-    // Skaluje wszystkie wariancje szumu procesu/pomiaru oraz P0 kwadratem skali liniowej (np. s=0.5 -> s^2=0.25 dla GenX320)
+    // Skaluje pola pikselowe kwadratem skali liniowej (w przestrzeni promieni niezmienniczość jest już natywna!)
     void apply_pixel_scale(double linear_scale) {
         if (linear_scale <= 0.0 || std::abs(linear_scale - 1.0) < 1e-12) return;
         const double s2 = linear_scale * linear_scale;
@@ -77,6 +93,13 @@ struct TrackedObject {
     bool confirmed = false;
     int epipolar_hits = 0;
     int consec_rescues = 0;
+    // Natywny stan 6D w znormalizowanej przestrzeni promieni [rad, rad/s]
+    double xn = 0.0;
+    double yn = 0.0;
+    double vxn = 0.0;
+    double vyn = 0.0;
+    double wn = 0.0;
+    double hn = 0.0;
 };
 
 struct TrackStepResult {
@@ -288,19 +311,22 @@ public:
             has_dR = true;
         }
 
+        double fx = params_.ref_focal_px, fy = params_.ref_focal_px, cx0 = 0.0, cy0 = 0.0;
+        resolve_cam_intr(intr, fx, fy, cx0, cy0);
+
         priors.reserve(tracks_.size());
         for (const auto& tr : tracks_) {
             if (!is_confirmed(tr)) continue;
             KalmanTrack tr_p = tr;
-            tr_p.predict(raw_dt, has_dR ? &dR : nullptr, intr, params_);
+            tr_p.predict(raw_dt, has_dR ? &dR : nullptr, params_);
             TrackPrior tp;
             tp.track_id = tr_p.id;
-            tp.cx = tr_p.cx;
-            tp.cy = tr_p.cy;
-            tp.x0 = tr_p.cx - 0.5 * tr_p.w;
-            tp.y0 = tr_p.cy - 0.5 * tr_p.h;
-            tp.w = tr_p.w;
-            tp.h = tr_p.h;
+            tp.cx = fx * tr_p.xn + cx0;
+            tp.cy = fy * tr_p.yn + cy0;
+            tp.w = fx * tr_p.wn;
+            tp.h = fy * tr_p.hn;
+            tp.x0 = tp.cx - 0.5 * tp.w;
+            tp.y0 = tp.cy - 0.5 * tp.h;
             tp.hits = tr_p.hits;
             tp.epipolar_hits = tr_p.epipolar_hits;
             tp.consec_rescues = tr_p.consec_rescues;
@@ -317,6 +343,10 @@ public:
                          size_t n_imu = 0,
                          double lag_s = 0.0,
                          const Mat3* dR_override = nullptr) {
+        double fx = params_.ref_focal_px, fy = params_.ref_focal_px, cx0 = 0.0, cy0 = 0.0;
+        resolve_cam_intr(intr, fx, fy, cx0, cy0);
+        const double max_dist_rad = resolve_max_dist_rad(fx, fy);
+
         std::vector<ClusterDetection> dets = raw_dets;
         std::sort(dets.begin(), dets.end(), [](const ClusterDetection& a, const ClusterDetection& b) {
             return a.cid < b.cid;
@@ -343,12 +373,12 @@ public:
         has_last_t_ = true;
         last_t_ = t_curr;
 
-        // 1. Predykcja wszystkich istniejących ścieżek
+        // 1. Predykcja wszystkich istniejących ścieżek w przestrzeni promieni z natywnym SO(3) IMU-CMC
         for (auto& tr : tracks_) {
-            tr.predict(dt, has_dR ? &dR : nullptr, intr, params_);
+            tr.predict(dt, has_dR ? &dR : nullptr, params_);
         }
 
-        // 2. Macierz kosztu (hybrydowy IoU + odległość centroidów) i asocjacja węgierska
+        // 2. Macierz kosztu (hybrydowy IoU + kątowa odległość centroidów [rad]) i asocjacja węgierska
         int n_t = static_cast<int>(tracks_.size());
         int n_d = static_cast<int>(dets.size());
         std::vector<uint8_t> matched_d(n_d, 0);
@@ -357,19 +387,25 @@ public:
         if (n_t > 0 && n_d > 0) {
             std::vector<double> cost(static_cast<size_t>(n_t) * n_d, 1e3);
             std::vector<uint8_t> valid_pair(static_cast<size_t>(n_t) * n_d, 0);
-            double max_d = std::max(params_.max_dist_px, 1e-6);
+            const double max_d = std::max(max_dist_rad, 1e-9);
 
             for (int ti = 0; ti < n_t; ++ti) {
                 const auto& tr = tracks_[ti];
-                double tx0 = tr.cx - 0.5 * tr.w;
-                double ty0 = tr.cy - 0.5 * tr.h;
+                const double tx0 = tr.xn - 0.5 * tr.wn;
+                const double ty0 = tr.yn - 0.5 * tr.hn;
                 for (int di = 0; di < n_d; ++di) {
                     const auto& det = dets[di];
-                    double iou = compute_iou_xywh(tx0, ty0, tr.w, tr.h, det.x0, det.y0, det.w, det.h);
-                    double dist = std::hypot(tr.cx - det.cx, tr.cy - det.cy);
-                    if (iou >= params_.iou_threshold || dist <= params_.max_dist_px) {
+                    const double dxn = (det.cx - cx0) / fx;
+                    const double dyn = (det.cy - cy0) / fy;
+                    const double dx0 = (det.x0 - cx0) / fx;
+                    const double dy0 = (det.y0 - cy0) / fy;
+                    const double dw = det.w / fx;
+                    const double dh = det.h / fy;
+                    double iou = compute_iou_xywh(tx0, ty0, tr.wn, tr.hn, dx0, dy0, dw, dh);
+                    double dist_rad = std::hypot(tr.xn - dxn, tr.yn - dyn);
+                    if (iou >= params_.iou_threshold || dist_rad <= max_dist_rad) {
                         size_t idx = static_cast<size_t>(ti) * n_d + di;
-                        cost[idx] = 0.7 * (1.0 - iou) + 0.3 * std::min(dist / max_d, 1.0);
+                        cost[idx] = 0.7 * (1.0 - iou) + 0.3 * std::min(dist_rad / max_d, 1.0);
                         valid_pair[idx] = 1;
                     }
                 }
@@ -389,7 +425,7 @@ public:
         std::vector<int> confirmed_cids;
         for (const auto& pr : matches) {
             auto& tr = tracks_[pr.first];
-            tr.update(dets[pr.second], params_);
+            tr.update(dets[pr.second], fx, fy, cx0, cy0, params_);
             if (is_confirmed(tr)) {
                 confirmed_cids.push_back(dets[pr.second].cid);
             }
@@ -398,7 +434,7 @@ public:
         // 4. Nowe ścieżki dla niedopasowanych detekcji
         for (int di = 0; di < n_d; ++di) {
             if (matched_d[di]) continue;
-            KalmanTrack tr(next_id_++, dets[di], params_);
+            KalmanTrack tr(next_id_++, dets[di], fx, fy, cx0, cy0, params_);
             if (is_confirmed(tr)) {
                 confirmed_cids.push_back(dets[di].cid);
             }
@@ -424,15 +460,21 @@ public:
             TrackedObject obj;
             obj.id = tr.id;
             obj.matched_cid = tr.matched_cid;
-            obj.cx = tr.cx; obj.cy = tr.cy;
-            obj.vx = tr.vx; obj.vy = tr.vy;
-            obj.w = tr.w; obj.h = tr.h;
+            obj.cx = fx * tr.xn + cx0;
+            obj.cy = fy * tr.yn + cy0;
+            obj.vx = fx * tr.vxn;
+            obj.vy = fy * tr.vyn;
+            obj.w = fx * tr.wn;
+            obj.h = fy * tr.hn;
             obj.hits = tr.hits;
             obj.age = tr.age;
             obj.time_since_update = tr.time_since_update;
             obj.confirmed = true;
             obj.epipolar_hits = tr.epipolar_hits;
             obj.consec_rescues = tr.consec_rescues;
+            obj.xn = tr.xn; obj.yn = tr.yn;
+            obj.vxn = tr.vxn; obj.vyn = tr.vyn;
+            obj.wn = tr.wn; obj.hn = tr.hn;
             out.tracks.push_back(obj);
         }
         return out;
@@ -496,13 +538,36 @@ public:
     }
 
 private:
+    void resolve_cam_intr(const CameraIntrinsics* intr, double& fx, double& fy, double& cx0, double& cy0) const {
+        if (intr && intr->fx > 1e-6 && intr->fy > 1e-6) {
+            fx = intr->fx;
+            fy = intr->fy;
+            cx0 = intr->cx;
+            cy0 = intr->cy;
+        } else {
+            fx = params_.ref_focal_px;
+            fy = params_.ref_focal_px;
+            cx0 = 0.0;
+            cy0 = 0.0;
+        }
+    }
+
+    double resolve_max_dist_rad(double fx, double fy) const {
+        if (std::abs(params_.max_dist_px - 48.0) > 1e-9 &&
+            std::abs(params_.max_dist_rad - TrackerParams::kDefaultMaxDistRad) < 1e-12) {
+            return params_.max_dist_px / std::max(0.5 * (fx + fy), 1e-6);
+        }
+        return params_.max_dist_rad;
+    }
+
     struct KalmanTrack {
         int id = 0;
         int matched_cid = -1;
-        double cx = 0.0, vx = 0.0, px00 = 16.0, px01 = 0.0, px11 = 40000.0;
-        double cy = 0.0, vy = 0.0, py00 = 16.0, py01 = 0.0, py11 = 40000.0;
-        double w = 4.0, pw = 25.0;
-        double h = 4.0, ph = 25.0;
+        // Stan 6D w znormalizowanej przestrzeni promieni [xn, vxn, yn, vyn, wn, hn] [rad, rad/s]
+        double xn = 0.0, vxn = 0.0, px00 = 0.0, px01 = 0.0, px11 = 0.0;
+        double yn = 0.0, vyn = 0.0, py00 = 0.0, py01 = 0.0, py11 = 0.0;
+        double wn = 0.0, pw = 0.0;
+        double hn = 0.0, ph = 0.0;
         int age = 1;
         int hits = 1;
         int intrinsic_hits = 1;
@@ -511,39 +576,45 @@ private:
         int time_since_update = 0;
         int last_events = 0;
 
-        KalmanTrack(int track_id, const ClusterDetection& det, const TrackerParams& tp)
+        KalmanTrack(int track_id, const ClusterDetection& det,
+                    double fx, double fy, double cx0, double cy0, const TrackerParams& tp)
             : id(track_id), matched_cid(det.cid),
-              cx(det.cx), px00(tp.init_pos_var), px11(tp.init_vel_var),
-              cy(det.cy), py00(tp.init_pos_var), py11(tp.init_vel_var),
-              w(std::max(det.w, 4.0)), pw(tp.init_sz_var),
-              h(std::max(det.h, 4.0)), ph(tp.init_sz_var),
+              xn((det.cx - cx0) / fx), px00(tp.init_pos_var_rad2), px11(tp.init_vel_var_rad2),
+              yn((det.cy - cy0) / fy), py00(tp.init_pos_var_rad2), py11(tp.init_vel_var_rad2),
+              wn(std::max(det.w / fx, tp.min_sz_rad)), pw(tp.init_sz_var_rad2),
+              hn(std::max(det.h / fy, tp.min_sz_rad)), ph(tp.init_sz_var_rad2),
               intrinsic_hits(det.epipolar_rescued ? 0 : 1),
               epipolar_hits((!det.epipolar_rescued && det.epipolar_strong) ? 1 : 0),
               consec_rescues(det.epipolar_rescued ? 1 : 0),
               last_events(det.n_events) {}
 
-        void predict(double dt, const Mat3* dR, const CameraIntrinsics* intr, const TrackerParams& tp) {
-            if (dR && intr) {
-                double rx = (cx - intr->cx) / intr->fx;
-                double ry = (cy - intr->cy) / intr->fy;
-                Vec3 r2 = (*dR) * Vec3{rx, ry, 1.0};
+        void predict(double dt, const Mat3* dR, const TrackerParams& tp) {
+            if (dR) {
+                Vec3 r2 = (*dR) * Vec3{xn, yn, 1.0};
                 if (r2.z > 1e-3) {
-                    cx = intr->fx * (r2.x / r2.z) + intr->cx;
-                    cy = intr->fy * (r2.y / r2.z) + intr->cy;
+                    const double inv_z = 1.0 / r2.z;
+                    const double nx = r2.x * inv_z;
+                    const double ny = r2.y * inv_z;
+                    // Dokładny jakobian rzutowy obrotu prędkości kątowej w SO(3)
+                    const Vec3 dr = (*dR) * Vec3{vxn, vyn, 0.0};
+                    vxn = (dr.x - nx * dr.z) * inv_z;
+                    vyn = (dr.y - ny * dr.z) * inv_z;
+                    xn = nx;
+                    yn = ny;
                 }
             }
 
-            double dt_n = std::max(dt / 0.033, 0.25);
-            double q_pos = tp.q_pos * dt_n;
-            double q_vel = tp.q_vel * dt_n;
-            double q_sz = tp.q_sz * dt_n;
+            const double dt_n = std::max(dt / 0.033, 0.25);
+            const double q_pos = tp.q_pos_rad2 * dt_n;
+            const double q_vel = tp.q_vel_rad2 * dt_n;
+            const double q_sz = tp.q_sz_rad2 * dt_n;
 
-            cx += vx * dt;
+            xn += vxn * dt;
             px00 = px00 + 2.0 * dt * px01 + dt * dt * px11 + q_pos;
             px01 = px01 + dt * px11;
             px11 = px11 + q_vel;
 
-            cy += vy * dt;
+            yn += vyn * dt;
             py00 = py00 + 2.0 * dt * py01 + dt * dt * py11 + q_pos;
             py01 = py01 + dt * py11;
             py11 = py11 + q_vel;
@@ -556,16 +627,20 @@ private:
             matched_cid = -1;
         }
 
-        void update(const ClusterDetection& det, const TrackerParams& tp) {
-            const double r_pos = tp.r_pos;
-            const double r_sz = tp.r_sz;
+        void update(const ClusterDetection& det, double fx, double fy, double cx0, double cy0, const TrackerParams& tp) {
+            const double r_pos = tp.r_pos_rad2;
+            const double r_sz = tp.r_sz_rad2;
+            const double zx = (det.cx - cx0) / fx;
+            const double zy = (det.cy - cy0) / fy;
+            const double zw = std::max(det.w / fx, tp.min_sz_rad);
+            const double zh = std::max(det.h / fy, tp.min_sz_rad);
 
             double sx = px00 + r_pos;
             double kx0 = px00 / sx;
             double kx1 = px01 / sx;
-            double yx = det.cx - cx;
-            cx += kx0 * yx;
-            vx += kx1 * yx;
+            double yx = zx - xn;
+            xn += kx0 * yx;
+            vxn += kx1 * yx;
             double a00 = 1.0 - kx0, a10 = -kx1;
             double ap00 = a00 * px00;
             double ap01 = a00 * px01;
@@ -578,9 +653,9 @@ private:
             double sy = py00 + r_pos;
             double ky0 = py00 / sy;
             double ky1 = py01 / sy;
-            double yy = det.cy - cy;
-            cy += ky0 * yy;
-            vy += ky1 * yy;
+            double yy = zy - yn;
+            yn += ky0 * yy;
+            vyn += ky1 * yy;
             double b00 = 1.0 - ky0, b10 = -ky1;
             double bp00 = b00 * py00;
             double bp01 = b00 * py01;
@@ -592,12 +667,12 @@ private:
 
             double sw = pw + r_sz;
             double kw = pw / sw;
-            w = std::max(w + kw * (det.w - w), 4.0);
+            wn = std::max(wn + kw * (zw - wn), tp.min_sz_rad);
             pw = (1.0 - kw) * (1.0 - kw) * pw + kw * kw * r_sz;
 
             double sh = ph + r_sz;
             double kh = ph / sh;
-            h = std::max(h + kh * (det.h - h), 4.0);
+            hn = std::max(hn + kh * (zh - hn), tp.min_sz_rad);
             ph = (1.0 - kh) * (1.0 - kh) * ph + kh * kh * r_sz;
 
             hits += 1;

@@ -1,6 +1,7 @@
 // epipolar.hpp: Geometria epipolarna, autonomiczna estymacja FOE i filtracja Normal Flow Cheirality (Moduł II)
-// Fundament teoretyczny: Fermüller & Aloimonos (IJCV 1995), Benosman et al. (TNNLS 2014);
-// kontekst i inspiracja: Ren et al. (ECCV 2024), Hua, Yuan & Fermüller (arXiv:2507.14500, 2025) — ZERO zależności, ZERO GT!
+// Fundament teoretyczny: Fermüller & Aloimonos (IJCV 1995), Skog et al. (IEEE TBME 2010 — GLRT ZUPT),
+// Benosman et al. (IEEE TNNLS 2014 — lokalne dopasowanie płaszczyzny SAE), Yuan et al. (ICCV 2025 — max-margin Positive Depth L2-SVM);
+// kontekst i inspiracja: Ren et al. (ECCV 2024), Z. Hua, D. Yuan & C. Fermüller (arXiv:2507.14500, 2025) — ZERO zależności, ZERO GT!
 #pragma once
 
 #include <cmath>
@@ -42,11 +43,18 @@ struct FoeEstParams {
     double min_border_coverage = 0.35; // Min. pokrycie 24 zewnętrznych kafelków brzegowych (bramka obserwowalności translacji W3)
     double min_median_grad_t = 0.015;  // Min. mediana ||grad T_norm|| (odrzuca płaskie migotanie T≈0 bez przycinania okien 15 ms)
     double min_inlier_frac = 0.72;   // Min. udział zgodności cheiralnej (n . u_epi > 0)
-    int irls_iters = 2;              // Iteracje tłumienia outlierów Cauchy-IRLS ze strefą martwą (autorskie, insp. Hua arXiv:2507.14500; 0 = 1-pass)
+    int irls_iters = 2;              // Iteracje tłumienia outlierów Cauchy-IRLS ze strefą martwą (early-stop <0.1 deg; 0 = 1-pass)
     double irls_deadzone = 0.25;     // Strefa martwa chroniąca brzeg stożka cheiralności (c_i in [-0.25, 0])
     double irls_scale = 0.35;        // Skala wagi Cauchy'ego dla silnych naruszeń cheiralności (outliery IMO)
-    bool use_sobel_planarity = true; // Autorski filtr płaskości: Sobel 3x3 + norma Hesjanu (aproksymacja płaszczyzny, por. Benosman TNNLS 2014)
-    float max_curv_ratio = 0.5f;     // Max ||H_T||_F / ||grad T|| dla płaskich krawędzi tła (<= 0 wyłącza)
+    bool use_sobel_planarity = true; // Tryb legacy (gdy use_benosman_plane=false): Sobel 3x3 + norma Hesjanu
+    float max_curv_ratio = 0.5f;     // Max ||H_T||_F / ||grad T|| w trybie legacy (<= 0 wyłącza)
+    // SOTA #2: Benosman et al. (IEEE TNNLS 2014) dokładne dopasowanie płaszczyzny OLS 3x3 + test R^2
+    bool use_benosman_plane = true;  // True = zamknięty OLS 3x3 + bezpierwiastkowy test planarności R^2
+    float min_plane_r2 = 0.80f;      // Min. współczynnik determinacji R^2 płaszczyzny lokalnej dla tła FOE
+    // SOTA #3: Yuan et al. (ICCV 2025) Primal L2-SVM 3x3 Newton (maksymalny margines Positive Depth)
+    bool use_max_margin_svm = true;  // True = Primal L2-SVM 3x3 Newton + Cauchy-IRLS; False = legacy siatka Fibonacciego 320 pkt
+    double svm_C = 20.0;             // Parametr regularyzacji C dla znormalizowanych wag kafelkowych (sum alpha_i = 1)
+    int svm_max_newton = 12;         // Maks. liczba kroków Newtona 3x3 z przeszukiwaniem liniowym Armijo
 };
 
 // Zmierzony rozkład statystyczny przepływu normalnego tła w bieżącym oknie (do adaptacyjnych progów i strefy FOE)
@@ -276,8 +284,10 @@ struct NormalFlowFilterParams {
     int margin = 4;                      // Margines rozszerzenia bounding boxa klastra [px]
     bool use_cluster_mask = true;        // Dokładna maska komórek klastra zamiast prostokątnego bboxa (eliminuje tło z narożników)
     int mask_dilate_cells = 1;           // Dylatacja maski klastra w komórkach 4x4 (1 = margines 4 px, 8-sąsiedztwo)
-    bool use_sobel_planarity = true;     // Autorski filtr płaskości: Sobel 3x3 + norma Hesjanu (aproksymacja płaszczyzny, por. Benosman TNNLS 2014)
-    float max_curv_ratio = 1.0f;         // Max ||H_T||_F / ||grad T|| dla klastrów (odrzuca skrzyżowania/okluzje, zachowuje kontury IMO)
+    bool use_sobel_planarity = true;     // Tryb legacy (gdy use_benosman_plane=false): Sobel 3x3 + norma Hesjanu
+    float max_curv_ratio = 1.0f;         // Max ||H_T||_F / ||grad T|| w trybie legacy
+    bool use_benosman_plane = true;      // SOTA #2: dokładne dopasowanie płaszczyzny OLS 3x3 (Benosman TNNLS 2014) + R^2
+    float min_plane_r2 = 0.65f;          // Min. R^2 płaszczyzny wewnątrz klastrów IMO (wyższa gęstość na małych krawędziach)
     bool enabled = true;
 
     // Statystycznie adaptacyjne progi + strefa niepewności kątowej wokół FOE
@@ -345,7 +355,9 @@ struct PolarityTimeSurface {
     bool empty() const { return on.empty() && off.empty(); }
 };
 
-// Bramka stacjonarności ZUPT (Zero-Velocity Update) z surowych odczytów IMU (bez GT)
+// Formalna bramka stacjonarności ZUPT oparta o test GLRT (Skog et al., IEEE TBME 2010 — 3D MV + ARE).
+// Odporna na bias/skalę grawitacji, wykrywa 3D przechyły wektora a_k oraz energię obrotu ||w_k||^2:
+//   T_GLRT = (1/W) * sum_k ( ||a_k - a_bar||^2 / sigma_a^2 + ||w_k||^2 / sigma_w^2 ) < gamma
 inline bool imu_is_stationary(
     const double* imu_ts,
     const Vec3* cal_w,
@@ -354,7 +366,8 @@ inline bool imu_is_stationary(
     double tc,
     double half_win_s = 0.10,
     double w_thr = 0.04,
-    double acc_std_thr = 0.07
+    double acc_std_thr = 0.07,
+    double glrt_gamma = 2.5
 ) {
     if (n_imu < 5) return false;
     const double* it0 = std::lower_bound(imu_ts, imu_ts + n_imu, tc - half_win_s);
@@ -363,21 +376,26 @@ inline bool imu_is_stationary(
     size_t i1 = static_cast<size_t>(it1 - imu_ts);
     if (i1 <= i0 || (i1 - i0) < 5) return false;
 
-    size_t cnt = i1 - i0;
-    double w_sum = 0.0;
-    double a_sum = 0.0;
-    double a_sq_sum = 0.0;
+    const size_t cnt = i1 - i0;
+    const double inv_cnt = 1.0 / static_cast<double>(cnt);
+    Vec3 a_sum{0.0, 0.0, 0.0};
     for (size_t i = i0; i < i1; ++i) {
-        w_sum += cal_w[i].norm();
-        double an = raw_acc[i].norm();
-        a_sum += an;
-        a_sq_sum += an * an;
+        a_sum = a_sum + raw_acc[i];
     }
-    double w_mean = w_sum / static_cast<double>(cnt);
-    double a_mean = a_sum / static_cast<double>(cnt);
-    double a_var = std::max(0.0, a_sq_sum / static_cast<double>(cnt) - a_mean * a_mean);
-    double acc_std = std::sqrt(a_var);
-    return (w_mean < w_thr) && (acc_std < acc_std_thr);
+    const Vec3 a_bar = a_sum * inv_cnt;
+
+    const double inv_sa2 = 1.0 / std::max(acc_std_thr * acc_std_thr, 1e-12);
+    const double inv_sw2 = 1.0 / std::max(w_thr * w_thr, 1e-12);
+    double glrt_sum = 0.0;
+    for (size_t i = i0; i < i1; ++i) {
+        const Vec3 da = raw_acc[i] - a_bar;
+        const Vec3& w = cal_w[i];
+        const double da2 = da.x * da.x + da.y * da.y + da.z * da.z;
+        const double w2  = w.x * w.x + w.y * w.y + w.z * w.z;
+        glrt_sum += da2 * inv_sa2 + w2 * inv_sw2;
+    }
+    const double t_glrt = glrt_sum * inv_cnt;
+    return t_glrt < glrt_gamma;
 }
 
 // Wizualne nadpisanie bramki ZUPT (naprawa luki W1: stała prędkość translacji v=const, w≈0, a≈g).
@@ -735,6 +753,224 @@ inline PolarityTimeSurface build_polarity_time_surfaces(
 
 namespace detail {
 
+// Zunifikowany estymator przepływu normalnego w pikselu (x, y) pół-rozdzielczej powierzchni czasu SAE:
+//  - Domyślnie (use_benosman_plane=true): dokładne dopasowanie płaszczyzny OLS 3x3 (Benosman et al., IEEE TNNLS 2014)
+//    w postaci zamkniętej z algebraicznym, bezpierwiastkowym testem planarności R^2 = 6*(px^2+py^2) / SST >= min_plane_r2.
+//  - Tryb legacy (use_benosman_plane=false): Sobel 3x3 + Hesjan lub różnica centralna.
+inline bool eval_normal_flow_at(
+    const float* T_p,
+    const uint8_t* valid_p,
+    size_t idx,
+    int Ws,
+    bool use_benosman_plane,
+    float min_plane_r2,
+    bool use_sobel_planarity,
+    float max_curv_ratio,
+    float min_grad_t,
+    double& out_nx,
+    double& out_ny,
+    double& out_gn
+) {
+    if (use_benosman_plane) {
+        if (!valid_p[idx] ||
+            !valid_p[idx - Ws - 1] || !valid_p[idx - Ws] || !valid_p[idx - Ws + 1] ||
+            !valid_p[idx - 1]      ||                       !valid_p[idx + 1] ||
+            !valid_p[idx + Ws - 1] || !valid_p[idx + Ws] || !valid_p[idx + Ws + 1]) {
+            return false;
+        }
+        const double t00 = static_cast<double>(T_p[idx - Ws - 1]);
+        const double t01 = static_cast<double>(T_p[idx - Ws]);
+        const double t02 = static_cast<double>(T_p[idx - Ws + 1]);
+        const double t10 = static_cast<double>(T_p[idx - 1]);
+        const double t11 = static_cast<double>(T_p[idx]);
+        const double t12 = static_cast<double>(T_p[idx + 1]);
+        const double t20 = static_cast<double>(T_p[idx + Ws - 1]);
+        const double t21 = static_cast<double>(T_p[idx + Ws]);
+        const double t22 = static_cast<double>(T_p[idx + Ws + 1]);
+
+        const double px = ((t02 + t12 + t22) - (t00 + t10 + t20)) * (1.0 / 6.0);
+        const double py = ((t20 + t21 + t22) - (t00 + t01 + t02)) * (1.0 / 6.0);
+        const double gn2 = px * px + py * py;
+        const double mg = static_cast<double>(min_grad_t);
+        if (gn2 <= mg * mg) return false;
+
+        if (min_plane_r2 > 0.0f) {
+            const double s1 = t00 + t01 + t02 + t10 + t11 + t12 + t20 + t21 + t22;
+            const double s2 = t00 * t00 + t01 * t01 + t02 * t02
+                            + t10 * t10 + t11 * t11 + t12 * t12
+                            + t20 * t20 + t21 * t21 + t22 * t22;
+            const double sst = std::max(s2 - (s1 * s1) * (1.0 / 9.0), 1e-12);
+            if (6.0 * gn2 < static_cast<double>(min_plane_r2) * sst) return false;
+        }
+        const double gn = std::sqrt(gn2);
+        out_nx = px / gn;
+        out_ny = py / gn;
+        out_gn = gn;
+        return true;
+    }
+
+    float dTx = 0.0f, dTy = 0.0f, gn = 0.0f;
+    if (!use_sobel_planarity) {
+        if (!valid_p[idx] || !valid_p[idx - 1] || !valid_p[idx + 1] ||
+            !valid_p[idx - Ws] || !valid_p[idx + Ws]) {
+            return false;
+        }
+        dTx = 0.5f * (T_p[idx + 1] - T_p[idx - 1]);
+        dTy = 0.5f * (T_p[idx + Ws] - T_p[idx - Ws]);
+        gn = std::sqrt(dTx * dTx + dTy * dTy);
+        if (gn <= min_grad_t) return false;
+    } else {
+        if (!valid_p[idx] ||
+            !valid_p[idx - Ws - 1] || !valid_p[idx - Ws] || !valid_p[idx - Ws + 1] ||
+            !valid_p[idx - 1]      ||                       !valid_p[idx + 1] ||
+            !valid_p[idx + Ws - 1] || !valid_p[idx + Ws] || !valid_p[idx + Ws + 1]) {
+            return false;
+        }
+        const float t_tl = T_p[idx - Ws - 1], t_tc = T_p[idx - Ws], t_tr = T_p[idx - Ws + 1];
+        const float t_ml = T_p[idx - 1],      t_mc = T_p[idx],      t_mr = T_p[idx + 1];
+        const float t_bl = T_p[idx + Ws - 1], t_bc = T_p[idx + Ws], t_br = T_p[idx + Ws + 1];
+
+        dTx = 0.125f * ((t_tr + 2.0f * t_mr + t_br) - (t_tl + 2.0f * t_ml + t_bl));
+        dTy = 0.125f * ((t_bl + 2.0f * t_bc + t_br) - (t_tl + 2.0f * t_tc + t_tr));
+        gn = std::sqrt(dTx * dTx + dTy * dTy);
+        if (gn <= min_grad_t) return false;
+
+        if (max_curv_ratio > 0.0f) {
+            const float txx = t_ml - 2.0f * t_mc + t_mr;
+            const float tyy = t_tc - 2.0f * t_mc + t_bc;
+            const float txy = 0.25f * (t_br - t_bl - t_tr + t_tl);
+            const float h_norm = std::sqrt(txx * txx + 2.0f * txy * txy + tyy * tyy);
+            if (h_norm > max_curv_ratio * gn) return false;
+        }
+    }
+    out_nx = static_cast<double>(dTx) / static_cast<double>(gn);
+    out_ny = static_cast<double>(dTy) / static_cast<double>(gn);
+    out_gn = static_cast<double>(gn);
+    return true;
+}
+
+// SOTA #3 (Yuan et al., ICCV 2025): Primal L2-SVM bez wyrazu wolnego na warunku dodatniej głębokości q_i^T w >= 1.
+// Ściśle wypukła optymalizacja 3D: min_w 0.5*||w||^2 + C * sum_i alpha_i * max(0, 1 - q_i^T w)^2
+// rozwiązywana dokładną metodą Newtona 3x3 (zamknięta inwersja kofaktorowa, 0 zależności, 100% parytetu z Pythonem).
+inline Vec3 solve_l2_svm_max_margin(
+    const double* qx,
+    const double* qy,
+    const double* qz,
+    const double* weights,
+    size_t n,
+    double C,
+    const Vec3* w_init,
+    int max_newton
+) {
+    if (n == 0) return Vec3{0.0, 0.0, 1.0};
+    double w_sum = 0.0;
+    for (size_t i = 0; i < n; ++i) w_sum += weights[i];
+    if (w_sum <= 1e-12) return Vec3{0.0, 0.0, 1.0};
+    const double inv_wsum = 1.0 / w_sum;
+
+    double wx = 0.0, wy = 0.0, wz = 1.0;
+    if (w_init != nullptr) {
+        wx = w_init->x;
+        wy = w_init->y;
+        wz = w_init->z;
+    } else {
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double a = weights[i] * inv_wsum;
+            s0 += a * qx[i];
+            s1 += a * qy[i];
+            s2 += a * qz[i];
+        }
+        const double wn = std::sqrt(s0 * s0 + s1 * s1 + s2 * s2);
+        if (wn > 1e-9) {
+            wx = s0 / wn;
+            wy = s1 / wn;
+            wz = s2 / wn;
+        }
+    }
+
+    const double two_C = 2.0 * C;
+    for (int it = 0; it < max_newton; ++it) {
+        double sum_am0 = 0.0, sum_am1 = 0.0, sum_am2 = 0.0;
+        double h00 = 1.0, h01 = 0.0, h02 = 0.0, h11 = 1.0, h12 = 0.0, h22 = 1.0;
+        double loss_hinge = 0.0;
+        bool any_act = false;
+
+        for (size_t i = 0; i < n; ++i) {
+            const double m = 1.0 - (qx[i] * wx + qy[i] * wy + qz[i] * wz);
+            if (m > 0.0) {
+                any_act = true;
+                const double a = weights[i] * inv_wsum;
+                const double am = a * m;
+                sum_am0 += am * qx[i];
+                sum_am1 += am * qy[i];
+                sum_am2 += am * qz[i];
+                const double ta = two_C * a;
+                h00 += ta * qx[i] * qx[i];
+                h01 += ta * qx[i] * qy[i];
+                h02 += ta * qx[i] * qz[i];
+                h11 += ta * qy[i] * qy[i];
+                h12 += ta * qy[i] * qz[i];
+                h22 += ta * qz[i] * qz[i];
+                loss_hinge += a * m * m;
+            }
+        }
+        if (!any_act) break;
+
+        const double g0 = wx - two_C * sum_am0;
+        const double g1 = wy - two_C * sum_am1;
+        const double g2 = wz - two_C * sum_am2;
+
+        const double c00 = h11 * h22 - h12 * h12;
+        const double c01 = h02 * h12 - h01 * h22;
+        const double c02 = h01 * h12 - h02 * h11;
+        const double c11 = h00 * h22 - h02 * h02;
+        const double c12 = h01 * h02 - h00 * h12;
+        const double c22 = h00 * h11 - h01 * h01;
+        const double det = h00 * c00 + h01 * c01 + h02 * c02;
+        if (det <= 1e-18) break;
+        const double inv_det = 1.0 / det;
+
+        const double sx = -(c00 * g0 + c01 * g1 + c02 * g2) * inv_det;
+        const double sy = -(c01 * g0 + c11 * g1 + c12 * g2) * inv_det;
+        const double sz = -(c02 * g0 + c12 * g1 + c22 * g2) * inv_det;
+
+        const double g_dot_s = g0 * sx + g1 * sy + g2 * sz;
+        if (g_dot_s >= -1e-12) break;
+        const double f0 = 0.5 * (wx * wx + wy * wy + wz * wz) + C * loss_hinge;
+
+        double step_t = 1.0;
+        bool accepted = false;
+        for (int ls = 0; ls < 8; ++ls) {
+            const double tx = wx + step_t * sx;
+            const double ty = wy + step_t * sy;
+            const double tz = wz + step_t * sz;
+            double hl = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                const double mt = 1.0 - (qx[i] * tx + qy[i] * ty + qz[i] * tz);
+                if (mt > 0.0) hl += (weights[i] * inv_wsum) * mt * mt;
+            }
+            const double ft = 0.5 * (tx * tx + ty * ty + tz * tz) + C * hl;
+            if (ft <= f0 + 1e-4 * step_t * g_dot_s) {
+                wx = tx;
+                wy = ty;
+                wz = tz;
+                accepted = true;
+                break;
+            }
+            step_t *= 0.5;
+        }
+        if (!accepted) break;
+        if (std::sqrt((step_t * sx) * (step_t * sx) + (step_t * sy) * (step_t * sy) + (step_t * sz) * (step_t * sz)) < 1e-7) {
+            break;
+        }
+    }
+
+    const double nrm = std::sqrt(wx * wx + wy * wy + wz * wz);
+    if (nrm > 1e-12) return Vec3{wx / nrm, wy / nrm, wz / nrm};
+    return Vec3{0.0, 0.0, 1.0};
+}
+
 inline FoeEstimate estimate_foe_from_surfaces(
     const TimeSurface* const* surfaces,
     int n_surfaces,
@@ -776,39 +1012,13 @@ inline FoeEstimate estimate_foe_from_surfaces(
         for (int y = 4; y < Hs - 4; y += params.stride) {
             for (int x = 4; x < Ws - 4; x += params.stride) {
                 size_t c_idx = static_cast<size_t>(y) * Ws + x;
-                float dTx = 0.0f, dTy = 0.0f, gn = 0.0f;
-                if (!params.use_sobel_planarity) {
-                    if (!valid[c_idx] || !valid[c_idx - 1] || !valid[c_idx + 1] ||
-                        !valid[c_idx - Ws] || !valid[c_idx + Ws]) {
-                        continue;
-                    }
-                    dTx = (T[c_idx + 1] - T[c_idx - 1]) * 0.5f;
-                    dTy = (T[c_idx + Ws] - T[c_idx - Ws]) * 0.5f;
-                    gn = std::sqrt(dTx * dTx + dTy * dTy);
-                    if (gn <= params.min_grad_t) continue;
-                } else {
-                    if (!valid[c_idx] ||
-                        !valid[c_idx - Ws - 1] || !valid[c_idx - Ws] || !valid[c_idx - Ws + 1] ||
-                        !valid[c_idx - 1]      ||                       !valid[c_idx + 1] ||
-                        !valid[c_idx + Ws - 1] || !valid[c_idx + Ws] || !valid[c_idx + Ws + 1]) {
-                        continue;
-                    }
-                    float t_tl = T[c_idx - Ws - 1], t_tc = T[c_idx - Ws], t_tr = T[c_idx - Ws + 1];
-                    float t_ml = T[c_idx - 1],      t_mc = T[c_idx],      t_mr = T[c_idx + 1];
-                    float t_bl = T[c_idx + Ws - 1], t_bc = T[c_idx + Ws], t_br = T[c_idx + Ws + 1];
-
-                    dTx = 0.125f * ((t_tr + 2.0f * t_mr + t_br) - (t_tl + 2.0f * t_ml + t_bl));
-                    dTy = 0.125f * ((t_bl + 2.0f * t_bc + t_br) - (t_tl + 2.0f * t_tc + t_tr));
-                    gn = std::sqrt(dTx * dTx + dTy * dTy);
-                    if (gn <= params.min_grad_t) continue;
-
-                    if (params.max_curv_ratio > 0.0f) {
-                        float txx = t_ml - 2.0f * t_mc + t_mr;
-                        float tyy = t_tc - 2.0f * t_mc + t_bc;
-                        float txy = 0.25f * (t_br - t_bl - t_tr + t_tl);
-                        float h_norm = std::sqrt(txx * txx + 2.0f * txy * txy + tyy * tyy);
-                        if (h_norm > params.max_curv_ratio * gn) continue;
-                    }
+                double nx_val = 0.0, ny_val = 0.0, gn_val = 0.0;
+                if (!eval_normal_flow_at(T.data(), valid.data(), c_idx, Ws,
+                                         params.use_benosman_plane, params.min_plane_r2,
+                                         params.use_sobel_planarity, params.max_curv_ratio,
+                                         params.min_grad_t,
+                                         nx_val, ny_val, gn_val)) {
+                    continue;
                 }
 
                 double xf = (static_cast<double>(x) + 0.5) * 2.0;
@@ -829,9 +1039,9 @@ inline FoeEstimate estimate_foe_from_surfaces(
 
                 s_xn.push_back((xf - intr.cx) / intr.fx);
                 s_yn.push_back((yf - intr.cy) / intr.fy);
-                s_nx.push_back(static_cast<double>(dTx) / static_cast<double>(gn));
-                s_ny.push_back(static_cast<double>(dTy) / static_cast<double>(gn));
-                s_gn.push_back(static_cast<double>(gn));
+                s_nx.push_back(nx_val);
+                s_ny.push_back(ny_val);
+                s_gn.push_back(gn_val);
                 s_tid.push_back(tid);
             }
         }
@@ -944,97 +1154,134 @@ inline FoeEstimate estimate_foe_from_surfaces(
         return vb;
     };
 
-    // Przebieg 0: globalna siatka Fibonacciego 320 pkt w float SIMD (+ opcjonalny prior czasowy v_prior)
-    // oraz 3-etapowe dostrojenie styczne w pełnej precyzji double
-    std::vector<float> f_xn(n_samp), f_yn(n_samp), f_nx(n_samp), f_ny(n_samp), f_w(n_samp);
-    for (size_t i = 0; i < n_samp; ++i) {
-        f_xn[i] = static_cast<float>(xn_p[i]);
-        f_yn[i] = static_cast<float>(yn_p[i]);
-        f_nx[i] = static_cast<float>(nx_p[i]);
-        f_ny[i] = static_cast<float>(ny_p[i]);
-        f_w[i]  = static_cast<float>(wb_p[i]);
-    }
-    const float* fxn_p = f_xn.data();
-    const float* fyn_p = f_yn.data();
-    const float* fnx_p = f_nx.data();
-    const float* fny_p = f_ny.data();
-    const float* fw_p  = f_w.data();
+    const double inv_scale = 1.0 / std::max(params.irls_scale, 1e-6);
+    Vec3 v_best{0.0, 0.0, 1.0};
+    int irls_done = 0;
 
-    auto score_dir_coarse_f = [&](const Vec3& vc) -> float {
-        const float fx_x = static_cast<float>(-intr.fx * vc.x);
-        const float fx_z = static_cast<float>( intr.fx * vc.z);
-        const float fy_y = static_cast<float>(-intr.fy * vc.y);
-        const float fy_z = static_cast<float>( intr.fy * vc.z);
-        float sc = 0.0f;
+    if (params.use_max_margin_svm) {
+        // SOTA #3 (Yuan et al., ICCV 2025): Primal L2-SVM 3x3 Newton na warunku dodatniej głębokości + Cauchy-IRLS
+        std::vector<double> qx(n_samp), qy(n_samp), qz(n_samp);
         for (size_t i = 0; i < n_samp; ++i) {
-            float ud = fx_x + fxn_p[i] * fx_z;
-            float vd = fy_y + fyn_p[i] * fy_z;
-            float en = std::sqrt(ud * ud + vd * vd) + 1e-9f;
-            float dot = (ud * fnx_p[i] + vd * fny_p[i]) / en;
-            float pt = (dot >= 0.0f) ? dot : (2.0f * std::max(dot, -0.5f));
-            sc += fw_p[i] * pt;
+            const double q0 = -intr.fx * nx_p[i];
+            const double q1 = -intr.fy * ny_p[i];
+            const double q2 = intr.fx * xn_p[i] * nx_p[i] + intr.fy * yn_p[i] * ny_p[i];
+            const double qn = std::max(std::sqrt(q0 * q0 + q1 * q1 + q2 * q2), 1e-12);
+            qx[i] = q0 / qn;
+            qy[i] = q1 / qn;
+            qz[i] = q2 / qn;
         }
-        return sc;
-    };
+        v_best = solve_l2_svm_max_margin(qx.data(), qy.data(), qz.data(), wb_p, n_samp,
+                                         params.svm_C, nullptr, params.svm_max_newton);
+        for (int it = 0; it < params.irls_iters; ++it) {
+            const double fx_x = -intr.fx * v_best.x;
+            const double fx_z =  intr.fx * v_best.z;
+            const double fy_y = -intr.fy * v_best.y;
+            const double fy_z =  intr.fy * v_best.z;
+            for (size_t i = 0; i < n_samp; ++i) {
+                const double ud = fx_x + xn_p[i] * fx_z;
+                const double vd = fy_y + yn_p[i] * fy_z;
+                const double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
+                const double dot = (ud * nx_p[i] + vd * ny_p[i]) / en;
+                const double excess = std::max(0.0, -dot - params.irls_deadzone);
+                const double u = excess * inv_scale;
+                w_p[i] = wb_p[i] / (1.0 + u * u);
+            }
+            Vec3 v_new = solve_l2_svm_max_margin(qx.data(), qy.data(), qz.data(), w_p, n_samp,
+                                                 params.svm_C, &v_best, params.svm_max_newton);
+            ++irls_done;
+            const double cos_chg = v_best.dot(v_new);
+            v_best = v_new;
+            if (cos_chg > 0.9999985) break; // zbieżność < 0.1 deg
+        }
+    } else {
+        // Tryb legacy: globalna siatka Fibonacciego 320 pkt w float SIMD (+ opcjonalny prior czasowy v_prior) + Cauchy-IRLS
+        std::vector<float> f_xn(n_samp), f_yn(n_samp), f_nx(n_samp), f_ny(n_samp), f_w(n_samp);
+        for (size_t i = 0; i < n_samp; ++i) {
+            f_xn[i] = static_cast<float>(xn_p[i]);
+            f_yn[i] = static_cast<float>(yn_p[i]);
+            f_nx[i] = static_cast<float>(nx_p[i]);
+            f_ny[i] = static_cast<float>(ny_p[i]);
+            f_w[i]  = static_cast<float>(wb_p[i]);
+        }
+        const float* fxn_p = f_xn.data();
+        const float* fyn_p = f_yn.data();
+        const float* fnx_p = f_nx.data();
+        const float* fny_p = f_ny.data();
+        const float* fw_p  = f_w.data();
 
-    const auto& cands = fibonacci_sphere_320();
-    float cands_sc[320];
-    if (use_mt) {
-        pool->parallel_for(cands.size(), [&](size_t b_i, size_t e_i) {
-            for (size_t j = b_i; j < e_i; ++j) {
+        auto score_dir_coarse_f = [&](const Vec3& vc) -> float {
+            const float fx_x = static_cast<float>(-intr.fx * vc.x);
+            const float fx_z = static_cast<float>( intr.fx * vc.z);
+            const float fy_y = static_cast<float>(-intr.fy * vc.y);
+            const float fy_z = static_cast<float>( intr.fy * vc.z);
+            float sc = 0.0f;
+            for (size_t i = 0; i < n_samp; ++i) {
+                float ud = fx_x + fxn_p[i] * fx_z;
+                float vd = fy_y + fyn_p[i] * fy_z;
+                float en = std::sqrt(ud * ud + vd * vd) + 1e-9f;
+                float dot = (ud * fnx_p[i] + vd * fny_p[i]) / en;
+                float pt = (dot >= 0.0f) ? dot : (2.0f * std::max(dot, -0.5f));
+                sc += fw_p[i] * pt;
+            }
+            return sc;
+        };
+
+        const auto& cands = fibonacci_sphere_320();
+        float cands_sc[320];
+        if (use_mt) {
+            pool->parallel_for(cands.size(), [&](size_t b_i, size_t e_i) {
+                for (size_t j = b_i; j < e_i; ++j) {
+                    cands_sc[j] = score_dir_coarse_f(cands[j]);
+                }
+            });
+        } else {
+            for (size_t j = 0; j < cands.size(); ++j) {
                 cands_sc[j] = score_dir_coarse_f(cands[j]);
             }
-        });
-    } else {
+        }
+        v_best = cands[0];
+        float best_sc_f = -1e30f;
         for (size_t j = 0; j < cands.size(); ++j) {
-            cands_sc[j] = score_dir_coarse_f(cands[j]);
-        }
-    }
-    Vec3 v_best = cands[0];
-    float best_sc_f = -1e30f;
-    for (size_t j = 0; j < cands.size(); ++j) {
-        if (cands_sc[j] > best_sc_f) {
-            best_sc_f = cands_sc[j];
-            v_best = cands[j];
-        }
-    }
-    if (v_prior != nullptr && v_prior->norm() > 0.5) {
-        Vec3 vp = (*v_prior) / v_prior->norm();
-        float sc_p = score_dir_coarse_f(vp);
-        if (sc_p > best_sc_f) {
-            best_sc_f = sc_p;
-            v_best = vp;
-        }
-    }
-    v_best = refine_tangent(v_best, 0.12, 3);
-
-    // Przebieg IRLS (autorska kompozycja z wagą Cauchy'ego i strefą martwą): tłumienie silnych outlierów cheiralności
-    const double inv_scale = 1.0 / std::max(params.irls_scale, 1e-6);
-    int irls_done = 0;
-    for (int it = 0; it < params.irls_iters; ++it) {
-        const double fx_x = -intr.fx * v_best.x;
-        const double fx_z =  intr.fx * v_best.z;
-        const double fy_y = -intr.fy * v_best.y;
-        const double fy_z =  intr.fy * v_best.z;
-        auto update_irls_w = [&](size_t b_i, size_t e_i) {
-            for (size_t i = b_i; i < e_i; ++i) {
-                double ud = fx_x + xn_p[i] * fx_z;
-                double vd = fy_y + yn_p[i] * fy_z;
-                double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
-                double dot = (ud * nx_p[i] + vd * ny_p[i]) / en;
-                double excess = std::max(0.0, -dot - params.irls_deadzone);
-                double u = excess * inv_scale;
-                double r_w = 1.0 / (1.0 + u * u);
-                w_p[i] = wb_p[i] * r_w;
+            if (cands_sc[j] > best_sc_f) {
+                best_sc_f = cands_sc[j];
+                v_best = cands[j];
             }
-        };
-        if (use_mt && n_samp >= 1024) pool->parallel_for(n_samp, update_irls_w);
-        else update_irls_w(0, n_samp);
-        Vec3 v_new = refine_tangent(v_best, 0.10, 3);
-        ++irls_done;
-        double cos_chg = v_best.dot(v_new);
-        v_best = v_new;
-        if (cos_chg > 0.9999985) break; // zbieżność < 0.1 deg
+        }
+        if (v_prior != nullptr && v_prior->norm() > 0.5) {
+            Vec3 vp = (*v_prior) / v_prior->norm();
+            float sc_p = score_dir_coarse_f(vp);
+            if (sc_p > best_sc_f) {
+                best_sc_f = sc_p;
+                v_best = vp;
+            }
+        }
+        v_best = refine_tangent(v_best, 0.12, 3);
+
+        for (int it = 0; it < params.irls_iters; ++it) {
+            const double fx_x = -intr.fx * v_best.x;
+            const double fx_z =  intr.fx * v_best.z;
+            const double fy_y = -intr.fy * v_best.y;
+            const double fy_z =  intr.fy * v_best.z;
+            auto update_irls_w = [&](size_t b_i, size_t e_i) {
+                for (size_t i = b_i; i < e_i; ++i) {
+                    double ud = fx_x + xn_p[i] * fx_z;
+                    double vd = fy_y + yn_p[i] * fy_z;
+                    double en = std::sqrt(ud * ud + vd * vd) + 1e-9;
+                    double dot = (ud * nx_p[i] + vd * ny_p[i]) / en;
+                    double excess = std::max(0.0, -dot - params.irls_deadzone);
+                    double u = excess * inv_scale;
+                    double r_w = 1.0 / (1.0 + u * u);
+                    w_p[i] = wb_p[i] * r_w;
+                }
+            };
+            if (use_mt && n_samp >= 1024) pool->parallel_for(n_samp, update_irls_w);
+            else update_irls_w(0, n_samp);
+            Vec3 v_new = refine_tangent(v_best, 0.10, 3);
+            ++irls_done;
+            double cos_chg = v_best.dot(v_new);
+            v_best = v_new;
+            if (cos_chg > 0.9999985) break; // zbieżność < 0.1 deg
+        }
     }
 
     // Ocena wiarygodności ZAWSZE na pierwotnych wagach kafelkowych w_base
@@ -1326,6 +1573,8 @@ inline void build_normal_flow_cache(
         double* ny_p = c.ny.data();
         const uint8_t* valid_p = ts->valid.data();
         const float* T_p = ts->T.data();
+        const bool ben = params.use_benosman_plane;
+        const float min_r2 = params.min_plane_r2;
         const bool sobel = params.use_sobel_planarity;
         const float min_g = params.min_grad_t;
         const float max_cr = params.max_curv_ratio;
@@ -1341,43 +1590,15 @@ inline void build_normal_flow_cache(
                     const int cx = x / 2;
                     if (cx >= Wg || !urow[cx]) continue;
                     const size_t idx = row_off + static_cast<size_t>(x);
-                    float dTx = 0.0f, dTy = 0.0f, gn = 0.0f;
-                    if (!sobel) {
-                        if (!valid_p[idx] || !valid_p[idx - 1] || !valid_p[idx + 1] ||
-                            !valid_p[idx - Ws] || !valid_p[idx + Ws]) {
-                            continue;
-                        }
-                        dTx = 0.5f * (T_p[idx + 1] - T_p[idx - 1]);
-                        dTy = 0.5f * (T_p[idx + Ws] - T_p[idx - Ws]);
-                        gn = std::sqrt(dTx * dTx + dTy * dTy);
-                        if (gn <= min_g) continue;
-                    } else {
-                        if (!valid_p[idx] ||
-                            !valid_p[idx - Ws - 1] || !valid_p[idx - Ws] || !valid_p[idx - Ws + 1] ||
-                            !valid_p[idx - 1]      ||                       !valid_p[idx + 1] ||
-                            !valid_p[idx + Ws - 1] || !valid_p[idx + Ws] || !valid_p[idx + Ws + 1]) {
-                            continue;
-                        }
-                        float t_tl = T_p[idx - Ws - 1], t_tc = T_p[idx - Ws], t_tr = T_p[idx - Ws + 1];
-                        float t_ml = T_p[idx - 1],      t_mc = T_p[idx],      t_mr = T_p[idx + 1];
-                        float t_bl = T_p[idx + Ws - 1], t_bc = T_p[idx + Ws], t_br = T_p[idx + Ws + 1];
-
-                        dTx = 0.125f * ((t_tr + 2.0f * t_mr + t_br) - (t_tl + 2.0f * t_ml + t_bl));
-                        dTy = 0.125f * ((t_bl + 2.0f * t_bc + t_br) - (t_tl + 2.0f * t_tc + t_tr));
-                        gn = std::sqrt(dTx * dTx + dTy * dTy);
-                        if (gn <= min_g) continue;
-
-                        if (max_cr > 0.0f) {
-                            float txx = t_ml - 2.0f * t_mc + t_mr;
-                            float tyy = t_tc - 2.0f * t_mc + t_bc;
-                            float txy = 0.25f * (t_br - t_bl - t_tr + t_tl);
-                            float h_norm = std::sqrt(txx * txx + 2.0f * txy * txy + tyy * tyy);
-                            if (h_norm > max_cr * gn) continue;
-                        }
+                    double nx_v = 0.0, ny_v = 0.0, gn_v = 0.0;
+                    if (!eval_normal_flow_at(T_p, valid_p, idx, Ws,
+                                             ben, min_r2, sobel, max_cr, min_g,
+                                             nx_v, ny_v, gn_v)) {
+                        continue;
                     }
                     ok_p[idx] = 1;
-                    nx_p[idx] = static_cast<double>(dTx) / static_cast<double>(gn);
-                    ny_p[idx] = static_cast<double>(dTy) / static_cast<double>(gn);
+                    nx_p[idx] = nx_v;
+                    ny_p[idx] = ny_v;
                 }
             }
         };
@@ -1523,42 +1744,14 @@ inline std::vector<ClusterCheiralityInfo> evaluate_clusters_from_surfaces(
                         nx = nfc_nx[idx];
                         ny = nfc_ny[idx];
                     } else {
-                        float dTx = 0.0f, dTy = 0.0f, gn = 0.0f;
-                        if (!params.use_sobel_planarity) {
-                            if (!ts->valid[idx] || !ts->valid[idx - 1] || !ts->valid[idx + 1] ||
-                                !ts->valid[idx - Ws] || !ts->valid[idx + Ws]) {
-                                continue;
-                            }
-                            dTx = 0.5f * (ts->T[idx + 1] - ts->T[idx - 1]);
-                            dTy = 0.5f * (ts->T[idx + Ws] - ts->T[idx - Ws]);
-                            gn = std::sqrt(dTx * dTx + dTy * dTy);
-                            if (gn <= params.min_grad_t) continue;
-                        } else {
-                            if (!ts->valid[idx] ||
-                                !ts->valid[idx - Ws - 1] || !ts->valid[idx - Ws] || !ts->valid[idx - Ws + 1] ||
-                                !ts->valid[idx - 1]      ||                         !ts->valid[idx + 1] ||
-                                !ts->valid[idx + Ws - 1] || !ts->valid[idx + Ws] || !ts->valid[idx + Ws + 1]) {
-                                continue;
-                            }
-                            float t_tl = ts->T[idx - Ws - 1], t_tc = ts->T[idx - Ws], t_tr = ts->T[idx - Ws + 1];
-                            float t_ml = ts->T[idx - 1],      t_mc = ts->T[idx],      t_mr = ts->T[idx + 1];
-                            float t_bl = ts->T[idx + Ws - 1], t_bc = ts->T[idx + Ws], t_br = ts->T[idx + Ws + 1];
-
-                            dTx = 0.125f * ((t_tr + 2.0f * t_mr + t_br) - (t_tl + 2.0f * t_ml + t_bl));
-                            dTy = 0.125f * ((t_bl + 2.0f * t_bc + t_br) - (t_tl + 2.0f * t_tc + t_tr));
-                            gn = std::sqrt(dTx * dTx + dTy * dTy);
-                            if (gn <= params.min_grad_t) continue;
-
-                            if (params.max_curv_ratio > 0.0f) {
-                                float txx = t_ml - 2.0f * t_mc + t_mr;
-                                float tyy = t_tc - 2.0f * t_mc + t_bc;
-                                float txy = 0.25f * (t_br - t_bl - t_tr + t_tl);
-                                float h_norm = std::sqrt(txx * txx + 2.0f * txy * txy + tyy * tyy);
-                                if (h_norm > params.max_curv_ratio * gn) continue;
-                            }
+                        double gn_v = 0.0;
+                        if (!eval_normal_flow_at(ts->T.data(), ts->valid.data(), idx, Ws,
+                                                 params.use_benosman_plane, params.min_plane_r2,
+                                                 params.use_sobel_planarity, params.max_curv_ratio,
+                                                 params.min_grad_t,
+                                                 nx, ny, gn_v)) {
+                            continue;
                         }
-                        nx = static_cast<double>(dTx) / static_cast<double>(gn);
-                        ny = static_cast<double>(dTy) / static_cast<double>(gn);
                     }
 
                     double uf = (static_cast<double>(x) + 0.5) * 2.0;
