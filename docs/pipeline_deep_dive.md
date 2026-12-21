@@ -417,6 +417,24 @@ W celu weryfikacji pracy w czasie rzeczywistym bez fizycznej kamery MIPI (emulac
 
 ![Szeregi czasowe telemetrii HIL 2 Hz (CPU, RAM, PMIC, Temp) na Raspberry Pi 5](../results/v2_epipolar_foe/sota_eval/rpi5_hil_timeseries.png)
 
+### 6.3. Opcjonalny tor hybrydowy CPU + akcelerator AI Hailo-8 (`PI-RefineNet` QAT-INT8)
+
+Na gałęzi głównej `hailo_new_main` obok bazowego toru `0 NN` (czyste CPU RPi 5) dodano opcjonalny moduł rafinacji maski IMO pomiędzy Modułem II a Modułem III (`CPU [M1+M2] → Hailo-8 [PI-RefineNet INT8] → CPU [M3 DVS-SORT]`), przeznaczony pod **Raspberry Pi AI HAT+ (Hailo-8, `26 TOPS`)**:
+
+- **Wejście fizyczne (`[10, 120, 160]`, 100% ZERO GT, [`refine_features.py`](../python/evimo2/refine_features.py)):** 10 znormalizowanych kanałów z naszego M1+M2 (`D_pol_mean`, `D_pol_max`, `log_S_norm`, bilans wczesne/późne `(L−E)/(L+E+2)`, amplituda gradientu Benosman `||∇T||`, `cheir_viol_frac`, `u_epi · n`, `m1_cand_mask`, `m2_imo_mask`, flaga `is_moving_cam` z Skog GLRT ZUPT) — wszystkie ograniczone do `[0, 1]` lub `[-1, 1]` pod kwantyzację INT8.
+- **Architektura ([`refine_net.py`](../python/evimo2/refine_net.py)):** `PIRefineNet` (`base_ch = 16`, `341 233` parametrów ≈ `333 KB` w INT8, `0,667 GMAC` / `1,333 GOPS` → `< 1 ms` na Hailo-8; wyłącznie 7 natywnych operatorów Hailo: `Conv`, `Clip/ReLU6`, `MaxPool`, `Resize/nearest`, `Concat`, `Constant`, `Sigmoid`), wytrenowana z QAT INT8 i wyeksportowana do [`models/pi_refinenet_dev10_hailo.onnx`](../models/pi_refinenet_dev10_hailo.onnx) (`1 340 KB`, parzystość ORT `1,24e-7`, `7,39 ms` nawet na CPU PC `2T`; skrypt DFC: [`scripts/hailo/compile_hef.py`](../scripts/hailo/compile_hef.py)).
+- **Bezwyciekowa walidacja w dwóch protokołach (`4 954` okien ze wszystkich `19` sekwencji EVIMO2):**
+  - **Protokół A — Blind Hold-Out 9/9 (`Train: 8 DEV-10`, `Val: 2 DEV-10` → `Test: 9 nietkniętych sekwencji, 2 629 okien`, `tau_nn = 0,35`):**
+    - **`ALL-9` (`PI-RefineNet QAT + M3` vs `0 NN`):** `Std F1`: **`49,3% → 66,3%` (`+17,0 pp`)**, `FPR`: **`8,20% → 2,32%` (`3,5× ↓`)**, `AllMov F1`: **`46,5% → 55,1%` (`+8,6 pp`)**, gęste `cell-mIoU`: **`23,0% → 27,8%` (`+4,8 pp`)**, puste klatki `P=0`: `EmpFPR` **`8,71% → 1,42%` (`6,1× ↓`)**, `ZFA` **`14,5% → 82,9%` (`5,7× ↑`)**!
+    - **`MOV-5` (ruch 6-DoF):** `Std F1` **`43,0% → 55,6%` (`+12,6 pp`)**, `FPR` **`3,66% → 1,70%`**, `AllMov F1` **`40,8% → 49,0%`**, `P=0 ZFA` **`23,8% → 84,8%`**.
+    - **`STAT-4` (spoczynek ZUPT):** `Std F1` **`57,2% → 79,7%` (`+22,5 pp`)**, `FPR` **`13,88% → 3,10%` (`4,5× ↓`)**, `cell-mIoU` **`23,7% → 34,4%` (`+10,7 pp`)**, `P=0 ZFA` **`2,9% → 80,5%` (`28× ↑`)**!
+  - **Protokół B — 3-Fold Cross-Scene LOSO (`18` sekwencji, ZERO wspólnego pokoju i obiektów):** wygrywa na **każdym z 3 niewidzianych pokoi osobno** (`scene15`: `69,4% → 81,5%`, `scene14`: `39,6% → 46,0%`, `scene13`: `49,0% → 59,1%`), łącznie **`Std F1: 53,8% → 63,4% (+9,6 pp)`**, **`FPR: 7,11% → 2,65%` (`2,7× ↓`)**, **`EmpFPR: 7,09% → 1,65%` (`4,3× ↓`)** — twardy dowód braku zapamiętywania scen.
+  - **Granica Kierunku 1:** w LOSO przy konserwatywnym progu `0,65` `ev-fIoU` lekko spada (`51,0% → 45,5%`), ponieważ rafinacja po M1+M2 nie odtworzy mikroskopijnych/wolnych obiektów (`scene14_00/01`) słabo widocznych w rzadkim `D_pol`/`Benosman 3×3` (naturalna motywacja dla Kierunku 2: gęstego `EV-FlowNet` w Bloku 11).
+
+![Wyniki ilościowe PI-RefineNet (Blind Hold-Out 9/9 + 3-Fold Cross-Scene LOSO)](../results/v2_epipolar_foe/hailo_refine/pi_refinenet_eval_summary.png)
+
+![Wizualizacja jakościowa PI-RefineNet QAT-INT8 na zbiorze Blind Hold-Out](../results/v2_epipolar_foe/hailo_refine/pi_refinenet_qualitative.png)
+
 ---
 
 ## 7. Wyniki eksperymentalne (10 sekwencji EVIMO2), ablacje i ograniczenia

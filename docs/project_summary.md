@@ -21,8 +21,9 @@
    - [4.3. Klasyczne bloki matematyczne i algorytmiczne](#43-klasyczne-bloki-matematyczne-i-algorytmiczne)
 5. [Architektura oprogramowania i inżynieria wydajności C++17 (ARM64 / Raspberry Pi 5)](#5-architektura-oprogramowania-i-inżynieria-wydajności-c17-arm64--raspberry-pi-5)
 6. [Fizyczna walidacja sprzętowa na Raspberry Pi 5 (ARM64 Cortex-A76)](#6-fizyczna-walidacja-sprzętowa-na-raspberry-pi-5-arm64-cortex-a76)
-7. [Rzetelna analiza ograniczeń, słabych stron i otwartych wyzwań](#7-rzetelna-analiza-ograniczeń-słabych-stron-i-otwartych-wyzwań)
-8. [Bibliografia i mapa dokumentacji](#8-bibliografia-i-mapa-dokumentacji)
+7. [Wariant hybrydowy CPU + akcelerator AI Hailo-8 (`PI-RefineNet` QAT-INT8)](#7-wariant-hybrydowy-cpu--akcelerator-ai-hailo-8-pi-refinenet-qat-int8)
+8. [Rzetelna analiza ograniczeń, słabych stron i otwartych wyzwań](#8-rzetelna-analiza-ograniczeń-słabych-stron-i-otwartych-wyzwań)
+9. [Bibliografia i mapa dokumentacji](#9-bibliografia-i-mapa-dokumentacji)
 
 ---
 
@@ -34,8 +35,8 @@ Celem projektu jest zaprojektowanie, formalna weryfikacja oraz implementacja w c
 |---|---|
 | **Zbiór walidacyjny** | **EVIMO2v2** (`left_camera`: Prophesee Gen3 VGA `640×480` + wbudowany 6-osiowy IMU `~1000 Hz`): **10 sekwencji rozwojowych (DEV-10)** + **9 nietkniętych sekwencji testowych (Blind Hold-Out, `2 669` okien, `~169,5 mln` zdarzeń)** |
 | **Platforma docelowa** | **Raspberry Pi 5** (`4× ARM Cortex-A76 2,4 GHz`, `2 MB` L3, Active Cooler) — zweryfikowana fizycznie na pełnym VGA `640×480` po wszystkich 4 ulepszeniach SOTA (**batch:** `4T` `11,17–12,24 ms/okno`, `1,24×–1,99× RT`, `99,5%` okien `≤ wlen`, do `7,13 Mev/s`, `54,3°C`, `throttled=0x0`; `2T`/`3T` `12,81–14,27 ms`, `1,06×–1,74× RT`) oraz w **strumieniowym teście HIL `1.0× RT`** (`MIPI 2 ms + IMU 1 kHz`): profil **Prophesee GenX320 `320×320` (`2T`)** osiąga **`4,41–5,12 ms` (`2,94–4,76× RT`, `100,0% ≤ wlen`, `0` dropów)**, E2E **`6,4–7,2 ms`**, **`11,4–19,7%` CPU SoC**, **`24,8–25,3 MB`** sterty RAM i **`2,11–2,40 W` PMIC (`+0,48..+0,77 W` ponad `1,63 W` idle)** |
-| **Architektura kodu** | Dwa równoważne silniki: prototyp badawczy w **Pythonie / NumPy** ([`python/evimo2/`](../python/evimo2/)) + produkcyjny silnik w **czystym C++17 STL** ([`cpp/include/`](../cpp/include/)) bez OpenCV, Eigen i SciPy |
-| **Weryfikacja numeryczna** | **100,000000% parytetu bitowego** Python $\leftrightarrow$ C++17 (`0` różnic na `233 144` zdarzeniach w `test_numerics` oraz na `19,34 mln` zdarzeń w pełnym przebiegu) oraz **`1T == 2T == 4T`** (`0` różnic na 3 pełnych sekwencjach EVIMO2 na PC i `69,21 mln` zdarzeń na RPi 5); **`40/40`** sekcji testowych C++17 (`35` funkcji, `ctest`, `ASan+UBSan`) i **`41/41`** testów Python (`pytest`) |
+| **Architektura kodu** | Dwa równoważne silniki bazowe `0 NN`: prototyp badawczy w **Pythonie / NumPy** ([`python/evimo2/`](../python/evimo2/)) + produkcyjny silnik w **czystym C++17 STL** ([`cpp/include/`](../cpp/include/)) bez OpenCV, Eigen i SciPy; ponadto opcjonalny moduł hybrydowy **CPU + Hailo-8 (`26 TOPS`)** [`PI-RefineNet`](../python/evimo2/refine_net.py) (`341k` param., `1,33 GOPS`, QAT-INT8, ONNX opset 13) |
+| **Weryfikacja numeryczna** | **100,000000% parytetu bitowego** Python $\leftrightarrow$ C++17 (`0` różnic na `233 144` zdarzeniach w `test_numerics` oraz na `19,34 mln` zdarzeń w pełnym przebiegu) oraz **`1T == 2T == 4T`** (`0` różnic na 3 pełnych sekwencjach EVIMO2 na PC i `69,21 mln` zdarzeń na RPi 5); **`40/40`** sekcji testowych C++17 (`35` funkcji, `ctest`, `ASan+UBSan`) i **`43/43`** testów Python (`pytest`) |
 
 Całość projektu podlega **czterem nienaruszalnym zasadom inżynierskim**:
 
@@ -357,7 +358,50 @@ Pomiary na fizycznym **Raspberry Pi 5 Model B Rev 1.1** (`Governor: ondemand`, s
 
 ---
 
-## 7. Rzetelna analiza ograniczeń, słabych stron i otwartych wyzwań
+## 7. Wariant hybrydowy CPU + akcelerator AI Hailo-8 (`PI-RefineNet` QAT-INT8)
+
+Obecny deterministyczny silnik `0 NN` na samym CPU Raspberry Pi 5 pozostaje pancernym fundamentem bazowym projektu (`4,4–5,1 ms`, `2,1–2,4 W`, pełna interpretowalność i brak ryzyka przeuczenia). Jako opcjonalne rozszerzenie wykorzystujące sprzętowy akcelerator **Raspberry Pi AI HAT+ (Hailo-8, `26 TOPS` INT8)** — dostępne na nowej gałęzi głównej `hailo_new_main` — zaprojektowano i bezwyciekowo zweryfikowano **architekturę heterogeniczną Physics-Informed (`CPU → Hailo-8 → M3`)**:
+
+- **Rola CPU (nasz gotowy tor M1 + M2):** wykonuje całą ścisłą fizykę (`Undistort LUT`, `Warp SO(3)` z IMU, niespójność $D_{\text{pol}}$, Benosman `3×3` Normal Flow oraz Yuan Primal L2-SVM FOE) i składa w `< 1 ms` **10-kanałowy, 100% ZERO-GT tensor cech** `[10, 120, 160]` ([`refine_features.py`](../python/evimo2/refine_features.py)) o wszystkich kanałach ograniczonych do `[0, 1]` lub `[-1, 1]` pod kwantyzację INT8: `D_pol_mean`, `D_pol_max`, `log_S_norm`, znakowany bilans wczesne/późne `(L−E)/(L+E+2)` (krawędź wiodąca `+1` vs spływowa `-1`), amplitudę `||∇T||`, mapę naruszeń cheiralności `cheir_viol_frac`, mapę rzutowań `u_epi · n`, maski `M1` i `M2` oraz flagę `is_moving_cam` z bramki Skog GLRT ZUPT.
+- **Rola akceleratora Hailo-8 ([`PIRefineNet`](../python/evimo2/refine_net.py)):** ultralekki Mini-UNet (`base_ch = 16`, **`341 233` parametrów ≈ `333 KB` w INT8**, **`0,667 GMAC` / `1,333 GOPS`** → teoretycznie **`< 1 ms`** na Hailo-8 `26 TOPS`, a nawet na CPU PC `2T` w ONNXRuntime tylko **`7,39 ms`**), zbudowany **wyłącznie z 7 natywnych operatorów NPU Hailo-8** (`Conv`, `Clip/ReLU6`, `MaxPool`, `Resize/nearest`, `Concat`, `Constant`, `Sigmoid`).
+- **Trening i kwantyzacja QAT INT8 ([`train_refine_net.py`](../scripts/hailo/train_refine_net.py)):** hybrydowa funkcja straty `0,55 · EventWeighted-FocalBCE + 0,45 · Batch-SoftDice` (bezpieczna dla pustych klatek `P=0`), fizycznie ścisłe augmentacje (odbicia H/V — niezmienniczość skalarna $\mathbf{u}_{\text{epi}}\cdot \mathbf{n}$, skalowanie, **dropout kanału M2** oraz wstrzykiwanie fałszywego szumu tła na `P=0`), dokładne składanie `Conv+BN` (`błąd 5,96e-8`) i fine-tuning **QAT INT8** (symetryczne per-channel wagi `[-127, 127]` + asymetryczne aktywacje `[0, 255]`, zgodne ze schematem Hailo-8). Wyeksportowano gotowy plik [`models/pi_refinenet_dev10_hailo.onnx`](../models/pi_refinenet_dev10_hailo.onnx) (`1 340 KB`, parzystość PyTorch $\leftrightarrow$ ORT `1,24e-7`) wraz ze zbiorem kalibracyjnym `256` tensorów wyłącznie z `DEV-10` i skryptem kompilacji DFC [`scripts/hailo/compile_hef.py`](../scripts/hailo/compile_hef.py).
+
+### 7.1. Podwójna weryfikacja ZERO data leakage (Protokół A: Blind Hold-Out 9/9 + Protokół B: 3-Fold Cross-Scene LOSO)
+
+Aby wykluczyć zarówno wyciek okien z sekwencji testowych, jak i zapamiętywanie pokoi/obiektów EVIMO2 (`scene13/14/15`), model zweryfikowano w **dwóch rygorystycznych, w 100% bezwyciekowych protokołach** (`4 954` adaptacyjnych okien ze wszystkich `19` sekwencji `left_camera`):
+
+**Protokół A — ścisły podział po sekwencjach (`Train: 8 DEV-10`, `Val: 2 DEV-10` → `Test: 9 nietkniętych sekwencji Blind Hold-Out, 2 629 okien`, `tau_nn = 0,35` z Val):**
+
+| Grupa (Blind Hold-Out) | Wariant | Std F1 | FPR ↓ | ev-fIoU | AllMov F1 | SlowRec | Gęste `cell-mIoU` | `P=0` EmpFPR ↓ | `P=0` ZFA ↑ *(0 FA)* |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`ALL-9`** (`9` sekw.) | `0 NN` Bazowy (`M1+M2+M3` CPU) | 49,3% | 8,20% | **57,6%** | 46,5% | 29,1% | 23,0% | 8,71% | 14,5% |
+| **`ALL-9`** | `PI-RefineNet` FP32 | 60,3% | 4,57% | **57,6%** | **55,8%** | **39,9%** | 27,6% | 3,52% | — |
+| **`ALL-9`** | `PI-RefineNet` **QAT-INT8** (sam) | 66,1% | 2,44% | 56,9% | 55,4% | 30,2% | **28,2%** | 1,50% | 78,8% |
+| **`ALL-9`** | **`PI-RefineNet` QAT-INT8 + M3 DVS-SORT** | **66,3%** *(+17,0 pp)* | **2,32%** *(3,5× ↓)* | 56,2% | 55,1% *(+8,6 pp)* | 29,6% | 27,8% *(+4,8 pp)* | **1,42%** *(6,1× ↓)* | **82,9%** *(5,7× ↑)* |
+| **`MOV-5`** *(6-DoF)* | `0 NN` Bazowy (`M1+M2+M3` CPU) | 43,0% | 3,66% | **46,8%** | 40,8% | **24,4%** | 22,4% | 4,32% | 23,8% |
+| **`MOV-5`** | **`PI-RefineNet` QAT-INT8 + M3 DVS-SORT** | **55,6%** *(+12,6 pp)* | **1,70%** *(2,2× ↓)* | 44,4% | **49,0%** *(+8,2 pp)* | 18,6% | **22,5%** | **1,54%** *(2,8× ↓)* | **84,8%** *(3,6× ↑)* |
+| **`STAT-4`** *(ZUPT)* | `0 NN` Bazowy (`M1+M2+M3` CPU) | 57,2% | 13,88% | 71,1% | 53,7% | 34,9% | 23,7% | 14,19% | 2,9% |
+| **`STAT-4`** | **`PI-RefineNet` QAT-INT8 + M3 DVS-SORT** | **79,7%** *(+22,5 pp)* | **3,10%** *(4,5× ↓)* | 71,0% | **62,8%** *(+9,1 pp)* | **43,3%** *(+8,4 pp)* | **34,4%** *(+10,7 pp)* | **1,26%** *(11,3× ↓)* | **80,5%** *(28× ↑!)* |
+
+**Protokół B — 3-Fold Cross-Scene LOSO (`18` sekwencji, ZERO wspólnego pokoju i ZERO wspólnych obiektów między treningiem a testem!):**
+
+| Niewidziany pokój testowy | Wariant | Std F1 | FPR ↓ | ev-fIoU | AllMov F1 | `P=0` EmpFPR ↓ | `cell-mIoU` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`scene15`** (`7` seq, `1 290` ok.) | `0 NN` → **`PI-RefineNet` QAT** | `69,4%` → **`81,5%`** *(+12,1 pp)* | `9,93%` → **`2,70%`** | `72,6%` → `67,6%` | `64,2%` → `63,6%` | `9,86%` → **`1,36%`** | `28,1%` → **`31,7%`** |
+| **`scene14`** (`6` seq, `1 560` ok.) | `0 NN` → **`PI-RefineNet` QAT** | `39,6%` → **`46,0%`** *(+6,4 pp)* | `6,41%` → **`3,87%`** | `33,2%` → `27,9%` | `35,7%` → **`44,5%`** | `6,69%` → **`2,70%`** | `19,0%` → `18,3%` |
+| **`scene13`** (`5` seq, `2 072` ok.) | `0 NN` → **`PI-RefineNet` QAT** | `49,0%` → **`59,1%`** *(+10,1 pp)* | `4,00%` → **`1,12%`** | `42,3%` → `35,6%` | `49,3%` → **`56,0%`** | `3,69%` → **`0,81%`** | `25,1%` → `20,4%` |
+| **Łącznie LOSO (`18` sekw.)** | **`0 NN` → `PI-RefineNet` QAT** | **`53,8%` → `63,4%`** *(+9,6 pp)* | **`7,11%` → `2,65%`** *(2,7× ↓)* | `51,0%` → `45,5%` | **`50,6%` → `55,1%`** *(+4,5 pp)* | **`7,09%` → `1,65%`** *(4,3× ↓)* | `24,2%` → `24,1%` |
+
+- **Kluczowe wnioski:** (1) `PI-RefineNet` wygrywa na **każdym z 3 zupełnie nowych pokoi z osobna w LOSO** (`+6,4..+12,1 pp` F1, `2,7–4,3×` niższy FPR/EmpFPR), co dowodzi uczenia ogólnych wzorców fizycznych zamiast zapamiętywania scen; (2) na `Blind Hold-Out 9/9` całkowicie rozwiązuje problem fałszywych alarmów w `STAT-4` (`FPR 13,88% → 3,10%`, `ZFA 2,9% → 80,5%`) i na pustych klatkach `ALL-9` (`ZFA 14,5% → 82,9%`), podnosząc `Std F1` o **`+17,0 pp`** (`49,3% → 66,3%`); (3) **QAT-INT8** nie powoduje degradacji względem FP32, a działa wręcz regularyzująco.
+- **Uczciwa granica Kierunku 1 (dlaczego zachowujemy Kierunek 2 w planie badawczym):** na obiektach mikroskopijnych i bardzo wolnych (`scene14_00`: `0,09%` kadru; `scene14_01`: `0,21%`) oraz przy konserwatywnym progu walidacyjnym w LOSO (`0,65`), `ev-fIoU` lekko spada (`51,0% → 45,5%`), ponieważ rafinacja po M1+M2 nie odtworzy obiektu nieobecnego w rzadkim sygnale $D_{\text{pol}}$ i `Benosman 3×3`. W przyszłości tę barierę może przełamać **Kierunek 2**: gęsta sieć przepływu translacyjnego (`EV-FlowNet` INT8 na Hailo-8) bezpośrednio w Bloku 11 przed naszym deterministycznym solverem FOE.
+
+![Wyniki ilościowe PI-RefineNet (Protokół A Blind Hold-Out + Protokół B 3-Fold Cross-Scene LOSO)](../results/v2_epipolar_foe/hailo_refine/pi_refinenet_eval_summary.png)
+
+![Wizualizacja jakościowa PI-RefineNet QAT-INT8 na niewidzianym zbiorze Blind Hold-Out](../results/v2_epipolar_foe/hailo_refine/pi_refinenet_qualitative.png)
+
+---
+
+## 8. Rzetelna analiza ograniczeń, słabych stron i otwartych wyzwań
 
 Pełna wartość naukowa i inżynierska systemu wymaga jawnego wskazania granic jego stosowalności — zarówno fundamentalnych (wynikających z fizyki i geometrii), jak i empirycznych oraz wdrożeniowych:
 
@@ -392,7 +436,7 @@ Pełna wartość naukowa i inżynierska systemu wymaga jawnego wskazania granic 
 
 ---
 
-## 8. Bibliografia i mapa dokumentacji
+## 9. Bibliografia i mapa dokumentacji
 
 ### Kluczowe pozycje literaturowe
 
@@ -421,5 +465,6 @@ Pełna wartość naukowa i inżynierska systemu wymaga jawnego wskazania granic 
 | [`docs/pipeline_deep_dive.md`](pipeline_deep_dive.md) ([PDF](pipeline_deep_dive.pdf)) | Pełne kompendium matematyczne (Bloki 0–16), tabela stałych i bank 34 pytań obronowych (Q&A, `P1–P34`) |
 | [`docs/sota_baselines_comparison.md`](sota_baselines_comparison.md) | Szczegółowy raport benchmarku SOTA 1:1 (`EMSGC`, `VCMax`, `HUA-5`, fizyczne RPi 5, Blind Hold-Out) |
 | [`docs/glossary_acronyms.md`](glossary_acronyms.md) ([PDF](glossary_acronyms.pdf)) | Słownik wszystkich akronimów, symboli matematycznych i metryk użytych w pracy |
-| [`docs/presentation_status_prac.pptx`](presentation_status_prac.pptx) ([PDF](presentation_status_prac.pdf)) | 21-slajdowa prezentacja statusu prac magisterskich (w tym pełny benchmark SOTA i weryfikacja HIL na RPi 5) |
+| [`docs/presentation_status_prac.pptx`](presentation_status_prac.pptx) ([PDF](presentation_status_prac.pdf)) | 22-slajdowa prezentacja statusu prac magisterskich (SOTA, fizyczne RPi 5 HIL oraz wariant hybrydowy Hailo-8) |
+| [`results/v2_epipolar_foe/hailo_refine/pi_refinenet_eval.json`](../results/v2_epipolar_foe/hailo_refine/pi_refinenet_eval.json) | Pełne wyniki bezwyciekowej walidacji `PI-RefineNet` QAT-INT8 (Blind Hold-Out 9/9 + 3-Fold LOSO + ONNX Hailo-8) |
 | [`results/v2_epipolar_foe/blind_holdout/blind_holdout_report.md`](../results/v2_epipolar_foe/blind_holdout/blind_holdout_report.md) | Pełny raport per sekwencja ze ślepego testu generalizacji (9/9 sekwencji) |

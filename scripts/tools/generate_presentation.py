@@ -48,7 +48,7 @@ WHITE = RGBColor(255, 255, 255)
 LIGHT_TEXT = RGBColor(226, 232, 240)
 ACCENT_CYAN = RGBColor(56, 189, 248)
 
-TOTAL_SLIDES = 21
+TOTAL_SLIDES = 22
 
 
 def set_bg(slide, color: RGBColor) -> None:
@@ -1301,7 +1301,52 @@ def build_presentation() -> None:
     )
 
     # =========================================================================
-    # SLAJD 21: PODSUMOWANIE I KOLEJNE KROKI (DARK NAVY CLOSING)
+    # SLAJD 21: WARIANT HYBRYDOWY — CPU + AKCELERATOR AI HAILO-8 (PI-REFINENET)
+    # =========================================================================
+    s21_hailo = prs.slides.add_slide(blank)
+    add_header_footer(
+        s21_hailo, 21, "15. ROZSZERZENIE HYBRYDOWE — CPU + AKCELERATOR AI HAILO-8 (26 TOPS)",
+        "PI-RefineNet (QAT-INT8): fizyka M1+M2 na CPU + gęsta rafinacja na Hailo-8",
+        "10-kanałowy tensor [10×120×160] ZERO GT • 341k param. (~333 KB INT8, 1,33 GOPS → <1 ms Hailo-8) • Blind Hold-Out 9/9 + 3-Fold LOSO",
+    )
+
+    add_picture_fit(
+        s21_hailo, REPO / "results/v2_epipolar_foe/hailo_refine/pi_refinenet_eval_summary.png",
+        0.42, 1.05, 12.48, 3.35, border=BORDER,
+    )
+
+    hl_headers = ["Protokół bezwyciekowy", "Wariant", "Std F1", "FPR ↓", "AllF1", "mIoU", "P=0 EmpFPR", "P=0 ZFA ↑"]
+    hl_rows = [
+        ["Hold-Out ALL-9 (2 629 ok.)", "0 NN CPU (M1+M2+M3)",      "49,3%", "8,20%", "46,5%", "23,0%", "8,71%", "14,5%"],
+        ["Hold-Out ALL-9 (2 629 ok.)", "PI-RefineNet QAT + M3",    "66,3%", "2,32%", "55,1%", "27,8%", "1,42%", "82,9%"],
+        ["Hold-Out MOV-5 (6-DoF)",     "0 NN → PI-RefineNet + M3", "43,0→55,6%", "3,66→1,70%", "40,8→49,0%", "22,4→22,5%", "4,32→1,54%", "23,8→84,8%"],
+        ["Hold-Out STAT-4 (ZUPT)",     "0 NN → PI-RefineNet + M3", "57,2→79,7%", "13,88→3,10%", "53,7→62,8%", "23,7→34,4%", "14,19→1,26%", "2,9→80,5%"],
+        ["3-Fold LOSO (0 wsp. pokoi)", "0 NN → PI-RefineNet QAT",  "53,8→63,4%", "7,11→2,65%", "50,6→55,1%", "24,2→24,1%", "7,09→1,65%", "3/3 pokoje!"],
+    ]
+    add_styled_table(
+        s21_hailo, 0.42, 4.49, 8.20, 2.46,
+        hl_headers, hl_rows,
+        [1.76, 1.48, 0.90, 0.90, 0.86, 0.78, 0.78, 0.74],
+        font_size=6.8, highlight_rows={1, 4}, highlight_bg=SOFT_GREEN, highlight_color=GREEN,
+        right_align_cols={2, 3, 4, 5, 6, 7},
+    )
+
+    add_card(
+        s21_hailo, 8.76, 4.49, 4.14, 2.46,
+        "Dowód generalizacji i gotowość Hailo-8",
+        [
+            ("Brak data leakage (potwierdzone w LOSO):",
+             "wygrywa na każdym z 3 zupełnie niewidzianych pokoi osobno (s15 +12,1 pp, s14 +6,4 pp, s13 +10,1 pp F1; FPR 2,7–4,3× niżej)."),
+            ("Koniec problemu FA w ZUPT i pustych klatkach:",
+             "STAT-4 FPR 13,88% → 3,10%, czyste klatki P=0 (ZFA) 14,5% → 82,9% (28× lepiej w ZUPT!)."),
+            ("Gotowy ONNX + uczciwa granica Kierunku 1:",
+             "7 natywnych opów Hailo-8 (1,34 MB, ORT PC 2T = 7,39 ms); mikroskopijne/wolne obiekty (s14_00/01) wymagają gęstego flow (Kierunek 2)."),
+        ],
+        accent=VIOLET, bg=SOFT_VIOLET, title_size=9.2, body_size=7.4, space_after=2.6,
+    )
+
+    # =========================================================================
+    # SLAJD 22: PODSUMOWANIE I KOLEJNE KROKI (DARK NAVY CLOSING)
     # =========================================================================
     s13 = prs.slides.add_slide(blank)
     set_bg(s13, NAVY)
@@ -1309,21 +1354,21 @@ def build_presentation() -> None:
     add_rect(s13, 0.22, 0.0, 0.06, 7.5, fill=VIOLET)
 
     add_text(s13, 0.85, 0.65, 11.5, 0.30, "PODSUMOWANIE STATUSU PRAC", size=11.0, bold=True, color=ACCENT_CYAN)
-    add_text(s13, 0.85, 1.02, 11.6, 0.55, "Kompletny system czasu rzeczywistego zweryfikowany na RPi 5 — kolejne kroki", size=20.0, bold=True, color=WHITE)
+    add_text(s13, 0.85, 1.02, 11.6, 0.55, "Kompletny system czasu rzeczywistego (CPU + Hailo-8) — kolejne kroki", size=20.0, bold=True, color=WHITE)
 
     # Lewa karta: Co jest ukończone
     add_rect(s13, 0.85, 1.90, 5.65, 3.65, fill=SLATE_DARK, border=GREEN, border_pt=1.3, rounded=True)
     add_rect(s13, 0.85, 1.90, 5.65, 0.09, fill=GREEN)
     add_text(s13, 1.10, 2.12, 5.15, 0.35, "Ukończono i zweryfikowano", size=14.0, bold=True, color=GREEN)
     add_bullets(
-        s13, 1.10, 2.55, 5.15, 2.85,
+        s13, 1.10, 2.52, 5.15, 2.95,
         [
-            ("Pełny autonomiczny potok M1+M2+M3 (DEV-10, 4 ulepszenia SOTA):", "MOV-7 F1 = 61,01%, fIoU = 43,29%, FPR = 5,99% (ALL-10: F1 = 67,79%, fIoU = 53,74%), −10,48° 3D FOE — 98,6% F1 / 95,0% fIoU vs 1:1 Oracle GT."),
-            ("Ślepy Blind Hold-Out (9 nietkniętych sekwencji, pełna dł.):", "ALL-9 fIoU = 56,6% (vs 56,0% Oracle), px-mIoU = 32,6%, MOV-5 fIoU = 45,7% (100% Oracle), C++17 2T: 5,04–6,41 ms (−15..−26%), 0 różnic."),
-            ("Bezpośredni benchmark SOTA (100 okien EVIMO2v2):", "F1 = 56,8% fix / 61,0% adapt (vs 40,4% EMSGC unsup / 26,0% VCMax), HUA-5: 39,1% raw / 51,2% d=6, ~2 770–4 850× szybciej od EMSGC (10,2 / 5,8 ms vs 28,2 s)."),
-            ("Fizyczne Raspberry Pi 5 (batch VGA + HIL 1.0× RT GenX320):", "VGA 4T: 11,17–12,24 ms (99,5% ≤wlen, 7,13 Mev/s); HIL GenX320 2T: 4,41–5,12 ms (100% ≤wlen, 0 drop, 11–20% CPU, 21–25 MB RAM, 2,11–2,40 W PMIC, 0x0); 40/40 C++17 + 41/41 Python."),
+            ("Bazowy tor 0 NN (DEV-10 + SOTA + Blind Hold-Out 9/9):", "MOV-7 F1 = 61,01%, fIoU = 43,29% (~2 770–4 850× szybciej od EMSGC); Hold-Out ALL-9: fIoU = 56,6% (100%+ Oracle GT), 0 różnic C++↔Python."),
+            ("Fizyczne Raspberry Pi 5 (batch VGA + HIL 1.0× RT GenX320):", "VGA 4T: 11,17–12,24 ms (99,5% ≤wlen, 7,13 Mev/s); HIL GenX320 2T: 4,41–5,12 ms (100% ≤wlen, 0 drop, 11–20% CPU, 21–25 MB RAM, 2,11–2,40 W PMIC, 0x0)."),
+            ("Wariant hybrydowy CPU + Hailo-8 (PI-RefineNet QAT-INT8):", "Hold-Out ALL-9: F1 49,3% → 66,3% (+17,0 pp), FPR 3,5× ↓ (2,32%), ZFA P=0: 14,5% → 82,9%; 3-Fold LOSO: +9,6 pp F1 na 3/3 niewidzianych pokojach; ONNX 1,34 MB gotowy pod DFC."),
+            ("Jakość kodu i testy:", "40/40 sekcji C++17 (ASan+UBSan, ARM64) + 43/43 testów Python (pytest); gałąź główna: hailo_new_main."),
         ],
-        size=9.4, color=LIGHT_TEXT, lead_color=WHITE, space_after=5.0,
+        size=8.9, color=LIGHT_TEXT, lead_color=WHITE, space_after=4.0,
     )
 
     # Prawa karta: Kolejne kroki
@@ -1333,11 +1378,11 @@ def build_presentation() -> None:
     add_bullets(
         s13, 7.10, 2.55, 5.15, 2.85,
         [
-            ("1. Integracja na żywo z Prophesee GenX320 (MIPI CSI-2):", "podpięcie strumienia live 320×320 do ImoPipeline (profil configs/rpi5_genx320_mipi.json, threads=2) z Auto-Sync i autokalibracją biasu."),
-            ("2. Test terenowy na robocie w ruchu jednostajnym:", "weryfikacja Visual-Inertial ZUPT oraz rozruchu ze spoczynku bez zewnętrznego Vicona."),
-            ("3. Redakcja tekstu pracy magisterskiej:", "przeniesienie gotowych tabel (DEV-10 + Blind Hold-Out 9/9 + SOTA + fizyczne RPi 5), wykresów, ablacji i analizy ograniczeń."),
+            ("1. Kompilacja .hef i benchmark fizycznego Hailo-8 (AI HAT+):", "uruchomienie scripts/hailo/compile_hef.py (DFC) oraz pomiar realnego czasu (<1 ms) i mocy PMIC PI-RefineNet na fizycznym RPi 5 + Hailo-8."),
+            ("2. Integracja na żywo z Prophesee GenX320 (MIPI CSI-2) + IMU:", "podpięcie strumienia live 320×320 do ImoPipeline (threads=2) + test terenowy w ruchu jednostajnym (Visual-Inertial ZUPT)."),
+            ("3. Opcjonalny Kierunek 2 i redakcja pracy magisterskiej:", "rozważenie gęstego EV-FlowNet w Bloku 11 oraz przeniesienie kompletnych tabel (0 NN + Hybryda Hailo-8 + HIL RPi 5) do tekstu mgr."),
         ],
-        size=10.0, color=LIGHT_TEXT, lead_color=WHITE, space_after=10.0,
+        size=9.6, color=LIGHT_TEXT, lead_color=WHITE, space_after=8.0,
     )
 
     # Dolny pasek demo na żywo

@@ -1374,6 +1374,7 @@ def detect_imo_v2(
     track_priors: Optional[List[TrackPrior]] = None,
     adaptive_thresholds: bool = True,
     adaptive_blur: bool = True,
+    return_aux_maps: bool = False,
 ) -> Dict[str, Any]:
     """Kompletny, w pełni autonomiczny potok Modułu II (1:1 odpowiednik silnika C++ `imo_detect --epipolar`).
 
@@ -1710,7 +1711,7 @@ def detect_imo_v2(
         m_ok = ok & pred_v2
         event_cluster[m_ok] = lab[cy[m_ok], cx[m_ok]]
 
-    return {
+    out_dict = {
         "pred_v1": pred_v1,
         "pred_v2": pred_v2,
         "event_cluster": event_cluster,
@@ -1729,3 +1730,7 @@ def detect_imo_v2(
         "stationary": stationary,
         "zupt_visual_override": zupt_visual_override,
     }
+    if return_aux_maps:
+        out_dict["D_map"] = D
+        out_dict["S_map"] = S
+    return out_dict

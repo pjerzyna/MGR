@@ -278,3 +278,21 @@ Po zamrożeniu wszystkich progów oraz przeliczeniu stałych kalibracyjnych wył
 - **MOVING 5 (`13_03`, `14_00`, `14_01`, `15_01`, `15_03`):** zamrożony `M1+M2+M3 Adaptive (ZERO GT)` po 4 ulepszeniach SOTA uzyskuje **`F1 = 42,6%`**, **`FPR = 3,6%`**, **`ev-fIoU = 45,7%`**, **`px-mIoU (d=0) = 29,3%`** — osiągając **`96,8%` F1 (`42,6%` vs `44,0%`)**, **`100,0%` fIoU (`45,7%` vs `45,7%`)** i **`98,7%` px-mIoU (`29,3%` vs `29,7%`)** względem **prawdziwej 1:1 górnej granicy z Viconem** (`Full Adapt + Oracle GT FOE`), oraz obniżając FPR `12×` względem `Ref A` (`42,3%`). (Dla porównania, surowy `M1+M2 Oracle 40 ms` bez M3 ma `F1 = 28,9%`, `fIoU = 34,8%`, `px-mIoU = 18,6%`.)
 - **ALL 9 (pełna długość):** **`F1 = 49,0%`**, **`FPR = 8,0%`**, **`ev-fIoU = 56,6%`**, **`AllMov F1 (0 wykluczeń) = 46,0%`**, **`px-mIoU Fast/All (d=0) = 32,6% / 21,6%`** (wobec 1:1 Oracle: `49,6% F1`, `56,0% fIoU`, `32,4% px-mIoU` — **`+0,6 pp` fIoU i `+0,2 pp` px-mIoU powyżej 1:1 Oracle!**). Wariant w 100% bez GT nawet w kalibracji (`GYRO_BIAS` ze spoczynku DEV + `LAG` z CMax DEV) uzyskuje **`F1 = 49,0%`, `fIoU = 56,3%`, `px-mIoU = 32,5%`**.
 - **Wydajność i determinizm C++17 2T:** **`5,04–6,41 ms/okno` (`2,53×–6,13×` RT)** (`−15..−26%` szybciej po ulepszeniach SOTA) oraz **`0` różnic `1T == 2T`** na wszystkich 9 sekwencjach. Szczegóły per sekwencja i audyt pustych klatek `P = 0`: `results/v2_epipolar_foe/blind_holdout/blind_holdout_report.md`.
+
+---
+
+## 9. Rozszerzenie hybrydowe CPU + akcelerator AI Hailo-8 (`PI-RefineNet` QAT-INT8)
+
+Na gałęzi `hailo_new_main` zweryfikowano opcjonalny wariant heterogeniczny łączący deterministyczną fizykę na CPU (`M1 + M2 → 10-kanałowy tensor [10, 120, 160]`, ZERO GT) z ultralekką siecią rafinacji [`PI-RefineNet`](../python/evimo2/refine_net.py) (`341k` param., `1,33 GOPS` → `< 1 ms` na Hailo-8 `26 TOPS`, wyłącznie 7 natywnych operatorów Hailo, QAT-INT8, [`models/pi_refinenet_dev10_hailo.onnx`](../models/pi_refinenet_dev10_hailo.onnx)) przed trackerem `M3 DVS-SORT`:
+
+| Protokół bezwyciekowy | Wariant | Std F1 | FPR ↓ | ev-fIoU | AllMov F1 | Gęste `cell-mIoU` | `P=0` EmpFPR ↓ | `P=0` ZFA ↑ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Protokół A: Blind Hold-Out `ALL-9`** (`2 629` ok.) | `0 NN` CPU (`M1+M2+M3`) | 49,3% | 8,20% | **57,6%** | 46,5% | 23,0% | 8,71% | 14,5% |
+| **Protokół A: Blind Hold-Out `ALL-9`** | **`PI-RefineNet` QAT-INT8 + M3** | **66,3%** *(+17,0 pp)* | **2,32%** *(3,5× ↓)* | 56,2% | **55,1%** *(+8,6 pp)* | **27,8%** *(+4,8 pp)* | **1,42%** *(6,1× ↓)* | **82,9%** *(5,7× ↑)* |
+| **Protokół A: Blind Hold-Out `MOV-5`** *(6-DoF)* | `0 NN` → **`PI-RefineNet` QAT + M3** | `43,0%` → **`55,6%`** | `3,66%` → **`1,70%`** | `46,8%` → `44,4%` | `40,8%` → **`49,0%`** | `22,4%` → **`22,5%`** | `4,32%` → **`1,54%`** | `23,8%` → **`84,8%`** |
+| **Protokół A: Blind Hold-Out `STAT-4`** *(ZUPT)* | `0 NN` → **`PI-RefineNet` QAT + M3** | `57,2%` → **`79,7%`** | `13,88%` → **`3,10%`** | `71,1%` → `71,0%` | `53,7%` → **`62,8%`** | `23,7%` → **`34,4%`** | `14,19%` → **`1,26%`** | `2,9%` → **`80,5%`** |
+| **Protokół B: 3-Fold Cross-Scene LOSO (`18` sekw.)** | `0 NN` → **`PI-RefineNet` QAT** *(0 wsp. pokoi)* | `53,8%` → **`63,4%`** *(+9,6 pp)* | `7,11%` → **`2,65%`** *(2,7× ↓)* | `51,0%` → `45,5%` | `50,6%` → **`55,1%`** | `24,2%` → `24,1%` | `7,09%` → **`1,65%`** *(4,3× ↓)* | — |
+
+- Pełny raport JSON i wykresy: `results/v2_epipolar_foe/hailo_refine/pi_refinenet_eval.json`, `pi_refinenet_eval_summary.png`, `pi_refinenet_qualitative.png`.
+
+![Wyniki PI-RefineNet (Blind Hold-Out 9/9 + 3-Fold Cross-Scene LOSO)](../results/v2_epipolar_foe/hailo_refine/pi_refinenet_eval_summary.png)
