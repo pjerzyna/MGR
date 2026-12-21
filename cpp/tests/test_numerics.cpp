@@ -2329,7 +2329,26 @@ void test_live_health_telemetry_and_corrupted_inputs() {
         assert(!out.health.rot_comp_valid);
     }
 
-    std::cout << "gap=120ms, rev-batch, clock-reset, drop=250, bias-timeout OK\n";
+    // 5. Ciągły sztorm przepełnienia bufora FIFO (std::deque bez memmove): 100 paczek po 2k na limicie 100k
+    {
+        PipelineConfig cfg_fifo = cfg;
+        cfg_fifo.event_buffer_max = 100000;
+        ImoPipeline pipe(cfg_fifo);
+        std::vector<RawEvent> pkt(2000);
+        double t_cur = 1.0;
+        for (int p = 0; p < 100; ++p) {
+            for (size_t i = 0; i < pkt.size(); ++i) {
+                pkt[i] = RawEvent{t_cur, static_cast<uint16_t>(40 + (i % 180)), static_cast<uint16_t>(40 + (i % 180)), 1};
+                t_cur += 1e-6;
+            }
+            pipe.push_events(pkt.data(), pkt.size());
+            assert(pipe.buffered_events() <= cfg_fifo.event_buffer_max);
+        }
+        assert(pipe.buffered_events() == 100000);
+        assert(pipe.total_events_dropped() == 100000);
+    }
+
+    std::cout << "gap=120ms, rev-batch, clock-reset, drop=250+deque-fifo, bias-timeout OK\n";
 }
 
 // W2: wyzwalacz przyspieszenia kątowego (stały zakręt nie odpala retry) + nieblokujący Auto-Sync w tle (auto_lag_async=true)

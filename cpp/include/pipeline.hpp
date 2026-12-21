@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -383,7 +384,10 @@ public:
         join_sync_thread();
         std::lock_guard<std::mutex> lk(ingest_mu_);
         ev_buf_.clear();
-        ev_head_ = 0;
+        slice_ev_.clear();
+        imu_t_snap_.clear();
+        imu_w_snap_.clear();
+        imu_a_snap_.clear();
         imu_ts_.clear();
         imu_cal_w_.clear();
         imu_raw_acc_.clear();
@@ -501,7 +505,7 @@ public:
             pending_events_nonmonotonic_ += internal_inversions;
             total_events_nonmonotonic_ += internal_inversions;
         }
-        if (ev_head_ < ev_buf_.size()) {
+        if (!ev_buf_.empty()) {
             const double buf_last_t = ev_buf_.back().t;
             if (batch_min_t + 0.5 < buf_last_t) {
                 // Cofnięcie zegara kamery > 0.5 s: wyczyść nieaktualny strumień, oznacz w telemetrii health
@@ -510,7 +514,6 @@ public:
                 pending_clock_reset_ = true;
                 need_temporal_reset_ = true;
                 ev_buf_.clear();
-                ev_head_ = 0;
                 stream_win_start_set_ = false;
                 clear_sync_buffers_locked();
                 need_sort_ev = (internal_inversions > 0);
@@ -521,19 +524,20 @@ public:
             }
         }
 
-        // Twarde ograniczenie pamięci na RPi 5 z jawnym zliczaniem utraconych zdarzeń w telemetrii health
-        const size_t avail = ev_buf_.size() - ev_head_;
+        // Twarde ograniczenie pamięci na RPi 5 z jawnym zliczaniem utraconych zdarzeń w telemetrii health.
+        // std::deque::erase(begin, begin+k) zwalnia przednie bloki w O(k) BEZ przesuwania (memmove) ogona —
+        // eliminuje sztorm LPDDR4X (~4 GB/s) wykryty podczas testu HIL VGA 2T na fizycznym Raspberry Pi 5!
+        const size_t avail = ev_buf_.size();
         size_t skip_incoming = 0;
         if (avail + valid_count > cfg_.event_buffer_max) {
             const size_t excess = (avail + valid_count) - cfg_.event_buffer_max;
             const size_t drop_old = std::min(avail, excess);
             if (drop_old > 0) {
-                ev_head_ += drop_old;
+                ev_buf_.erase(ev_buf_.begin(), ev_buf_.begin() + static_cast<std::ptrdiff_t>(drop_old));
                 pending_events_dropped_ += drop_old;
                 total_events_dropped_ += drop_old;
-                compact_events_locked(true);
-                if (ev_head_ < ev_buf_.size()) {
-                    stream_win_start_t_ = ev_buf_[ev_head_].t;
+                if (!ev_buf_.empty()) {
+                    stream_win_start_t_ = ev_buf_.front().t;
                     stream_win_start_set_ = true;
                 } else {
                     stream_win_start_set_ = false;
@@ -546,7 +550,6 @@ public:
             }
         }
 
-        ev_buf_.reserve(ev_buf_.size() + (valid_count - skip_incoming));
         const bool track_sync = (cfg_.auto_lag_online && !online_sync_done_ && !cfg_.no_comp && online_bias_done_);
         size_t seen_valid = 0;
         bool sync_inserted_out_of_order = false;
@@ -572,17 +575,17 @@ public:
             }
         }
 
-        if (need_sort_ev && ev_head_ < ev_buf_.size()) {
+        if (need_sort_ev && !ev_buf_.empty()) {
             std::stable_sort(
-                ev_buf_.begin() + static_cast<std::ptrdiff_t>(ev_head_),
+                ev_buf_.begin(),
                 ev_buf_.end(),
                 [](const RawEvent& a, const RawEvent& b) { return a.t < b.t; }
             );
-            if (stream_win_start_set_ && ev_buf_[ev_head_].t < stream_win_start_t_) {
-                stream_win_start_t_ = ev_buf_[ev_head_].t;
+            if (stream_win_start_set_ && ev_buf_.front().t < stream_win_start_t_) {
+                stream_win_start_t_ = ev_buf_.front().t;
             }
         }
-        if (track_sync && sync_ev_head_ < sync_ev_buf_.size()) {
+        if (track_sync && sync_ev_head_ < sync_ev_buf_.size() && !ev_buf_.empty()) {
             // Zawsze zadbaj, aby najnowszy czas był obecny na końcu sync_ev_buf_ (istotne przy stride > 1)
             const RawEvent& newest_ev = ev_buf_.back();
             if (newest_ev.t >= auto_lag_ready_after_t_ && newest_ev.t > sync_ev_buf_.back().t) {
@@ -597,19 +600,19 @@ public:
             }
             trim_sync_events_locked();
         }
-        if (!stream_win_start_set_ && ev_head_ < ev_buf_.size()) {
-            stream_win_start_t_ = ev_buf_[ev_head_].t;
+        if (!stream_win_start_set_ && !ev_buf_.empty()) {
+            stream_win_start_t_ = ev_buf_.front().t;
             stream_win_start_set_ = true;
         }
 
         // Timeout dla fazy auto_gyro_bias_online: jeśli IMU nie wystartowało, nie blokuj potoku w nieskończoność!
-        if (cfg_.auto_gyro_bias_online && !online_bias_done_ && !cfg_.no_comp && ev_head_ < ev_buf_.size()) {
+        if (cfg_.auto_gyro_bias_online && !online_bias_done_ && !cfg_.no_comp && !ev_buf_.empty()) {
             if (!bias_wait_first_ev_set_) {
-                bias_wait_first_ev_t_ = ev_buf_[ev_head_].t;
+                bias_wait_first_ev_t_ = ev_buf_.front().t;
                 bias_wait_first_ev_set_ = true;
             }
             const double wait_span = ev_buf_.back().t - bias_wait_first_ev_t_;
-            const bool buf_pressure = (ev_buf_.size() - ev_head_) >= (cfg_.event_buffer_max * 3) / 4;
+            const bool buf_pressure = ev_buf_.size() >= (cfg_.event_buffer_max * 3) / 4;
             if (wait_span >= cfg_.auto_gyro_bias_timeout_s || buf_pressure) {
                 if (bias_init_ts_.size() >= cfg_.auto_gyro_bias_min_samples) {
                     finalize_online_gyro_bias_locked();
@@ -619,7 +622,7 @@ public:
                     last_gyro_bias_est_.reason = "imu_timeout";
                     online_bias_done_ = true;
                     clear_bias_init_buffers_locked();
-                    auto_lag_ready_after_t_ = ev_buf_[ev_head_].t;
+                    auto_lag_ready_after_t_ = ev_buf_.front().t;
                 }
             }
         }
@@ -632,7 +635,7 @@ public:
     // Rozmiar aktualnie zbuforowanych zdarzeń i próbek IMU (diagnostyka telemetryczna)
     size_t buffered_events() const {
         std::lock_guard<std::mutex> lk(ingest_mu_);
-        return ev_buf_.size() - ev_head_;
+        return ev_buf_.size();
     }
 
     size_t buffered_imu() const {
@@ -703,10 +706,6 @@ public:
     // Próbuje pobrać i przetworzyć jedno gotowe okno ze strumienia (Dual-Trigger Adaptive lub Fixed).
     // Zwraca true, jeśli okno było gotowe i zostało przetworzone; false gdy trzeba poczekać na więcej danych.
     bool try_pop_window(PipelineOutput& out) {
-        std::vector<RawEvent> slice_ev;
-        std::vector<double> imu_t_snap;
-        std::vector<Vec3> imu_w_snap;
-        std::vector<Vec3> imu_a_snap;
         double t_start_win = 0.0;
         double t_end_win = 0.0;
         bool triggered_by_count = false;
@@ -758,30 +757,28 @@ public:
                 if (!online_sync_done_ && !online_sync_in_flight_) {
                     const double min_sync_t = auto_lag_ready_after_t_;
                     blocking_wait = !online_sync_nonblocking_;
-                    const std::vector<RawEvent>& src_buf =
-                        (sync_ev_head_ < sync_ev_buf_.size()) ? sync_ev_buf_ : ev_buf_;
-                    const size_t src_head =
-                        (sync_ev_head_ < sync_ev_buf_.size()) ? sync_ev_head_ : ev_head_;
+                    const bool use_sync_buf = (sync_ev_head_ < sync_ev_buf_.size());
 
-                    const double t_latest_any = (ev_head_ < ev_buf_.size())
+                    const double t_latest_any = !ev_buf_.empty()
                         ? ev_buf_.back().t
-                        : ((src_head < src_buf.size()) ? src_buf.back().t : 0.0);
+                        : (use_sync_buf ? sync_ev_buf_.back().t : 0.0);
                     const bool blocking_timed_out =
                         blocking_wait &&
                         ((sync_first_ev_set_ && (t_latest_any - sync_first_ev_t_) >= cfg_.auto_lag_blocking_timeout_s) ||
-                         ((ev_buf_.size() - ev_head_) >= (cfg_.event_buffer_max * 3) / 4));
+                         (ev_buf_.size() >= (cfg_.event_buffer_max * 3) / 4));
 
-                    if (src_head < src_buf.size() && imu_ts_.size() >= 20) {
+                    auto check_sync_ready = [&](auto it_begin, auto it_end) {
+                        if (it_begin == it_end) return;
                         auto it_start = std::lower_bound(
-                            src_buf.begin() + static_cast<std::ptrdiff_t>(src_head),
-                            src_buf.end(),
-                            min_sync_t,
+                            it_begin, it_end, min_sync_t,
                             [](const RawEvent& e, double val) { return e.t < val; }
                         );
-                        size_t avail_sync = static_cast<size_t>(std::distance(it_start, src_buf.end()));
+                        const size_t avail_sync = static_cast<size_t>(std::distance(it_start, it_end));
                         if (avail_sync >= min_sync_ev) {
-                            t_now_ev = src_buf.back().t;
-                            double span = t_now_ev - it_start->t;
+                            auto it_last = it_end;
+                            --it_last;
+                            t_now_ev = it_last->t;
+                            const double span = t_now_ev - it_start->t;
                             if (!online_sync_nonblocking_) {
                                 if (span >= cfg_.auto_lag_warmup_s || blocking_timed_out) {
                                     trigger_sync = true;
@@ -795,6 +792,16 @@ public:
                                     trigger_sync = true;
                                 }
                             }
+                        }
+                    };
+                    if (imu_ts_.size() >= 20) {
+                        if (use_sync_buf) {
+                            check_sync_ready(
+                                sync_ev_buf_.begin() + static_cast<std::ptrdiff_t>(sync_ev_head_),
+                                sync_ev_buf_.end()
+                            );
+                        } else if (!ev_buf_.empty()) {
+                            check_sync_ready(ev_buf_.begin(), ev_buf_.end());
                         }
                     }
 
@@ -835,17 +842,17 @@ public:
         // Krok 1: Krótka sekcja krytyczna — wyznaczenie granic gotowego okna i skopiowanie wycinka
         for (;;) {
             std::lock_guard<std::mutex> lk(ingest_mu_);
-            if (ev_head_ >= ev_buf_.size()) return false;
+            if (ev_buf_.empty()) return false;
             if (!stream_win_start_set_) {
-                stream_win_start_t_ = ev_buf_[ev_head_].t;
+                stream_win_start_t_ = ev_buf_.front().t;
                 stream_win_start_set_ = true;
             }
 
-            const size_t total_avail = ev_buf_.size() - ev_head_;
+            const size_t total_avail = ev_buf_.size();
             const double t_newest_ev = ev_buf_.back().t;
             t_start_win = stream_win_start_t_;
 
-            size_t slice_end_idx = ev_head_;
+            size_t slice_end_idx = 0;
             bool ready = false;
 
             if (cfg_.slice_mode == SliceMode::Adaptive) {
@@ -857,7 +864,7 @@ public:
 
                 size_t idx_dt_min = find_ev_lower_locked(t_min_end);
                 size_t idx_dt_max = find_ev_lower_locked(t_max_end);
-                size_t idx_count  = ev_head_ + std::min(total_avail, cfg_.n_target);
+                size_t idx_count  = std::min(total_avail, cfg_.n_target);
 
                 // Czy n_target został osiągnięty przed t_max_end?
                 if (total_avail >= cfg_.n_target && ev_buf_[idx_count - 1].t <= t_max_end) {
@@ -900,25 +907,26 @@ public:
                 }
             }
 
-            const size_t n_slice = (slice_end_idx > ev_head_) ? (slice_end_idx - ev_head_) : 0;
+            const size_t n_slice = slice_end_idx;
 
             // Zbyt rzadkie okno (< n_min): zlicz w telemetrii, przesuń początek i sprawdź, czy kolejne okno jest już gotowe
             if (n_slice < cfg_.n_min) {
                 ++pending_windows_skipped_;
                 if (cfg_.slice_mode == SliceMode::Adaptive) {
-                    ev_head_ = slice_end_idx;
-                    stream_win_start_t_ = (ev_head_ < ev_buf_.size()) ? std::max(t_end_win, ev_buf_[ev_head_].t) : t_end_win;
+                    ev_buf_.erase(ev_buf_.begin(), ev_buf_.begin() + static_cast<std::ptrdiff_t>(slice_end_idx));
+                    stream_win_start_t_ = !ev_buf_.empty() ? std::max(t_end_win, ev_buf_.front().t) : t_end_win;
                 } else {
                     stream_win_start_t_ = t_start_win + cfg_.step_s;
-                    ev_head_ = find_ev_lower_locked(stream_win_start_t_);
+                    const size_t drop_n = find_ev_lower_locked(stream_win_start_t_);
+                    ev_buf_.erase(ev_buf_.begin(), ev_buf_.begin() + static_cast<std::ptrdiff_t>(drop_n));
                 }
-                compact_events_locked(false);
                 continue;
             }
 
             // Skopiuj wycinek zdarzeń i lokalny fragment bufora IMU [t_start - 0.15s, t_end + 0.15s]
-            slice_ev.assign(
-                ev_buf_.begin() + static_cast<std::ptrdiff_t>(ev_head_),
+            // do reużywalnych buforów członkowskich (zero per-oknowych mmap/munmap i page-faultów!).
+            slice_ev_.assign(
+                ev_buf_.begin(),
                 ev_buf_.begin() + static_cast<std::ptrdiff_t>(slice_end_idx)
             );
 
@@ -931,12 +939,16 @@ public:
                 if (it1 != imu_ts_.end()) ++it1;
                 size_t k0 = static_cast<size_t>(std::distance(imu_ts_.begin(), it0));
                 size_t k1 = static_cast<size_t>(std::distance(imu_ts_.begin(), it1));
-                imu_t_snap.assign(imu_ts_.begin() + static_cast<std::ptrdiff_t>(k0),
-                                  imu_ts_.begin() + static_cast<std::ptrdiff_t>(k1));
-                imu_w_snap.assign(imu_cal_w_.begin() + static_cast<std::ptrdiff_t>(k0),
-                                  imu_cal_w_.begin() + static_cast<std::ptrdiff_t>(k1));
-                imu_a_snap.assign(imu_raw_acc_.begin() + static_cast<std::ptrdiff_t>(k0),
-                                  imu_raw_acc_.begin() + static_cast<std::ptrdiff_t>(k1));
+                imu_t_snap_.assign(imu_ts_.begin() + static_cast<std::ptrdiff_t>(k0),
+                                   imu_ts_.begin() + static_cast<std::ptrdiff_t>(k1));
+                imu_w_snap_.assign(imu_cal_w_.begin() + static_cast<std::ptrdiff_t>(k0),
+                                   imu_cal_w_.begin() + static_cast<std::ptrdiff_t>(k1));
+                imu_a_snap_.assign(imu_raw_acc_.begin() + static_cast<std::ptrdiff_t>(k0),
+                                   imu_raw_acc_.begin() + static_cast<std::ptrdiff_t>(k1));
+            } else {
+                imu_t_snap_.clear();
+                imu_w_snap_.clear();
+                imu_a_snap_.clear();
             }
 
             // Pobierz i wyzeruj liczniki zdarzeń zdrowia nagromadzone przed tym oknem
@@ -951,15 +963,15 @@ public:
             pending_windows_skipped_ = 0;
             pending_clock_reset_ = false;
 
-            // Przesuń głowicę bufora zdarzeń na następne okno
+            // Przesuń początek kolejki std::deque w O(k) BEZ memmove ogona
             if (cfg_.slice_mode == SliceMode::Adaptive) {
-                ev_head_ = slice_end_idx;
+                ev_buf_.erase(ev_buf_.begin(), ev_buf_.begin() + static_cast<std::ptrdiff_t>(slice_end_idx));
                 stream_win_start_t_ = t_end_win;
             } else {
                 stream_win_start_t_ = t_start_win + cfg_.step_s;
-                ev_head_ = find_ev_lower_locked(stream_win_start_t_);
+                const size_t drop_n = find_ev_lower_locked(stream_win_start_t_);
+                ev_buf_.erase(ev_buf_.begin(), ev_buf_.begin() + static_cast<std::ptrdiff_t>(drop_n));
             }
-            compact_events_locked(false);
             break;
         }
 
@@ -967,13 +979,13 @@ public:
         const double wlen = std::max(t_end_win - t_start_win, 1e-6);
         const double tc = 0.5 * (t_start_win + t_end_win);
         out = process_raw_slice(
-            slice_ev.size(),
-            [&](size_t i) { return slice_ev[i].t; },
-            [&](size_t i) { return static_cast<float>(slice_ev[i].x); },
-            [&](size_t i) { return static_cast<float>(slice_ev[i].y); },
-            [&](size_t i) { return slice_ev[i].p; },
+            slice_ev_.size(),
+            [&](size_t i) { return slice_ev_[i].t; },
+            [&](size_t i) { return static_cast<float>(slice_ev_[i].x); },
+            [&](size_t i) { return static_cast<float>(slice_ev_[i].y); },
+            [&](size_t i) { return slice_ev_[i].p; },
             t_start_win, tc, wlen, triggered_by_count,
-            imu_t_snap.data(), imu_w_snap.data(), imu_a_snap.data(), imu_t_snap.size(),
+            imu_t_snap_.data(), imu_w_snap_.data(), imu_a_snap_.data(), imu_t_snap_.size(),
             nullptr
         );
         out.health.events_dropped = pending_health.events_dropped;
@@ -1330,25 +1342,12 @@ public:
 private:
     size_t find_ev_lower_locked(double t_target) const {
         auto it = std::lower_bound(
-            ev_buf_.begin() + static_cast<std::ptrdiff_t>(ev_head_),
+            ev_buf_.begin(),
             ev_buf_.end(),
             t_target,
             [](const RawEvent& e, double val) { return e.t < val; }
         );
         return static_cast<size_t>(std::distance(ev_buf_.begin(), it));
-    }
-
-    void compact_events_locked(bool force) {
-        if (ev_head_ == 0) return;
-        if (ev_head_ >= ev_buf_.size()) {
-            ev_buf_.clear();
-            ev_head_ = 0;
-            return;
-        }
-        if (force || ev_head_ >= 32768 || ev_head_ * 2 >= ev_buf_.size()) {
-            ev_buf_.erase(ev_buf_.begin(), ev_buf_.begin() + static_cast<std::ptrdiff_t>(ev_head_));
-            ev_head_ = 0;
-        }
     }
 
     void trim_imu_locked() {
@@ -1453,8 +1452,8 @@ private:
                 [](const RawEvent& e, double val) { return e.t < val; }
             );
             ev_snap.assign(it, sync_ev_buf_.end());
-        } else if (ev_head_ < ev_buf_.size()) {
-            size_t start_idx = std::max(ev_head_, find_ev_lower_locked(min_event_t));
+        } else if (!ev_buf_.empty()) {
+            size_t start_idx = find_ev_lower_locked(min_event_t);
             if (start_idx < ev_buf_.size()) {
                 ev_snap.assign(ev_buf_.begin() + static_cast<std::ptrdiff_t>(start_idx), ev_buf_.end());
             }
@@ -1601,13 +1600,12 @@ private:
         auto_lag_ready_after_t_ = t_bias_end;
         clear_sync_buffers_locked();
         // Oczyść stary backlog zdarzeń z fazy statycznego rozruchu (t < t_bias_end), aby nie przetwarzać starego ogona
-        if (cfg_.auto_gyro_bias_flush_events && ev_head_ < ev_buf_.size()) {
+        if (cfg_.auto_gyro_bias_flush_events && !ev_buf_.empty()) {
             size_t new_head = find_ev_lower_locked(t_bias_end);
-            if (new_head > ev_head_) {
-                ev_head_ = new_head;
-                compact_events_locked(true);
-                if (ev_head_ < ev_buf_.size()) {
-                    stream_win_start_t_ = ev_buf_[ev_head_].t;
+            if (new_head > 0) {
+                ev_buf_.erase(ev_buf_.begin(), ev_buf_.begin() + static_cast<std::ptrdiff_t>(new_head));
+                if (!ev_buf_.empty()) {
+                    stream_win_start_t_ = ev_buf_.front().t;
                     stream_win_start_set_ = true;
                 } else {
                     stream_win_start_set_ = false;
@@ -1615,8 +1613,8 @@ private:
             }
         }
         // Jeśli zostały już świeże zdarzenia >= t_bias_end i włączono auto_lag_online, przenieś je do sync_ev_buf_
-        if (cfg_.auto_lag_online && !online_sync_done_ && !cfg_.no_comp && ev_head_ < ev_buf_.size()) {
-            size_t start_sync = std::max(ev_head_, find_ev_lower_locked(auto_lag_ready_after_t_));
+        if (cfg_.auto_lag_online && !online_sync_done_ && !cfg_.no_comp && !ev_buf_.empty()) {
+            size_t start_sync = find_ev_lower_locked(auto_lag_ready_after_t_);
             if (start_sync < ev_buf_.size()) {
                 sync_ev_buf_.assign(ev_buf_.begin() + static_cast<std::ptrdiff_t>(start_sync), ev_buf_.end());
                 sync_ev_head_ = 0;
@@ -1658,13 +1656,16 @@ private:
     std::vector<float> xs_, ys_;
     std::vector<double> te_;
     std::vector<uint8_t> pol_;
+    std::vector<RawEvent> slice_ev_;
+    std::vector<double> imu_t_snap_;
+    std::vector<Vec3> imu_w_snap_;
+    std::vector<Vec3> imu_a_snap_;
     bool has_last_processed_tc_ = false;
     double last_processed_tc_ = 0.0;
 
     // Wątkowo bezpieczne kolejki wejściowe dla trybu strumieniowego LIVE (MIPI DVS + IMU)
     mutable std::mutex ingest_mu_;
-    std::vector<RawEvent> ev_buf_;
-    size_t ev_head_ = 0;
+    std::deque<RawEvent> ev_buf_;
     std::vector<RawEvent> sync_ev_buf_;
     size_t sync_ev_head_ = 0;
     size_t sync_ev_stride_ = 1;

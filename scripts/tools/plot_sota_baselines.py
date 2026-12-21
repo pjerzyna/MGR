@@ -66,7 +66,7 @@ def main() -> None:
     specs = [
         ("ours_adaptive_tau03", f"Ours adapt*\n({_pl(m7['ours_adaptive_tau03']['mean_ms'])} ms | {_pl(m7['ours_adaptive_tau03']['f1']*100)}%)", "#059669", "*", 175, (4.3, 66.8), "left"),
         ("ours_fixed_tau03",    f"Ours fix τ=0,30\n({_pl(m7['ours_fixed_tau03']['mean_ms'])} ms | {_pl(m7['ours_fixed_tau03']['f1']*100)}%)", "#1D4ED8", "o", 110, (120.0, 66.5), "left"),
-        ("ours_fixed_tau05",    f"Ours fix τ=0,50\n({_pl(m7['ours_fixed_tau05']['mean_ms'])} ms | FPR {_pl(m7['ours_fixed_tau05']['fpr']*100, 2)}%)", "#0284C7", "s", 85, (4.3, 47.0), "left"),
+        ("ours_fixed_tau05",    f"Ours fix τ=0,50\n({_pl(m7['ours_fixed_tau05']['mean_ms'])} ms | FPR {_pl(m7['ours_fixed_tau05']['fpr']*100, 2)}%)", "#0284C7", "s", 85, (3.85, 46.2), "left"),
         ("vcmax_imu",           f"VCMax-IMU\n({_pl(m7['vcmax_imu']['mean_ms'])} ms | {_pl(m7['vcmax_imu']['f1']*100)}%)", "#D97706", "^", 100, (14.5, 35.8), "center"),
         ("vcmax_cmax",          f"VCMax-CMax\n({int(round(m7['vcmax_cmax']['mean_ms']))} ms | {_pl(m7['vcmax_cmax']['f1']*100)}%)", "#EA580C", "D", 92, (381.0, 35.2), "center"),
         ("emsgc_unsupervised",  f"EMSGC unsup\n({_pl(ems_s)} s | {_pl(m7['emsgc_unsupervised']['f1']*100)}%)", "#DC2626", "v", 100, (11500.0, 31.0), "center"),

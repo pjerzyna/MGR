@@ -56,6 +56,9 @@ if(EVIMO2_BUILD_APPS)
 
     add_executable(imo_detect apps/imo_detect/main.cpp)
     target_link_libraries(imo_detect PRIVATE evimo2_core)
+
+    add_executable(hil_replay apps/hil_replay/main.cpp)
+    target_link_libraries(hil_replay PRIVATE evimo2_core)
 endif()
 
 # ---------------------------------------------------------------------------

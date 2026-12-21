@@ -48,7 +48,7 @@ WHITE = RGBColor(255, 255, 255)
 LIGHT_TEXT = RGBColor(226, 232, 240)
 ACCENT_CYAN = RGBColor(56, 189, 248)
 
-TOTAL_SLIDES = 19
+TOTAL_SLIDES = 21
 
 
 def set_bg(slide, color: RGBColor) -> None:
@@ -508,7 +508,7 @@ def build_presentation() -> None:
         [
             "NASZ POTOK (DVS + IMU)\nM1 + M2 + M3 (ZERO GT)",
             "SO(3) IMU + Auto-Sync + ON/OFF D_pol + GLRT ZUPT + Benosman OLS/R² + Yuan L2-SVM + AdaptNF + Ray-Space DVS-SORT",
-            "Niższe surowe IoU (38,4% HUA-5) niż GPU VecKM; fundamentalna ślepa plama epipolarna bez głębi Z",
+            "Niższe surowe IoU (39,1% HUA-5) niż GPU VecKM; fundamentalna ślepa plama epipolarna bez głębi Z",
             "11,2–12,2 ms RPi 5\n4,9–6,2 ms x86 (4T)",
         ],
     ]
@@ -991,13 +991,13 @@ def build_presentation() -> None:
         "ALL-10 fIoU", "Czas CPU", "RT (40 ms)",
     ]
     sota_rows = [
-        ["Ours M1+M2+M3 (fixed 40 ms, τ=0,30)",        "DVS+IMU",   "59,4%", "7,40%",  "48,0%", "39,0%", "59,7%", "12,8 ms",    "0,32×"],
-        ["Ours M1+M2+M3 (fixed 40 ms, τ=0,50)",        "DVS+IMU",   "58,4%", "1,68%",  "36,5%", "36,4%", "45,3%", "12,8 ms",    "0,32×"],
+        ["Ours M1+M2+M3 (fixed 40 ms, τ=0,30)",        "DVS+IMU",   "56,8%", "8,33%",  "44,3%", "32,2%", "57,1%", "10,2 ms",    "0,25×"],
+        ["Ours M1+M2+M3 (fixed 40 ms, τ=0,50)",        "DVS+IMU",   "56,9%", "1,89%",  "35,0%", "32,1%", "44,3%", "10,2 ms",    "0,25×"],
         ["EMSGC — unsupervised (oficjalny C++)",       "DVS (0 GT)","40,4%", "18,78%", "39,9%", "19,3%", "46,8%", "28 208 ms",  "705,2×"],
         ["EMSGC — oracle-match (oficjalny C++)",       "DVS+orc.",  "47,9%", "20,09%", "48,1%", "21,8%", "59,6%", "28 208 ms",  "705,2×"],
         ["VCMax-CMax (4-DoF repro CVPRW '25)",         "DVS (0 GT)","26,0%", "38,64%", "32,0%", "15,6%", "39,1%", "380,7 ms",   "9,52×"],
-        ["VCMax-IMU (SO(3) repro CVPRW '25)",          "DVS+IMU",   "26,6%", "34,92%", "31,1%", "14,3%", "38,2%", "21,6 ms",    "0,54×"],
-        ["Kontrola: Ours adaptive 15–40 ms (pełne 2,4 s)", "DVS+IMU", "60,4%", "5,98%", "42,3%", "34,9%", "52,5%", "7,4 ms",    "0,19×"],
+        ["VCMax-IMU (SO(3) repro CVPRW '25)",          "DVS+IMU",   "26,6%", "34,92%", "31,1%", "14,3%", "38,2%", "21,7 ms",    "0,54×"],
+        ["Kontrola: Ours adaptive 15–40 ms (pełne 2,4 s)", "DVS+IMU", "61,0%", "5,99%", "43,2%", "34,7%", "53,7%", "5,8 ms",    "0,15×"],
     ]
     add_styled_table(
         s14_b, 0.50, 4.38, 12.33, 2.58,
@@ -1022,14 +1022,14 @@ def build_presentation() -> None:
         s15_b, 0.50, 1.18, 6.00, 4.78,
         "CO BYŁO LEPSZE W NASZYM POTOKU (M1+M2+M3)",
         [
-            ("Czas CPU — przewaga 30× do 2 200× (3 810× adapt):",
-             "12,8 ms (fixed) i 7,4 ms (adapt) na MOVING 7 vs 381 ms (VCMax-CMax) i 28 208 ms (EMSGC przy 30k; bez limitu aż 221,6 s/okno z +9,8 pp gorszym FPR!). Przetwarzamy 100% zdarzeń."),
+            ("Czas CPU — przewaga 37× do 2 770× (4 850× adapt):",
+             "10,2 ms (fixed) i 5,8 ms (adapt) na MOVING 7 vs 381 ms (VCMax-CMax) i 28 208 ms (EMSGC przy 30k; bez limitu aż 221,6 s/okno z +9,8 pp gorszym FPR!). Przetwarzamy 100% zdarzeń."),
             ("FPR i precyzja w ruchu (MOVING 7):",
-             "FPR = 7,40% (1,68% przy τ=0,50) i F1 = 59,4% wobec 18,8–20,1% FPR (F1 40,4–47,9%) w EMSGC oraz 34,9–38,6% FPR (F1 26,0–26,6%) w VCMax."),
+             "FPR = 8,33% (1,89% przy τ=0,50; 5,99% adapt) i F1 = 56,8–61,0% wobec 18,8–20,1% FPR (F1 40,4–47,9%) w EMSGC oraz 34,9–38,6% FPR (F1 26,0–26,6%) w VCMax."),
             ("Surowe IoU raw (d=0, v>0,05 — zero dylatacji):",
-             "39,0% na MOVING 7 (47,9% ALL-10) wobec 19,3–21,8% w EMSGC i 14,3–15,6% w VCMax — nasze maski są wyraźnie bardziej zwarte bez sztucznej dylatacji."),
-            ("Trudna paralaksa 6-DoF (Kat. III):",
-             "najsilniejsza przewaga na scene13_01 (37,1% vs 20,0% EMSGC unsup / 15,5% VCMax) oraz scene13_05 (48,1% przy τ=0,50 vs 25,9% / 25,3%) — empirycznie potwierdza przewagę geometrii epipolarnej FOE nad 4-DoF CMax bez głębi."),
+             "32,2% fixed / 34,7% adapt na MOVING 7 (43,9% ALL-10; 76,3% na scene13_00!) wobec 19,3–21,8% w EMSGC i 14,3–15,6% w VCMax — zwarte maski bez sztucznej dylatacji."),
+            ("Trudna paralaksa 6-DoF (Kat. III) i HUA-5:",
+             "wygrana na scene15_02 (68,0% vs 65,9% oracle), scene13_05 (48,1% przy τ=0,50 vs 25,9%/25,3%) oraz HUA-5 d=6 (51,2% adapt vs 50,2% EMSGC oracle) — geometria FOE bije 4-DoF CMax."),
         ],
         accent=GREEN, bg=SOFT_GREEN, title_size=10.8, body_size=9.4, space_after=7.5,
     )
@@ -1039,12 +1039,12 @@ def build_presentation() -> None:
         s15_b, 6.83, 1.18, 6.00, 4.78,
         "CO BYŁO GORSZE / GDZIE RYWALE BYLI RÓWNI LUB LEPSI",
         [
-            ("Remis w fIoU (d=6) z EMSGC (oracle) i wyższy Recall EMSGC:",
-             "przy wyroczni ID klastrów EMSGC wyrównuje fIoU (48,1% vs 48,0% na MOV-7; 59,6% vs 59,7% ALL-10), ma wyższy Recall (84,3% vs 74,0%), a na HUA-5 lekko wyprzedza nas w fIoU (50,2% vs 48,4% fixed / 50,0% adapt)."),
-            ("Pojedyncze sekwencje wygrane przez EMSGC:",
-             "scene14_04 (EMSGC unsup 36,6% / oracle 42,0% vs nasze 31,3% fIoU), scene13_00 (IoU raw 75,2% vs 68,9%), oraz w trybie oracle: scene15_05 (88,9% vs 80,7% fIoU) i scene15_02 (81,5% vs 77,1% F1)."),
+            ("Wyższe fIoU (d=6) i Recall w EMSGC (oracle) na 70 ok. fixed:",
+             "przy wyroczni ID klastrów EMSGC wyprzedza nasz wariant fixed 40 ms w fIoU d=6 (48,1% vs 44,3% MOV-7; 59,6% vs 57,1% ALL-10) i ma wyższy Recall (84,3% vs 74,1%)."),
+            ("Pojedyncze sekwencje wygrane przez EMSGC (fixed 40 ms):",
+             "scene14_04 (EMSGC unsup 36,6% / oracle 42,0% vs nasze 28,6% fIoU), scene13_02 (75,4% vs 65,3% na 1 oknie), oraz w trybie oracle: scene15_05 (88,9% vs 80,7%) i scene14_03 (48,8% vs 45,1%)."),
             ("Wyższy FPR w spoczynku (STATIC 3 ZUPT) dla τ=0,30:",
-             "nasz potok ma 31,6% FPR (scene15_05: 50,9%, scene6_03: 39,8%), podczas gdy VCMax uzyskuje 14,8–16,6% FPR, a EMSGC oracle 15,5% — wyraźne pole do strojenia progu w ZUPT."),
+             "nasz potok ma 31,6% FPR (scene15_05: 50,9%, scene6_03: 39,9%), podczas gdy VCMax uzyskuje 14,8–16,6% FPR, a EMSGC oracle 15,5% — wyraźne pole do strojenia progu w ZUPT."),
             ("Kontekst sensoryczny i ograniczenia baz:",
              "EMSGC osiąga te wyniki bez IMU (trudniejsze zadanie czysto wizyjne), a VCMax bez mapy głębi GT traci przy paralaksie 6-DoF (w CVPRW '25 korzystał z głębi GT + Vicona)."),
         ],
@@ -1061,8 +1061,8 @@ def build_presentation() -> None:
     add_text(
         s15_b, 0.68, 6.44, 11.98, 0.48,
         "Żadna z badanych klasycznych metod CMax nie łączy jednocześnie odporności na paralaksę 6-DoF z czasem rzeczywistym na CPU: "
-        "EMSGC dorównuje jakością fIoU wyłącznie przy wyroczni klastrów kosztem ~28 s/okno (offline), VCMax bez głębi GT generuje ~35–39% FPR w ruchu, "
-        "natomiast nasz potok M1+M2+M3 daje najlepszy bilans F1/FPR/IoU raw w 7,4–12,8 ms — przy jasno wskazanym zadaniu obniżenia FPR w trybie ZUPT.",
+        "EMSGC wygrywa w fIoU wyłącznie przy wyroczni klastrów kosztem ~28 s/okno (offline), VCMax bez głębi GT generuje ~35–39% FPR w ruchu, "
+        "natomiast nasz potok M1+M2+M3 daje najlepszy bilans F1/FPR/IoU raw w 5,8–10,2 ms — przy jasno wskazanym zadaniu obniżenia FPR w trybie ZUPT.",
         size=8.6, color=SLATE_DARK,
     )
 
@@ -1085,12 +1085,12 @@ def build_presentation() -> None:
     # Dolna lewa kolumna: kompaktowa tabela per sekwencja HUA-5
     h5_headers = ["Sekw. HUA-5", "VCMax-IMU", "EMSGC unsup", "Ours adapt", "EMSGC orc.", "Hua '25 GPU"]
     h5_rows = [
-        ["13-00 (ZUPT)",   "48,2%", "74,5%", "64,2% (8,3 ms)", "74,5%", "82,2%"],
-        ["14-05 (Rot.)",   "19,2%", "21,9%", "30,7% (6,0 ms)", "23,2%", "75,7%"],
-        ["14-04 (Rot.)",   "19,6%", "21,8%", "25,2% (7,2 ms)", "26,3%", "73,4%"],
-        ["14-03 (6-DoF)",  "21,4%", "28,5%", "31,0% (4,9 ms)", "38,7%", "79,6%"],
-        ["13-05 (6-DoF)",  "21,2%", "23,3%", "40,8% (10,8 ms)", "35,5%", "76,2%"],
-        ["Średnia HUA-5",  "25,9%", "34,0%", "38,4% (7,5 ms)", "39,7%", "77,4%"],
+        ["13-00 (ZUPT)",   "48,2%", "74,5%", "67,1% (6,8 ms)", "74,5%", "82,2%"],
+        ["14-05 (Rot.)",   "19,2%", "21,9%", "30,1% (5,1 ms)", "23,2%", "75,7%"],
+        ["14-04 (Rot.)",   "19,6%", "21,8%", "26,2% (5,9 ms)", "26,3%", "73,4%"],
+        ["14-03 (6-DoF)",  "21,4%", "28,5%", "31,6% (4,2 ms)", "38,7%", "79,6%"],
+        ["13-05 (6-DoF)",  "21,2%", "23,3%", "40,6% (8,3 ms)", "35,5%", "76,2%"],
+        ["Średnia HUA-5",  "25,9%", "34,0%", "39,1% (6,0 ms)", "39,7%", "77,4%"],
     ]
     add_styled_table(
         s16_b, 0.50, 4.42, 7.42, 2.52,
@@ -1103,14 +1103,14 @@ def build_presentation() -> None:
     # Dolna prawa kolumna: uczciwa interpretacja luki CPU vs GPU
     add_card(
         s16_b, 8.10, 4.42, 4.73, 2.52,
-        "Co wyjaśnia lukę 38,4% vs 77,4% Hua '25?",
+        "Co wyjaśnia lukę 39,1% vs 77,4% Hua '25?",
         [
             ("Pasmo metod 0 NN / 0 GPU:",
-             "wszystkie klasyczne algorytmy CPU lądują w 25,9–39,7% (nawet EMSGC w 27,7 s: 34,0% unsup / 39,7% oracle) — nasz potok jest na górnej granicy metod bez sieci w 7,5 ms."),
+             "wszystkie klasyczne algorytmy CPU lądują w 25,9–39,7% (nawet EMSGC w 27,7 s: 34,0% unsup / 39,7% oracle) — nasz potok daje 39,1% w 6,0 ms (i wygrywa d=6: 51,2% vs 50,2%!)."),
             ("Cena braku GPU VecKM Flow:",
              "Hua używa nadzorowanej sieci gęstego przepływu na GPU i iteracyjnego scalania offline (brak RT); my stawiamy na determinizm i zweryfikowane 1,24–1,99× RT (99,5% ≤w) na fizycznym RPi 5."),
             ("Uczciwe zastrzeżenie:",
-             "liczby Hua pochodzą z publikacji (nie podano wprost left_camera vs samsung_mono); na 13-00 CNN Jiang (VISAPP '24) ma 77,9% IoU (u nas d=6: 78,1%)."),
+             "liczby Hua pochodzą z publikacji (nie podano wprost left_camera vs samsung_mono); na 13-00 CNN Jiang (VISAPP '24) ma 77,9% IoU (u nas d=6: 83,9%)."),
         ],
         accent=VIOLET, bg=SOFT_VIOLET, title_size=10.1, body_size=8.3, space_after=3.5,
     )
@@ -1211,7 +1211,97 @@ def build_presentation() -> None:
     )
 
     # =========================================================================
-    # SLAJD 19: PODSUMOWANIE I KOLEJNE KROKI (DARK NAVY CLOSING)
+    # SLAJD 19: WERYFIKACJA HIL 1.0x RT — PROFILE GENX320 vs VGA, MOC PMIC, CPU/RAM
+    # =========================================================================
+    s19_hil = prs.slides.add_slide(blank)
+    add_header_footer(
+        s19_hil, 19, "14b. WERYFIKACJA STRUMIENIOWA HIL — RASPBERRY PI 5 (1.0× RT)",
+        "HIL Real-Time Replay na RPi 5: GenX320 (320×320) vs VGA, moc PMIC i RAM",
+        "3-wątkowy strumień 1.0× RT (MIPI 2 ms + IMU 1 kHz → ImoPipeline) • ondemand • Idle PMIC = 1,63 W • throttled = 0x0 we wszystkich 8 testach",
+    )
+
+    add_picture_fit(
+        s19_hil, REPO / "results/v2_epipolar_foe/sota_eval/rpi5_hil_profiles.png",
+        0.42, 1.04, 8.68, 5.92, border=BORDER,
+    )
+
+    add_card(
+        s19_hil, 9.22, 1.04, 3.66, 3.36,
+        "Prophesee GenX320 (320×320)",
+        [
+            ("100,0% okien ≤ wlen i 0 dropów (4/4 testy):",
+             "docelowy 2T: 4,41–5,12 ms (2,94–4,76× RT), E2E 6,4–7,2 ms (p95 ≤ 8,9 ms); działa nawet na 1 rdzeniu (1T: 6,60 ms, 11,4 MB RAM)!"),
+            ("Ogromny zapas SoC i niska moc:",
+             "11,4–19,7% CPU całego SoC (>3 wolne rdzenie!) oraz zaledwie 2,11–2,40 W PMIC (+0,48..+0,77 W ponad 1,63 W idle, T_max ≤ 54,3°C)."),
+            ("Test stresowy 5,73 Mev/s w 320×320:",
+             "100% zdarzeń VGA (genx320_scale): 6,91 ms (12,44 Mev/s), 100% ≤ wlen, 0 dropów, 27,4% SoC."),
+            ("Online Auto-Sync ASYNC w locie:",
+             "wyznaczony bez blokowania (d = −7,26 / −14,13 ms, CMax OK)."),
+        ],
+        accent=GREEN, bg=SOFT_GREEN, title_size=9.6, body_size=7.7, space_after=2.8,
+    )
+
+    add_card(
+        s19_hil, 9.22, 4.52, 3.66, 2.44,
+        "Zysk diagnostyczny HIL (std::deque)",
+        [
+            ("Bug wykryty WYŁĄCZNIE na RPi 5 HIL:",
+             "kolejka std::vector + compact_events_locked na limicie 500k robiła memmove 3,9 GB/s (500 Hz) na VGA 2T (31,1 ms, 268% CPU, 53,6% dropów)."),
+            ("Naprawa std::deque + reużywalny slice_ev_:",
+             "O(k) bez memmove → VGA 2T 2,11× szybciej (14,7 ms), E2E 4,34× niżej (73,5 ms), CPU 198%, dropy 16,9× mniej (3,17%)."),
+        ],
+        accent=AMBER, bg=SOFT_AMBER, title_size=9.5, body_size=7.7, space_after=2.8,
+    )
+
+    # =========================================================================
+    # SLAJD 20: TELEMETRIA HIL 2 Hz — SZEREGI CZASOWE CPU(t), RAM(t), PMIC(t), TEMP(t)
+    # =========================================================================
+    s20_ts = prs.slides.add_slide(blank)
+    add_header_footer(
+        s20_ts, 20, "14c. TELEMETRIA CZASOWA HIL — RASPBERRY PI 5 (2 Hz, 20 s CIĄGŁEGO STRUMIENIA)",
+        "Przebiegi czasowe CPU(t), sterty RAM(t), mocy PMIC(t) i temperatury na RPi 5",
+        "Ciągłe odtwarzanie scene13_01 (1.0× RT, do 3 pętli = 20 s, >114 mln zdarzeń VGA / 42,6 mln GenX320) • brak wycieków pamięci i throttlingu",
+    )
+
+    add_picture_fit(
+        s20_ts, REPO / "results/v2_epipolar_foe/sota_eval/rpi5_hil_timeseries.png",
+        0.42, 1.04, 8.38, 5.92, border=BORDER,
+    )
+
+    hil_headers = ["Profil HIL", "Comp", "E2E p50", "CPU%", "RAM", "PMIC"]
+    hil_rows = [
+        ["GenX320 2T (2,1M)",  "5,1 ms",  "7,2 ms",  "19,7%", "24,8 MB", "2,40 W"],
+        ["GenX320 1T (2,1M)",  "6,6 ms",  "8,6 ms",  "13,9%", "11,4 MB", "2,48 W"],
+        ["GenX320* (5,7M)",    "6,9 ms",  "9,6 ms",  "27,4%", "19,1 MB", "3,02 W"],
+        ["GenX320 s14 2T",     "4,4 ms",  "6,4 ms",  "11,4%", "25,3 MB", "2,11 W"],
+        ["VGA 4T s14 (2,9M)",  "12,3 ms", "21,7 ms", "46,4%", "34,0 MB", "3,28 W"],
+        ["VGA 4T s13 (5,7M)",  "13,9 ms", "29,7 ms", "80,5%", "35,5 MB", "4,55 W"],
+        ["VGA 2T s13 (5,7M)",  "14,7 ms", "73,5 ms", "49,5%", "35,1 MB", "3,92 W"],
+    ]
+    add_styled_table(
+        s20_ts, 8.92, 1.04, 3.96, 2.74,
+        hil_headers, hil_rows,
+        [1.12, 0.52, 0.56, 0.52, 0.66, 0.58],
+        font_size=6.9, highlight_rows={0, 3}, highlight_bg=SOFT_GREEN, highlight_color=GREEN,
+        right_align_cols={1, 2, 3, 4, 5},
+    )
+
+    add_card(
+        s20_ts, 8.92, 3.92, 3.96, 3.04,
+        "Stabilność długoczasowa i metodologia",
+        [
+            ("Płaska sterta RAM RssAnon (0 wycieków):",
+             "po rozruchu pamięć nie rośnie przez całe 20 s: 11,4 MB (GenX320 1T), 21,2 MB (GenX320 2T), 35,1–35,5 MB (VGA)."),
+            ("Bezpieczeństwo termiczne (Active Cooler):",
+             "51–58°C przy 80°C progu throttlingu (>21°C zapasu, throttled=0x0 w 100% próbek)."),
+            ("Uczciwy zakres testu HIL:",
+             "Real-Time Dataset Replay bez fizycznego sterownika MIPI CSI-2/I2C; moc z ADC PMIC SoC (nie obejmuje strat zasilacza 5 V i samej matrycy DVS)."),
+        ],
+        accent=BLUE, bg=SOFT_BLUE, title_size=9.4, body_size=7.6, space_after=2.8,
+    )
+
+    # =========================================================================
+    # SLAJD 21: PODSUMOWANIE I KOLEJNE KROKI (DARK NAVY CLOSING)
     # =========================================================================
     s13 = prs.slides.add_slide(blank)
     set_bg(s13, NAVY)
@@ -1230,8 +1320,8 @@ def build_presentation() -> None:
         [
             ("Pełny autonomiczny potok M1+M2+M3 (DEV-10, 4 ulepszenia SOTA):", "MOV-7 F1 = 61,01%, fIoU = 43,29%, FPR = 5,99% (ALL-10: F1 = 67,79%, fIoU = 53,74%), −10,48° 3D FOE — 98,6% F1 / 95,0% fIoU vs 1:1 Oracle GT."),
             ("Ślepy Blind Hold-Out (9 nietkniętych sekwencji, pełna dł.):", "ALL-9 fIoU = 56,6% (vs 56,0% Oracle), px-mIoU = 32,6%, MOV-5 fIoU = 45,7% (100% Oracle), C++17 2T: 5,04–6,41 ms (−15..−26%), 0 różnic."),
-            ("Bezpośredni benchmark SOTA (100 okien EVIMO2v2):", "F1 = 59,4% (vs 40,4% EMSGC unsup / 26,0% VCMax), FPR = 7,4%, ~2 200× szybciej od EMSGC (12,8 ms vs 28,2 s)."),
-            ("Fizyczne Raspberry Pi 5 (C++17 STL, pełne VGA 640×480):", "4T: 11,17–12,24 ms (1,24–1,99× RT, 99,5% ≤wlen, 100% na s13_01, 7,13 Mev/s, 54,3°C, 0x0); 2T/3T (+1–2 rdzenie I/O): 1,06–1,74× RT; 40/40 C++17 + 41/41 Python."),
+            ("Bezpośredni benchmark SOTA (100 okien EVIMO2v2):", "F1 = 56,8% fix / 61,0% adapt (vs 40,4% EMSGC unsup / 26,0% VCMax), HUA-5: 39,1% raw / 51,2% d=6, ~2 770–4 850× szybciej od EMSGC (10,2 / 5,8 ms vs 28,2 s)."),
+            ("Fizyczne Raspberry Pi 5 (batch VGA + HIL 1.0× RT GenX320):", "VGA 4T: 11,17–12,24 ms (99,5% ≤wlen, 7,13 Mev/s); HIL GenX320 2T: 4,41–5,12 ms (100% ≤wlen, 0 drop, 11–20% CPU, 21–25 MB RAM, 2,11–2,40 W PMIC, 0x0); 40/40 C++17 + 41/41 Python."),
         ],
         size=9.4, color=LIGHT_TEXT, lead_color=WHITE, space_after=5.0,
     )
