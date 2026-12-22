@@ -1,0 +1,495 @@
+{
+  "timestamp_utc": "2026-12-21T15:04:05Z",
+  "hardware": {
+    "cpu_count": 4,
+    "platform": "Raspberry Pi 5 Model B Rev 1.1",
+    "cpu_governor": "ondemand",
+    "hailort_identify_rc": 0,
+    "hailort_identify": "Executing on device: 0001:01:00.0\nIdentifying board\nControl Protocol Version: 2\nFirmware Version: 4.23.0 (release,app,extended context switch buffer)\nLogger Version: 0\nBoard Name: Hailo-8\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\nDevice Architecture: HAILO8",
+    "hailort_version": "HailoRT-CLI version 4.23.0",
+    "lspci_hailo": "0001:01:00.0 Co-processor: Hailo Technologies Ltd. Hailo-8 AI Processor (rev 01)",
+    "pcie_link": "Speed 8.0 GT/s PCIe, Width x1"
+  },
+  "idle_baseline": {
+    "n_samples": 19,
+    "pmic_w": {
+      "mean": 1.873,
+      "min": 1.444,
+      "max": 1.964
+    },
+    "vdd_core_w": {
+      "mean": 0.669,
+      "min": 0.435,
+      "max": 0.754
+    },
+    "ddr_w": {
+      "mean": 0.021,
+      "min": 0.013,
+      "max": 0.053
+    },
+    "temp_c": {
+      "mean": 46.968,
+      "min": 46.1,
+      "max": 47.7
+    },
+    "ext5v_v": {
+      "mean": 5.124,
+      "min": 5.113,
+      "max": 5.135
+    },
+    "throttled_unique": [
+      "0x0"
+    ],
+    "hailo_chip_temp_c": {
+      "ts0_c": 43.89,
+      "ts1_c": 43.84,
+      "mean_c": 43.87
+    }
+  },
+  "cpu_onnx_benchmarks": {
+    "pi_refinenet_vga_120x160": {
+      "label": "PI-RefineNet EVIMO2 VGA 120x160 (0.667 GMAC)",
+      "onnx_path": "models/pi_refinenet_dev10_hailo.onnx",
+      "onnxruntime_version": "1.32.0",
+      "input_shape_nchw": [
+        10,
+        120,
+        160
+      ],
+      "by_threads": {
+        "1T": {
+          "threads": 1,
+          "latency": {
+            "n": 80,
+            "mean_ms": 57.2924,
+            "p50_ms": 57.2813,
+            "p95_ms": 57.5572,
+            "p99_ms": 57.6462,
+            "min_ms": 57.085,
+            "max_ms": 57.6555,
+            "fps_single_frame": 17.45
+          },
+          "host_cpu_pct_cores": 100.5,
+          "host_cpu_pct_soc": 25.13,
+          "host_rss_anon_mb": 98.672,
+          "telemetry_during_load": {
+            "n_samples": 17,
+            "pmic_w": {
+              "mean": 3.273,
+              "min": 3.082,
+              "max": 3.462
+            },
+            "vdd_core_w": {
+              "mean": 2.101,
+              "min": 1.97,
+              "max": 2.256
+            },
+            "ddr_w": {
+              "mean": 0.063,
+              "min": 0.029,
+              "max": 0.137
+            },
+            "temp_c": {
+              "mean": 50.4,
+              "min": 48.8,
+              "max": 51.6
+            },
+            "ext5v_v": {
+              "mean": 5.127,
+              "min": 5.123,
+              "max": 5.135
+            },
+            "throttled_unique": [
+              "0x0"
+            ]
+          }
+        },
+        "2T": {
+          "threads": 2,
+          "latency": {
+            "n": 80,
+            "mean_ms": 30.1591,
+            "p50_ms": 30.0904,
+            "p95_ms": 30.4858,
+            "p99_ms": 30.6907,
+            "min_ms": 29.9733,
+            "max_ms": 30.7498,
+            "fps_single_frame": 33.16
+          },
+          "host_cpu_pct_cores": 200.6,
+          "host_cpu_pct_soc": 50.15,
+          "host_rss_anon_mb": 130.547,
+          "telemetry_during_load": {
+            "n_samples": 9,
+            "pmic_w": {
+              "mean": 4.562,
+              "min": 3.463,
+              "max": 5.125
+            },
+            "vdd_core_w": {
+              "mean": 3.213,
+              "min": 2.171,
+              "max": 3.815
+            },
+            "ddr_w": {
+              "mean": 0.102,
+              "min": 0.062,
+              "max": 0.186
+            },
+            "temp_c": {
+              "mean": 52.678,
+              "min": 51.0,
+              "max": 53.8
+            },
+            "ext5v_v": {
+              "mean": 5.129,
+              "min": 5.123,
+              "max": 5.144
+            },
+            "throttled_unique": [
+              "0x0"
+            ]
+          }
+        },
+        "4T": {
+          "threads": 4,
+          "latency": {
+            "n": 80,
+            "mean_ms": 18.8521,
+            "p50_ms": 18.6537,
+            "p95_ms": 20.3047,
+            "p99_ms": 20.6164,
+            "min_ms": 18.46,
+            "max_ms": 20.6189,
+            "fps_single_frame": 53.04
+          },
+          "host_cpu_pct_cores": 398.57,
+          "host_cpu_pct_soc": 99.64,
+          "host_rss_anon_mb": 135.469,
+          "telemetry_during_load": {
+            "n_samples": 6,
+            "pmic_w": {
+              "mean": 7.25,
+              "min": 5.03,
+              "max": 8.166
+            },
+            "vdd_core_w": {
+              "mean": 5.763,
+              "min": 3.473,
+              "max": 6.617
+            },
+            "ddr_w": {
+              "mean": 0.224,
+              "min": 0.056,
+              "max": 0.364
+            },
+            "temp_c": {
+              "mean": 55.433,
+              "min": 54.3,
+              "max": 56.5
+            },
+            "ext5v_v": {
+              "mean": 5.137,
+              "min": 5.103,
+              "max": 5.184
+            },
+            "throttled_unique": [
+              "0x0"
+            ]
+          }
+        }
+      },
+      "arm64_vs_x86_parity": {
+        "n_windows": 64,
+        "mae": 2e-08,
+        "max_abs_diff": 4.5e-07,
+        "binary_mask_agreement_pct": 100.0,
+        "cell_metrics_arm64": {
+          "f1_pct": 47.062,
+          "precision_pct": 79.559,
+          "recall_pct": 33.414,
+          "cell_iou_pct": 30.772
+        }
+      }
+    },
+    "pi_refinenet_genx320_80x80": {
+      "label": "PI-RefineNet GenX320 80x80 (0.222 GMAC)",
+      "onnx_path": "models/pi_refinenet_genx320_hailo.onnx",
+      "onnxruntime_version": "1.32.0",
+      "input_shape_nchw": [
+        10,
+        80,
+        80
+      ],
+      "by_threads": {
+        "1T": {
+          "threads": 1,
+          "latency": {
+            "n": 80,
+            "mean_ms": 19.7003,
+            "p50_ms": 19.6818,
+            "p95_ms": 19.826,
+            "p99_ms": 19.8817,
+            "min_ms": 19.6389,
+            "max_ms": 19.8841,
+            "fps_single_frame": 50.76
+          },
+          "host_cpu_pct_cores": 100.51,
+          "host_cpu_pct_soc": 25.13,
+          "host_rss_anon_mb": 99.125,
+          "telemetry_during_load": {
+            "n_samples": 6,
+            "pmic_w": {
+              "mean": 3.395,
+              "min": 3.256,
+              "max": 3.487
+            },
+            "vdd_core_w": {
+              "mean": 2.125,
+              "min": 2.008,
+              "max": 2.247
+            },
+            "ddr_w": {
+              "mean": 0.065,
+              "min": 0.031,
+              "max": 0.117
+            },
+            "temp_c": {
+              "mean": 53.6,
+              "min": 52.7,
+              "max": 54.9
+            },
+            "ext5v_v": {
+              "mean": 5.125,
+              "min": 5.123,
+              "max": 5.13
+            },
+            "throttled_unique": [
+              "0x0"
+            ]
+          }
+        },
+        "2T": {
+          "threads": 2,
+          "latency": {
+            "n": 80,
+            "mean_ms": 10.4236,
+            "p50_ms": 10.4031,
+            "p95_ms": 10.5437,
+            "p99_ms": 10.6715,
+            "min_ms": 10.3609,
+            "max_ms": 10.7246,
+            "fps_single_frame": 95.94
+          },
+          "host_cpu_pct_cores": 200.93,
+          "host_cpu_pct_soc": 50.23,
+          "host_rss_anon_mb": 99.969,
+          "telemetry_during_load": {
+            "n_samples": 4,
+            "pmic_w": {
+              "mean": 4.305,
+              "min": 2.886,
+              "max": 4.887
+            },
+            "vdd_core_w": {
+              "mean": 2.947,
+              "min": 1.697,
+              "max": 3.433
+            },
+            "ddr_w": {
+              "mean": 0.152,
+              "min": 0.021,
+              "max": 0.288
+            },
+            "temp_c": {
+              "mean": 53.775,
+              "min": 52.7,
+              "max": 55.4
+            },
+            "ext5v_v": {
+              "mean": 5.135,
+              "min": 5.123,
+              "max": 5.154
+            },
+            "throttled_unique": [
+              "0x0"
+            ]
+          }
+        },
+        "4T": {
+          "threads": 4,
+          "latency": {
+            "n": 80,
+            "mean_ms": 6.2705,
+            "p50_ms": 6.2095,
+            "p95_ms": 6.4947,
+            "p99_ms": 8.0123,
+            "min_ms": 6.1583,
+            "max_ms": 8.117,
+            "fps_single_frame": 159.48
+          },
+          "host_cpu_pct_cores": 397.13,
+          "host_cpu_pct_soc": 99.28,
+          "host_rss_anon_mb": 99.984,
+          "telemetry_during_load": {
+            "n_samples": 2,
+            "pmic_w": {
+              "mean": 7.308,
+              "min": 7.271,
+              "max": 7.346
+            },
+            "vdd_core_w": {
+              "mean": 5.838,
+              "min": 5.784,
+              "max": 5.892
+            },
+            "ddr_w": {
+              "mean": 0.205,
+              "min": 0.141,
+              "max": 0.269
+            },
+            "temp_c": {
+              "mean": 55.4,
+              "min": 55.4,
+              "max": 55.4
+            },
+            "ext5v_v": {
+              "mean": 5.121,
+              "min": 5.12,
+              "max": 5.122
+            },
+            "throttled_unique": [
+              "0x0"
+            ]
+          }
+        }
+      },
+      "arm64_vs_x86_parity": {
+        "n_windows": 64,
+        "mae": 2e-08,
+        "max_abs_diff": 3.6e-07,
+        "binary_mask_agreement_pct": 100.0,
+        "cell_metrics_arm64": {
+          "f1_pct": 55.11,
+          "precision_pct": 82.154,
+          "recall_pct": 41.462,
+          "cell_iou_pct": 38.036
+        }
+      }
+    }
+  },
+  "hailo8_reference_benchmarks": {
+    "yolov5n_seg_h8_ref": {
+      "role": "reference_precompiled_h8_model",
+      "hef_path": "/usr/share/hailo-models/yolov5n_seg_h8.hef",
+      "hef_size_mb": 3.96,
+      "inputs": [
+        {
+          "name": "yolov5n_seg/input_layer1",
+          "shape": [
+            640,
+            640,
+            3
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "yolov5n_seg/conv63",
+          "shape": [
+            160,
+            160,
+            32
+          ]
+        },
+        {
+          "name": "yolov5n_seg/conv61",
+          "shape": [
+            20,
+            20,
+            351
+          ]
+        },
+        {
+          "name": "yolov5n_seg/conv55",
+          "shape": [
+            40,
+            40,
+            351
+          ]
+        },
+        {
+          "name": "yolov5n_seg/conv48",
+          "shape": [
+            80,
+            80,
+            351
+          ]
+        }
+      ],
+      "hailortcli_benchmark": {
+        "rc": 0,
+        "stdout": "Starting Measurements...\nMeasuring FPS in HW-only mode\nNetwork yolov5n_seg/yolov5n_seg: 12% | 122 | FPS: 121.88 | ETA: 00:00:07\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 25% | 246 | FPS: 122.87 | ETA: 00:00:06\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 37% | 369 | FPS: 122.87 | ETA: 00:00:05\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 50% | 493 | FPS: 123.12 | ETA: 00:00:04\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 62% | 617 | FPS: 123.27 | ETA: 00:00:03\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 75% | 740 | FPS: 123.20 | ETA: 00:00:02\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 87% | 864 | FPS: 123.30 | ETA: 00:00:01\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 100% | 986 | FPS: 123.15 | ETA: 00:00:00\nMeasuring FPS (and Power on supported platforms) in streaming mode\nNetwork yolov5n_seg/yolov5n_seg: 12% | 122 | FPS: 121.90 | ETA: 00:00:07\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 25% | 246 | FPS: 122.88 | ETA: 00:00:06\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 37% | 369 | FPS: 122.85 | ETA: 00:00:05\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 50% | 493 | FPS: 123.11 | ETA: 00:00:04\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 62% | 617 | FPS: 123.26 | ETA: 00:00:03\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 75% | 740 | FPS: 123.19 | ETA: 00:00:02\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 87% | 864 | FPS: 123.29 | ETA: 00:00:01\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 100% | 986 | FPS: 123.15 | ETA: 00:00:00\nMeasuring HW Latency\nNetwork yolov5n_seg/yolov5n_seg: 12% | 71 | HW Latency: 11.87 ms | ETA: 00:00:07\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 25% | 142 | HW Latency: 11.87 ms | ETA: 00:00:06\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 37% | 213 | HW Latency: 11.87 ms | ETA: 00:00:05\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 50% | 284 | HW Latency: 11.87 ms | ETA: 00:00:04\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 62% | 355 | HW Latency: 11.88 ms | ETA: 00:00:03\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 75% | 426 | HW Latency: 11.88 ms | ETA: 00:00:02\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 87% | 496 | HW Latency: 11.87 ms | ETA: 00:00:01\n\u001b[F\u001b[2K\nNetwork yolov5n_seg/yolov5n_seg: 100% | 566 | HW Latency: 11.87 ms | ETA: 00:00:00\n\n=======\nSummary\n=======\nFPS     (hw_only)                 = 123.156\n        (streaming)               = 123.155\nLatency (hw)                      = 11.875 ms",
+        "fps_hw_only": 123.156,
+        "latency_hw_ms": 11.875
+      },
+      "single_frame_uint8": {
+        "latency": {
+          "n": 300,
+          "mean_ms": 14.4177,
+          "p50_ms": 14.3474,
+          "p95_ms": 14.6773,
+          "p99_ms": 15.0198,
+          "min_ms": 14.2092,
+          "max_ms": 15.1258,
+          "fps_single_frame": 69.36
+        },
+        "host_cpu_pct_cores": 32.4,
+        "host_cpu_pct_soc": 8.1,
+        "telemetry_during_load": {
+          "n_samples": 7,
+          "pmic_w": {
+            "mean": 1.987,
+            "min": 1.86,
+            "max": 2.155
+          },
+          "vdd_core_w": {
+            "mean": 0.698,
+            "min": 0.686,
+            "max": 0.717
+          },
+          "ddr_w": {
+            "mean": 0.116,
+            "min": 0.087,
+            "max": 0.225
+          },
+          "temp_c": {
+            "mean": 49.214,
+            "min": 48.3,
+            "max": 50.5
+          },
+          "ext5v_v": {
+            "mean": 5.133,
+            "min": 5.125,
+            "max": 5.143
+          },
+          "throttled_unique": [
+            "0x0"
+          ]
+        }
+      },
+      "hailo_chip_temp_c": {
+        "before": {
+          "ts0_c": 46.37,
+          "ts1_c": 46.42,
+          "mean_c": 46.4
+        },
+        "after": {
+          "ts0_c": 46.42,
+          "ts1_c": 46.37,
+          "mean_c": 46.4
+        }
+      }
+    }
+  }
+}

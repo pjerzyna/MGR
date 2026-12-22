@@ -48,7 +48,7 @@ WHITE = RGBColor(255, 255, 255)
 LIGHT_TEXT = RGBColor(226, 232, 240)
 ACCENT_CYAN = RGBColor(56, 189, 248)
 
-TOTAL_SLIDES = 22
+TOTAL_SLIDES = 23
 
 
 def set_bg(slide, color: RGBColor) -> None:
@@ -1307,7 +1307,7 @@ def build_presentation() -> None:
     add_header_footer(
         s21_hailo, 21, "15. ROZSZERZENIE HYBRYDOWE — CPU + AKCELERATOR AI HAILO-8 (26 TOPS)",
         "PI-RefineNet (QAT-INT8): fizyka M1+M2 na CPU + gęsta rafinacja na Hailo-8",
-        "10-kanałowy tensor [10×120×160] ZERO GT • 341k param. (~333 KB INT8, 1,33 GOPS → <1 ms Hailo-8) • Blind Hold-Out 9/9 + 3-Fold LOSO",
+        "10-kanałowy tensor ZERO GT • 341k param. (~333 KB INT8, Single-Context .hef) • Bezwyciekowy Blind Hold-Out 9/9 + 3-Fold LOSO",
     )
 
     add_picture_fit(
@@ -1333,20 +1333,63 @@ def build_presentation() -> None:
 
     add_card(
         s21_hailo, 8.76, 4.49, 4.14, 2.46,
-        "Dowód generalizacji i gotowość Hailo-8",
+        "Dowód generalizacji i granica Kierunku 1",
         [
             ("Brak data leakage (potwierdzone w LOSO):",
              "wygrywa na każdym z 3 zupełnie niewidzianych pokoi osobno (s15 +12,1 pp, s14 +6,4 pp, s13 +10,1 pp F1; FPR 2,7–4,3× niżej)."),
             ("Koniec problemu FA w ZUPT i pustych klatkach:",
              "STAT-4 FPR 13,88% → 3,10%, czyste klatki P=0 (ZFA) 14,5% → 82,9% (28× lepiej w ZUPT!)."),
-            ("Gotowy ONNX + uczciwa granica Kierunku 1:",
-             "7 natywnych opów Hailo-8 (1,34 MB, ORT PC 2T = 7,39 ms); mikroskopijne/wolne obiekty (s14_00/01) wymagają gęstego flow (Kierunek 2)."),
+            ("Uczciwa granica Kierunku 1 (Kierunek 2 w rezerwie):",
+             "rafinacja po M1+M2 nie odtworzy mikroskopijnych/wolnych obiektów (s14_00/01) bez gęstego przepływu (EV-FlowNet w Bloku 11)."),
         ],
         accent=VIOLET, bg=SOFT_VIOLET, title_size=9.2, body_size=7.4, space_after=2.6,
     )
 
     # =========================================================================
-    # SLAJD 22: PODSUMOWANIE I KOLEJNE KROKI (DARK NAVY CLOSING)
+    # SLAJD 22: FIZYCZNY BENCHMARK HAILO-8 (AI HAT+) vs CPU RASPBERRY PI 5
+    # =========================================================================
+    s22_hw = prs.slides.add_slide(blank)
+    add_header_footer(
+        s22_hw, 22, "16. FIZYCZNY POMIAR NA KRZEMIE — RASPBERRY PI 5 + AI HAT+ (HAILO-8, 26 TOPS)",
+        "CPU ARM64 vs fizyczny Hailo-8 (.hef): 17–77× szybciej i 99,965% parytetu",
+        "Hailo DFC 3.34.0 (Single-Context, opt=1, calib=256 DEV-10, SNR 41,2–41,8 dB) • HailoRT 4.23.0 • PCIe Gen 3 • throttled=0x0",
+    )
+
+    add_picture_fit(
+        s22_hw, REPO / "results/v2_epipolar_foe/hailo_refine/rpi5_hailo8_hw_benchmark.png",
+        0.42, 1.03, 9.05, 5.95, border=BORDER,
+    )
+
+    add_card(
+        s22_hw, 9.60, 1.03, 3.32, 3.12,
+        "Fizyczny krzem Hailo-8 (.hef)",
+        [
+            ("VGA 120×160 (1,53 MB, 0 DDR):",
+             "0,74 ms HW (2 550 FPS) | 1,11 ms UINT8 b=1 (899 FPS) — 17,0× szybciej od CPU 4T (18,85 ms, 99,6% CPU, 7,25 W)!"),
+            ("GenX320 80×80 (1,46 MB, 0 DDR):",
+             "0,32 ms HW (7 612 FPS) | 0,54 ms UINT8 b=1 (1 858 FPS) — 11,7× szybciej od CPU 4T (6,27 ms, 7,31 W)!"),
+            ("Parytet krzemu INT8 vs ONNX FP32:",
+             "64 okna Hold-Out: MAE=0,0012, r=0,9999, zgodność 99,965%, ΔF1=+0,01..+0,10 pp (ZERO degradacji!)."),
+        ],
+        accent=GREEN, bg=SOFT_GREEN, title_size=9.2, body_size=7.4, space_after=2.8,
+    )
+
+    add_card(
+        s22_hw, 9.60, 4.27, 3.32, 2.71,
+        "Łączny budżet Real-Time (≤ 15 ms)",
+        [
+            ("GenX320 320×320 (2T CPU + Hailo-8):",
+             "4,41–5,12 ms (ImoPipeline HIL) + 0,54 ms (Hailo-8) = 4,95–5,66 ms → 2,65–3,03× RT (~80% CPU wolne)!"),
+            ("Pełne VGA 640×480 (4T CPU + Hailo-8):",
+             "11,57–12,57 ms + 1,11 ms = 12,68–13,68 ms ≤ 15,0 ms (RT w pełnym VGA; sam CPU: 31,4 ms — 2,1× za wolno!)."),
+            ("Narzut hosta i termika (PCIe Gen 3):",
+             "Przy 67 Hz narzut CPU <0,8% SoC; PMIC SoC 1,81–1,96 W; T_SoC=35 °C, T_H8=38–42 °C, 0x0."),
+        ],
+        accent=BLUE, bg=SOFT_BLUE, title_size=9.2, body_size=7.4, space_after=2.8,
+    )
+
+    # =========================================================================
+    # SLAJD 23: PODSUMOWANIE I KOLEJNE KROKI (DARK NAVY CLOSING)
     # =========================================================================
     s13 = prs.slides.add_slide(blank)
     set_bg(s13, NAVY)
@@ -1364,11 +1407,11 @@ def build_presentation() -> None:
         s13, 1.10, 2.52, 5.15, 2.95,
         [
             ("Bazowy tor 0 NN (DEV-10 + SOTA + Blind Hold-Out 9/9):", "MOV-7 F1 = 61,01%, fIoU = 43,29% (~2 770–4 850× szybciej od EMSGC); Hold-Out ALL-9: fIoU = 56,6% (100%+ Oracle GT), 0 różnic C++↔Python."),
-            ("Fizyczne Raspberry Pi 5 (batch VGA + HIL 1.0× RT GenX320):", "VGA 4T: 11,17–12,24 ms (99,5% ≤wlen, 7,13 Mev/s); HIL GenX320 2T: 4,41–5,12 ms (100% ≤wlen, 0 drop, 11–20% CPU, 21–25 MB RAM, 2,11–2,40 W PMIC, 0x0)."),
-            ("Wariant hybrydowy CPU + Hailo-8 (PI-RefineNet QAT-INT8):", "Hold-Out ALL-9: F1 49,3% → 66,3% (+17,0 pp), FPR 3,5× ↓ (2,32%), ZFA P=0: 14,5% → 82,9%; 3-Fold LOSO: +9,6 pp F1 na 3/3 niewidzianych pokojach; ONNX 1,34 MB gotowy pod DFC."),
+            ("Fizyczne RPi 5 (batch VGA + HIL 1.0× RT GenX320):", "VGA 4T: 11,17–12,24 ms (99,5% ≤wlen); HIL GenX320 2T: 4,41–5,12 ms (100% ≤wlen, 0 drop, 11–20% CPU, 21–25 MB RAM, 2,11–2,40 W PMIC, 0x0)."),
+            ("Fizyczny Hailo-8 AI HAT+ (PI-RefineNet .hef INT8):", "Hold-Out ALL-9: F1 49,3% → 66,3% (+17,0 pp), FPR 3,5× ↓ (2,32%), ZFA 82,9%; LOSO +9,6 pp (3/3 pokoje); krzem H8: 0,54 ms (GenX) / 1,11 ms (VGA), parytet 99,965%, 17–77× vs CPU!"),
             ("Jakość kodu i testy:", "40/40 sekcji C++17 (ASan+UBSan, ARM64) + 43/43 testów Python (pytest); gałąź główna: hailo_new_main."),
         ],
-        size=8.9, color=LIGHT_TEXT, lead_color=WHITE, space_after=4.0,
+        size=8.6, color=LIGHT_TEXT, lead_color=WHITE, space_after=3.5,
     )
 
     # Prawa karta: Kolejne kroki
@@ -1378,11 +1421,11 @@ def build_presentation() -> None:
     add_bullets(
         s13, 7.10, 2.55, 5.15, 2.85,
         [
-            ("1. Kompilacja .hef i benchmark fizycznego Hailo-8 (AI HAT+):", "uruchomienie scripts/hailo/compile_hef.py (DFC) oraz pomiar realnego czasu (<1 ms) i mocy PMIC PI-RefineNet na fizycznym RPi 5 + Hailo-8."),
-            ("2. Integracja na żywo z Prophesee GenX320 (MIPI CSI-2) + IMU:", "podpięcie strumienia live 320×320 do ImoPipeline (threads=2) + test terenowy w ruchu jednostajnym (Visual-Inertial ZUPT)."),
+            ("1. Integracja C++17 ImoPipeline + HailoRT C++ (opcjonalna flaga --hailo-hef):", "spięcie strumienia live 320×320 z Prophesee GenX320 (MIPI CSI-2) + IMU oraz opcjonalnego toru Hailo-8 w jednym procesie C++."),
+            ("2. Walidacja terenowa LIVE (GenX320 + IMU):", "test na fizycznym zestawie w ruchu jednostajnym (Visual-Inertial ZUPT), spoczynku i dynamicznej scenie 6-DoF."),
             ("3. Opcjonalny Kierunek 2 i redakcja pracy magisterskiej:", "rozważenie gęstego EV-FlowNet w Bloku 11 oraz przeniesienie kompletnych tabel (0 NN + Hybryda Hailo-8 + HIL RPi 5) do tekstu mgr."),
         ],
-        size=9.6, color=LIGHT_TEXT, lead_color=WHITE, space_after=8.0,
+        size=9.3, color=LIGHT_TEXT, lead_color=WHITE, space_after=7.5,
     )
 
     # Dolny pasek demo na żywo

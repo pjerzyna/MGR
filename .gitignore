@@ -46,3 +46,10 @@ python/scripts/quick.py
 /baselines/emsgc/result/
 /baselines/emsgc_runner/build/
 /baselines/vcmax/build/
+
+# Hailo proprietary installer wheel, intermediate HAR dumps & DFC runtime logs
+*.whl
+*.har
+acceleras.log
+allocator.log
+hailo_sdk*.log

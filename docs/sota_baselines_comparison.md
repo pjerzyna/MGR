@@ -283,7 +283,7 @@ Po zamrożeniu wszystkich progów oraz przeliczeniu stałych kalibracyjnych wył
 
 ## 9. Rozszerzenie hybrydowe CPU + akcelerator AI Hailo-8 (`PI-RefineNet` QAT-INT8)
 
-Na gałęzi `hailo_new_main` zweryfikowano opcjonalny wariant heterogeniczny łączący deterministyczną fizykę na CPU (`M1 + M2 → 10-kanałowy tensor [10, 120, 160]`, ZERO GT) z ultralekką siecią rafinacji [`PI-RefineNet`](../python/evimo2/refine_net.py) (`341k` param., `1,33 GOPS` → `< 1 ms` na Hailo-8 `26 TOPS`, wyłącznie 7 natywnych operatorów Hailo, QAT-INT8, [`models/pi_refinenet_dev10_hailo.onnx`](../models/pi_refinenet_dev10_hailo.onnx)) przed trackerem `M3 DVS-SORT`:
+Na gałęzi `hailo_new_main` zweryfikowano — najpierw bezwyciekowo na danych EVIMO2, a następnie na **fizycznym krzemie Raspberry Pi 5 + AI HAT+ (Hailo-8 `26 TOPS`, `HailoRT 4.23.0`, `DFC 3.34.0`, PCIe Gen 3 `8,0 GT/s`)** — opcjonalny wariant heterogeniczny łączący deterministyczną fizykę na CPU (`M1 + M2 → 10-kanałowy tensor`, ZERO GT) z ultralekką siecią rafinacji [`PI-RefineNet`](../python/evimo2/refine_net.py) (`341k` param., Single-Context INT8 `.hef`, `0,0 Mbps` DDR, `SNR = 41,2–41,8 dB`) przed trackerem `M3 DVS-SORT`:
 
 | Protokół bezwyciekowy | Wariant | Std F1 | FPR ↓ | ev-fIoU | AllMov F1 | Gęste `cell-mIoU` | `P=0` EmpFPR ↓ | `P=0` ZFA ↑ |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -293,6 +293,11 @@ Na gałęzi `hailo_new_main` zweryfikowano opcjonalny wariant heterogeniczny ł�
 | **Protokół A: Blind Hold-Out `STAT-4`** *(ZUPT)* | `0 NN` → **`PI-RefineNet` QAT + M3** | `57,2%` → **`79,7%`** | `13,88%` → **`3,10%`** | `71,1%` → `71,0%` | `53,7%` → **`62,8%`** | `23,7%` → **`34,4%`** | `14,19%` → **`1,26%`** | `2,9%` → **`80,5%`** |
 | **Protokół B: 3-Fold Cross-Scene LOSO (`18` sekw.)** | `0 NN` → **`PI-RefineNet` QAT** *(0 wsp. pokoi)* | `53,8%` → **`63,4%`** *(+9,6 pp)* | `7,11%` → **`2,65%`** *(2,7× ↓)* | `51,0%` → `45,5%` | `50,6%` → **`55,1%`** | `24,2%` → `24,1%` | `7,09%` → **`1,65%`** *(4,3× ↓)* | — |
 
-- Pełny raport JSON i wykresy: `results/v2_epipolar_foe/hailo_refine/pi_refinenet_eval.json`, `pi_refinenet_eval_summary.png`, `pi_refinenet_qualitative.png`.
+- **Fizyczny pomiar na Raspberry Pi 5 + AI HAT+ (Hailo-8 `26 TOPS`, `rpi5_hailo8_benchmark.json` vs `rpi5_preliminary_cpu_vs_hailo8.json`):**
+  - **EVIMO2 VGA `120×160` (`pi_refinenet_dev10_hailo8.hef`, `1 527,5 KB`):** **`0,741 ms` HW** (`2 549,6 FPS`), **`1,112 ms` `UINT8` b=1** (`899 FPS`, **`17,0×` szybciej niż CPU RPi 5 `4T` `18,85 ms` / `51,5×` vs `1T` `57,29 ms`**, PMIC SoC `1,96 W` vs `7,25 W` na CPU!), parytet krzemu na 64 oknach Hold-Out: **`99,965%`** zgodności masek, `r = 0,99989`, `cell-F1 = 47,17%` vs ONNX `47,06%` (`Δ = +0,104 pp`). Razem z `ImoPipeline 4T`: **`12,7–13,7 ms ≤ 15,0 ms` (Real-Time w VGA)**.
+  - **GenX320 `80×80` (`pi_refinenet_genx320_hailo8.hef`, `1 464,7 KB`):** **`0,316 ms` HW** (`7 611,9 FPS`), **`0,538 ms` `UINT8` b=1** (`1 858,5 FPS`, **`11,7×` szybciej niż CPU `4T` `6,27 ms` / `36,6×` vs `1T` `19,70 ms`**, PMIC SoC `1,81 W` vs `7,31 W`), parytet krzemu: **`99,966%`**, `r = 0,99994`, `ΔF1 = +0,009 pp`. Razem z `ImoPipeline HIL 2T`: **`4,95–5,66 ms` (`2,65–3,03× RT`, `~80%` wolnego CPU, `throttled=0x0`)**.
+- Pełne raporty JSON i wykresy: `results/v2_epipolar_foe/hailo_refine/{pi_refinenet_eval,rpi5_preliminary_cpu_vs_hailo8,rpi5_hailo8_benchmark}.json`, `pi_refinenet_eval_summary.png`, `pi_refinenet_qualitative.png`, `rpi5_hailo8_hw_benchmark.png`.
 
 ![Wyniki PI-RefineNet (Blind Hold-Out 9/9 + 3-Fold Cross-Scene LOSO)](../results/v2_epipolar_foe/hailo_refine/pi_refinenet_eval_summary.png)
+
+![Fizyczny benchmark Raspberry Pi 5 CPU vs AI HAT+ Hailo-8 (26 TOPS)](../results/v2_epipolar_foe/hailo_refine/rpi5_hailo8_hw_benchmark.png)

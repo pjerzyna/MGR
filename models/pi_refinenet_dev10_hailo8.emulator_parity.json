@@ -1,0 +1,10 @@
+{
+  "n_windows": 64,
+  "thr": 0.3499999940395355,
+  "mae_vs_onnx": 0.001179384533315897,
+  "p95_abs_diff_vs_onnx": 0.004750521481037141,
+  "max_abs_diff_vs_onnx": 0.05936914682388306,
+  "binary_mask_agreement_pct": 99.96435546875,
+  "cell_f1_onnx_fp32": 0.4706228213850741,
+  "cell_f1_dfc_int8_emulator": 0.47183785887495133
+}
