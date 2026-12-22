@@ -4,7 +4,7 @@
 Odczytuje w 100% fizyczne pomiary z:
   - results/v2_epipolar_foe/hailo_refine/rpi5_preliminary_cpu_vs_hailo8.json (CPU ARM64 1T/2T/4T + ref. yolov5n_seg)
   - results/v2_epipolar_foe/hailo_refine/rpi5_hailo8_benchmark.json (fizyczny Hailo-8 .hef 120x160 & 80x80 + parytet)
-  - wyniki fizyczne ImoPipeline HIL z rpi5_hil_profiles (scene13_01: VGA 4T = 12.57 ms, GenX320 2T = 5.12 ms)
+  - results/v2_epipolar_foe/hailo_refine/rpi5_hil_hybrid_summary.json (łączny 1-procesowy HIL 1.0x RT CPU + Hailo-8)
 """
 from __future__ import annotations
 
@@ -20,12 +20,15 @@ REPO = Path(__file__).resolve().parents[2]
 DIR = REPO / "results" / "v2_epipolar_foe" / "hailo_refine"
 PRELIM_JSON = DIR / "rpi5_preliminary_cpu_vs_hailo8.json"
 HAILO_JSON = DIR / "rpi5_hailo8_benchmark.json"
+HIL_HYBRID_JSON = DIR / "rpi5_hil_hybrid_summary.json"
 OUT_PNG = DIR / "rpi5_hailo8_hw_benchmark.png"
 
 
 def main() -> None:
     prelim = json.loads(PRELIM_JSON.read_text())
     hailo = json.loads(HAILO_JSON.read_text())
+    hil_hyb = json.loads(HIL_HYBRID_JSON.read_text())
+    hil_map = {c["case"]: c for c in hil_hyb["cases"]}
 
     cpu_vga = prelim["cpu_onnx_benchmarks"]["pi_refinenet_vga_120x160"]["by_threads"]
     cpu_genx = prelim["cpu_onnx_benchmarks"]["pi_refinenet_genx320_80x80"]["by_threads"]
@@ -105,60 +108,66 @@ def main() -> None:
     axA.legend(loc="upper right", fontsize=7.3, framealpha=0.96)
 
     # =========================================================================
-    # Panel B: Cały system End-to-End (ImoPipeline C++17 + PI-RefineNet) vs 15 ms
+    # Panel B: Cały system 1-procesowy HIL 1.0x RT (C++17 ImoPipeline + libhailort)
     # =========================================================================
-    # Fizyczne pomiary RPi 5 dla najcięższej sekwencji scene13_01 (5.73 Mev/s):
-    # - VGA 640x480 4T full-seq: 12.57 ms
-    # - GenX320 320x320 2T HIL:  5.12 ms
+    def _hil_parts(case_key: str) -> tuple[float, float, float]:
+        h = hil_map[case_key]["hil"]
+        tot = float(h["compute_ms"]["mean"])
+        h_ms = float(h["stages_ms"]["hailo"])
+        return tot - h_ms, h_ms, tot
+
+    vga_0nn_cpu = float(hil_map["vga_s13_01_4t_0nn"]["hil"]["compute_ms"]["mean"])
+    vga13_cpu, vga13_h, vga13_tot = _hil_parts("vga_s13_01_4t_hailo")
+    vga14_cpu, vga14_h, vga14_tot = _hil_parts("vga_s14_03_4t_hailo")
+    g1t_cpu, g1t_h, g1t_tot = _hil_parts("genx320_s13_01_1t_hailo")
+    g2t_cpu, g2t_h, g2t_tot = _hil_parts("genx320_s13_01_2t_hailo")
+
     sys_labels = [
-        "VGA 640×480\nCPU 4T + CNN CPU 4T",
-        "VGA 640×480\nCPU 4T + Hailo-8 NPU",
-        "GenX320 320×320\nCPU 2T + CNN CPU 2T",
-        "GenX320 320×320\nCPU 2T + Hailo-8 NPU",
+        "VGA 640×480 (s13_01)\nCPU 4T + CNN CPU 4T",
+        "VGA 640×480 (s13_01)\nHIL 4T + Hailo-8 NPU",
+        "VGA 640×480 (s14_03)\nHIL 4T + Hailo-8 NPU",
+        "GenX320 320×320 (s13_01)\nHIL 1T + Hailo-8 NPU",
+        "GenX320 320×320 (s13_01)\nHIL 2T + Hailo-8 NPU",
     ]
-    imo_ms = [12.57, 12.57, 5.12, 5.12]
-    cnn_ms = [
-        cpu_vga["4T"]["latency"]["mean_ms"],
-        h_vga["single_frame_uint8"]["infer_only"]["mean_ms"],
-        cpu_genx["2T"]["latency"]["mean_ms"],
-        h_genx["single_frame_uint8"]["infer_only"]["mean_ms"],
-    ]
-    cnn_colors = ["#EF4444", "#10B981", "#F59E0B", "#10B981"]
+    imo_ms = [vga_0nn_cpu, vga13_cpu, vga14_cpu, g1t_cpu, g2t_cpu]
+    cnn_ms = [cpu_vga["4T"]["latency"]["mean_ms"], vga13_h, vga14_h, g1t_h, g2t_h]
+    cnn_colors = ["#EF4444", "#F59E0B", "#10B981", "#10B981", "#059669"]
     status_txt = [
-        "31,4 ms — 2,1× ZA WOLNO (100% CPU)",
-        "13,7 ms — REAL-TIME (1,10× RT)",
-        "15,5 ms — NA STYK / PRZEKROCZENIE",
-        "5,66 ms — 2,65× REAL-TIME (~80% CPU wolne)",
+        f"{vga_0nn_cpu + cpu_vga['4T']['latency']['mean_ms']:.1f} ms — 2,2× ZA WOLNO (100% CPU)",
+        f"{vga13_tot:.2f} ms — limit 67Hz (50Hz: 1,08× RT)",
+        f"{vga14_tot:.2f} ms — 1,66× RT śr. (50% CPU)",
+        f"{g1t_tot:.2f} ms — 1,87× RT | 0 drop | 16% CPU",
+        f"{g2t_tot:.2f} ms — 2,57× RT | 0 drop | 22% CPU",
     ]
 
     y = np.arange(len(sys_labels))
-    axB.barh(y, imo_ms, height=0.48, color="#475569", edgecolor="#1E293B", lw=0.7, label="ImoPipeline C++17 (M1+M2+M3, s13_01)")
-    axB.barh(y, cnn_ms, left=imo_ms, height=0.48, color=cnn_colors, edgecolor="#1E293B", lw=0.7, label="PI-RefineNet (czerw./pom.=CPU, ziel.=Hailo-8)")
-    axB.axvline(15.0, color="#DC2626", ls="--", lw=1.4, label="Budżet okna adaptacyjnego (15,0 ms)")
+    axB.barh(y, imo_ms, height=0.52, color="#475569", edgecolor="#1E293B", lw=0.7, label="CPU: Undist + Warp + M1 + M2 + M3 (fizyczny HIL)")
+    axB.barh(y, cnn_ms, left=imo_ms, height=0.52, color=cnn_colors, edgecolor="#1E293B", lw=0.7, label="Etap PI-RefineNet (10-ch + DMA + NPU / CPU ORT)")
+    axB.axvline(15.0, color="#DC2626", ls="--", lw=1.4, label="Podłoga Dual-Trigger dt_min = 15,0 ms (67 Hz)")
 
     axB.set_yticks(y)
-    axB.set_yticklabels(sys_labels, fontsize=8.0)
-    axB.set_ylim(-0.55, 4.35)
+    axB.set_yticklabels(sys_labels, fontsize=7.6)
+    axB.set_ylim(-0.55, 5.45)
     axB.invert_yaxis()
-    axB.set_xlim(0, 52.0)
-    axB.set_xlabel("Łączny czas przetwarzania jednego okna [ms]", fontweight="bold")
-    axB.set_title("B. Budżet czasu rzeczywistego całego systemu (M1+M2 + PI-RefineNet + M3)", fontweight="bold", pad=8)
+    axB.set_xlim(0, 60.0)
+    axB.set_xlabel("Zmierzony czas okna w jednym procesie C++17 [ms]", fontweight="bold")
+    axB.set_title("B. Łączny HIL 1.0× RT w jednym procesie C++17 (libhailort DMA)", fontweight="bold", pad=8)
     axB.set_axisbelow(True)
     axB.grid(True, axis="x")
 
     for i, (t_imo, t_cnn, st) in enumerate(zip(imo_ms, cnn_ms, status_txt)):
         tot = t_imo + t_cnn
-        col = "#047857" if tot <= 15.0 else "#B91C1C"
-        x_txt = max(tot + 0.7, 15.8) if i == 1 else (tot + 0.7)
+        col = "#B91C1C" if i == 0 else ("#B45309" if i == 1 else "#047857")
+        x_txt = max(tot + 0.7, 15.8) if i in (1, 2) else (tot + 0.7)
         axB.text(
-            x_txt, i, st, va="center", ha="left", fontsize=7.6, fontweight="bold", color=col,
-            bbox=dict(boxstyle="round,pad=0.15", facecolor="#FFFFFF", edgecolor="none", alpha=0.88),
+            x_txt, i, st, va="center", ha="left", fontsize=7.3, fontweight="bold", color=col, zorder=6,
+            bbox=dict(boxstyle="round,pad=0.14", facecolor="#FFFFFF", edgecolor="none", alpha=0.95),
         )
-        if t_imo >= 4.5:
-            axB.text(t_imo / 2, i, f"{t_imo:.1f}", va="center", ha="center", fontsize=7.5, color="#FFFFFF", fontweight="bold")
+        if t_imo >= 4.2:
+            axB.text(t_imo / 2, i, f"{t_imo:.1f}", va="center", ha="center", fontsize=7.2, color="#FFFFFF", fontweight="bold")
         if t_cnn >= 4.5:
-            axB.text(t_imo + t_cnn / 2, i, f"+{t_cnn:.1f}", va="center", ha="center", fontsize=7.5, color="#FFFFFF", fontweight="bold")
-    axB.legend(loc="lower center", ncol=1, fontsize=7.2, framealpha=0.96)
+            axB.text(t_imo + t_cnn / 2, i, f"+{t_cnn:.1f}", va="center", ha="center", fontsize=7.2, color="#FFFFFF", fontweight="bold")
+    axB.legend(loc="lower center", ncol=1, fontsize=6.9, framealpha=0.96)
 
     # =========================================================================
     # Panel C: Moc PMIC SoC RPi 5 [W] oraz obciążenie CPU SoC [%]
@@ -168,8 +177,8 @@ def main() -> None:
         "VGA CPU\n1T (17 FPS)",
         "VGA CPU\n2T (33 FPS)",
         "VGA CPU\n4T (53 FPS)",
-        "VGA Hailo-8\n(899 FPS!)",
-        "GenX Hailo-8\n(1858 FPS!)",
+        "VGA Hailo-8\n(897 FPS!)",
+        "GenX Hailo-8\n(1856 FPS!)",
     ]
     pmic_w = [
         hailo["idle_baseline"]["pmic_w"]["mean"],
@@ -211,10 +220,10 @@ def main() -> None:
             axC2.text(r.get_x() + r.get_width() / 2, v + 2.0, f"{v:.1f}%", ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="#92400E")
 
     axC.text(
-        4.5, 6.9,
-        "Przy docelowych 67 Hz (15 ms):\nCPU Hailo-8 < 0,8% SoC!\nT_SoC = 35 °C | T_H8 = 38–42 °C\n(chip H8 zasilany z szyny 5V HAT)",
-        ha="center", va="center", fontsize=7.2, color="#065F46",
-        bbox=dict(boxstyle="round,pad=0.3", facecolor="#ECFDF5", edgecolor="#10B981", lw=0.9),
+        4.52, 7.15,
+        "Łączny HIL 1.0× RT (GenX320 2T+H8):\nPMIC 2,38–2,84 W | CPU 13–22%\nT_SoC ≤ 53,2°C | T_H8 = 43,3°C\n(throttled=0x0 | 0 dropów)",
+        ha="center", va="center", fontsize=6.7, color="#065F46",
+        bbox=dict(boxstyle="round,pad=0.28", facecolor="#ECFDF5", edgecolor="#10B981", lw=0.9),
     )
     h1, l1 = axC.get_legend_handles_labels()
     h2, l2 = axC2.get_legend_handles_labels()

@@ -110,18 +110,17 @@ def build_refine_features(
             )
             if smp is None:
                 continue
-            gx_s, gy_s, nxs, nys, gmags = smp
-            # Pół-rozdzielczość (240x320) -> komórka 4x4 (120x160) to dzielenie przez 2
-            cx_s = np.clip(gx_s.astype(np.int32) >> 1, 0, gw - 1)
-            cy_s = np.clip(gy_s.astype(np.int32) >> 1, 0, gh - 1)
+            u_f, v_f, nxs, nys, gmags = smp
+            # _extract_nf_samples() zwraca współrzędne pełnorozdzielcze: u_f = (gx+0.5)*2, v_f = (gy+0.5)*2.
+            # Komórka siatki 4x4 px (CELL=4) to dzielenie przez 4 (>> 2), równoważne half-res (gx >> 1).
+            cx_s = np.clip(u_f.astype(np.int32) >> 2, 0, gw - 1)
+            cy_s = np.clip(v_f.astype(np.int32) >> 2, 0, gh - 1)
             np.add.at(gmag_sum, (cy_s, cx_s), gmags.astype(np.float32))
             np.add.at(gmag_cnt, (cy_s, cx_s), 1.0)
 
             if use_epi:
-                uf = 2.0 * gx_s + 0.5
-                vf = 2.0 * gy_s + 0.5
-                xn = (uf - cx0) / fx
-                yn = (vf - cy0) / fy
+                xn = (u_f - cx0) / fx
+                yn = (v_f - cy0) / fy
                 ud = fx * (-vx_c + xn * vz_c)
                 vd = fy * (-vy_c + yn * vz_c)
                 en = np.hypot(ud, vd) + 1e-9

@@ -1,0 +1,1084 @@
+{
+  "idle_baseline": {
+    "n_samples": 10,
+    "pmic_w": {
+      "mean": 1.684,
+      "max": 1.823,
+      "min": 1.632
+    },
+    "temp_c": {
+      "mean": 49.83,
+      "max": 50.5,
+      "min": 49.4
+    },
+    "cpu_pct_soc": null,
+    "rss_anon_mb": null,
+    "throttled_unique": [
+      "0x0"
+    ]
+  },
+  "cases": [
+    {
+      "case": "genx320_s13_01_1t_hailo",
+      "hil": {
+        "sequence": "scene13_01",
+        "profile": "genx320_crop",
+        "config": "configs/rpi5_genx320_mipi.json",
+        "width": 320,
+        "height": 320,
+        "threads": 1,
+        "hw_cores": 4,
+        "packet_ms": 2.0,
+        "rate": 1.0,
+        "loops": 2,
+        "stream_duration_s": 13.2916,
+        "wall_duration_s": 13.304,
+        "stream_mev_s": 2.1368,
+        "pushed_events": 28401828,
+        "pushed_packets": 6644,
+        "pushed_imu": 13667,
+        "processed_windows": 883,
+        "steady_windows": 878,
+        "within_wlen_ss": 878,
+        "within_wlen_pct_ss": 100.0,
+        "avg_wlen_ms": 15.0573,
+        "compute_rt_factor": 1.8665,
+        "compute_mev_s": 3.9902,
+        "compute_ms": {
+          "mean": 8.0672,
+          "p50": 7.9256,
+          "p95": 9.4222,
+          "p99": 9.8911,
+          "max": 10.1689
+        },
+        "stages_ms": {
+          "undist": 1.2513,
+          "warp": 0.5755,
+          "detect": 2.9511,
+          "epipolar": 1.4851,
+          "hailo": 1.7093,
+          "track": 0.0843
+        },
+        "hailo": {
+          "enabled": true,
+          "hef": "models/pi_refinenet_genx320_hailo8.hef",
+          "thr": 0.35
+        },
+        "e2e_ms": {
+          "mean": 10.1062,
+          "p50": 10.0908,
+          "p95": 11.8479,
+          "p99": 12.4113,
+          "max": 12.9217
+        },
+        "cpu": {
+          "pct_cores": 64.7195,
+          "pct_soc": 16.1799,
+          "user_s": 8.2388,
+          "sys_s": 0.3715
+        },
+        "memory_mb": {
+          "before_pipe_anon": 0.8125,
+          "after_init_anon": 3.0156,
+          "pipe_init_delta_anon": 2.2031,
+          "peak_rss_anon": 12.9688,
+          "pipe_peak_delta_anon": 12.1562,
+          "peak_vm_rss": 352.1562,
+          "vm_hwm": 352.1562
+        },
+        "health": {
+          "events_dropped": 0,
+          "imu_dropped": 0,
+          "events_nonmonotonic": 0,
+          "degraded_windows": 0,
+          "peak_buffered_events": 29439,
+          "max_imu_gap_ms": 4.7338
+        },
+        "auto_lag": {
+          "online": false,
+          "async": true,
+          "done": true,
+          "valid": false,
+          "lag_ms": -19.3,
+          "reason": "insufficient_data"
+        },
+        "total_imo_events": 189957,
+        "total_tracks_sum": 143
+      },
+      "telemetry": {
+        "n_samples": 26,
+        "pmic_w": {
+          "mean": 2.592,
+          "max": 4.166,
+          "min": 1.716
+        },
+        "temp_c": {
+          "mean": 51.262,
+          "max": 52.1,
+          "min": 50.5
+        },
+        "cpu_pct_soc": {
+          "mean": 16.16,
+          "max": 18.48,
+          "min": 14.22
+        },
+        "rss_anon_mb": {
+          "mean": 12.491,
+          "max": 12.969,
+          "min": 2.406
+        },
+        "throttled_unique": [
+          "0x0"
+        ],
+        "hailo_temp_c": {
+          "before": "42.96",
+          "after": "42.75"
+        }
+      }
+    },
+    {
+      "case": "genx320_s13_01_2t_0nn",
+      "hil": {
+        "sequence": "scene13_01",
+        "profile": "genx320_crop",
+        "config": "configs/rpi5_genx320_mipi.json",
+        "width": 320,
+        "height": 320,
+        "threads": 2,
+        "hw_cores": 4,
+        "packet_ms": 2.0,
+        "rate": 1.0,
+        "loops": 3,
+        "stream_duration_s": 19.9373,
+        "wall_duration_s": 19.9455,
+        "stream_mev_s": 2.1368,
+        "pushed_events": 42602742,
+        "pushed_packets": 9966,
+        "pushed_imu": 20490,
+        "processed_windows": 1324,
+        "steady_windows": 1224,
+        "within_wlen_ss": 1224,
+        "within_wlen_pct_ss": 100.0,
+        "avg_wlen_ms": 15.062,
+        "compute_rt_factor": 3.0631,
+        "compute_mev_s": 6.5502,
+        "compute_ms": {
+          "mean": 4.9173,
+          "p50": 4.8697,
+          "p95": 6.382,
+          "p99": 6.8463,
+          "max": 7.5113
+        },
+        "stages_ms": {
+          "undist": 0.8774,
+          "warp": 0.3628,
+          "detect": 2.0569,
+          "epipolar": 1.2067,
+          "hailo": 0.0,
+          "track": 0.4127
+        },
+        "hailo": {
+          "enabled": false,
+          "hef": "",
+          "thr": 0.35
+        },
+        "e2e_ms": {
+          "mean": 6.9946,
+          "p50": 6.9636,
+          "p95": 8.856,
+          "p99": 9.5013,
+          "max": 10.2454
+        },
+        "cpu": {
+          "pct_cores": 76.0896,
+          "pct_soc": 19.0224,
+          "user_s": 15.0397,
+          "sys_s": 0.1368
+        },
+        "memory_mb": {
+          "before_pipe_anon": 0.8125,
+          "after_init_anon": 2.4062,
+          "pipe_init_delta_anon": 1.5938,
+          "peak_rss_anon": 25.3281,
+          "pipe_peak_delta_anon": 24.5156,
+          "peak_vm_rss": 357.0938,
+          "vm_hwm": 357.0
+        },
+        "health": {
+          "events_dropped": 0,
+          "imu_dropped": 0,
+          "events_nonmonotonic": 0,
+          "degraded_windows": 0,
+          "peak_buffered_events": 360789,
+          "max_imu_gap_ms": 4.7338
+        },
+        "auto_lag": {
+          "online": true,
+          "async": true,
+          "done": true,
+          "valid": true,
+          "lag_ms": -7.2568,
+          "reason": "ok"
+        },
+        "total_imo_events": 905359,
+        "total_tracks_sum": 8008
+      },
+      "telemetry": {
+        "n_samples": 38,
+        "pmic_w": {
+          "mean": 2.528,
+          "max": 4.715,
+          "min": 1.508
+        },
+        "temp_c": {
+          "mean": 51.132,
+          "max": 52.1,
+          "min": 49.4
+        },
+        "cpu_pct_soc": {
+          "mean": 19.022,
+          "max": 23.07,
+          "min": 15.62
+        },
+        "rss_anon_mb": {
+          "mean": 21.155,
+          "max": 21.688,
+          "min": 2.531
+        },
+        "throttled_unique": [
+          "0x0"
+        ],
+        "hailo_temp_c": {
+          "before": "43.89",
+          "after": "43.59"
+        }
+      }
+    },
+    {
+      "case": "genx320_s13_01_2t_hailo",
+      "hil": {
+        "sequence": "scene13_01",
+        "profile": "genx320_crop",
+        "config": "configs/rpi5_genx320_mipi.json",
+        "width": 320,
+        "height": 320,
+        "threads": 2,
+        "hw_cores": 4,
+        "packet_ms": 2.0,
+        "rate": 1.0,
+        "loops": 3,
+        "stream_duration_s": 19.9373,
+        "wall_duration_s": 19.9454,
+        "stream_mev_s": 2.1368,
+        "pushed_events": 42602742,
+        "pushed_packets": 9966,
+        "pushed_imu": 20490,
+        "processed_windows": 1324,
+        "steady_windows": 1224,
+        "within_wlen_ss": 1224,
+        "within_wlen_pct_ss": 100.0,
+        "avg_wlen_ms": 15.062,
+        "compute_rt_factor": 2.5671,
+        "compute_mev_s": 5.4897,
+        "compute_ms": {
+          "mean": 5.8672,
+          "p50": 5.7951,
+          "p95": 7.2991,
+          "p99": 7.7179,
+          "max": 8.4279
+        },
+        "stages_ms": {
+          "undist": 0.8352,
+          "warp": 0.3527,
+          "detect": 2.0876,
+          "epipolar": 1.164,
+          "hailo": 1.3251,
+          "track": 0.0913
+        },
+        "hailo": {
+          "enabled": true,
+          "hef": "models/pi_refinenet_genx320_hailo8.hef",
+          "thr": 0.35
+        },
+        "e2e_ms": {
+          "mean": 7.9249,
+          "p50": 7.8766,
+          "p95": 9.713,
+          "p99": 10.3583,
+          "max": 10.9257
+        },
+        "cpu": {
+          "pct_cores": 87.3362,
+          "pct_soc": 21.8341,
+          "user_s": 16.8902,
+          "sys_s": 0.5294
+        },
+        "memory_mb": {
+          "before_pipe_anon": 0.8125,
+          "after_init_anon": 3.0625,
+          "pipe_init_delta_anon": 2.25,
+          "peak_rss_anon": 26.3438,
+          "pipe_peak_delta_anon": 25.5312,
+          "peak_vm_rss": 361.9219,
+          "vm_hwm": 361.9219
+        },
+        "health": {
+          "events_dropped": 0,
+          "imu_dropped": 0,
+          "events_nonmonotonic": 0,
+          "degraded_windows": 0,
+          "peak_buffered_events": 371852,
+          "max_imu_gap_ms": 4.7338
+        },
+        "auto_lag": {
+          "online": true,
+          "async": true,
+          "done": true,
+          "valid": true,
+          "lag_ms": -7.2568,
+          "reason": "ok"
+        },
+        "total_imo_events": 277159,
+        "total_tracks_sum": 200
+      },
+      "telemetry": {
+        "n_samples": 38,
+        "pmic_w": {
+          "mean": 2.839,
+          "max": 4.846,
+          "min": 1.531
+        },
+        "temp_c": {
+          "mean": 51.795,
+          "max": 53.2,
+          "min": 50.5
+        },
+        "cpu_pct_soc": {
+          "mean": 21.826,
+          "max": 26.48,
+          "min": 18.47
+        },
+        "rss_anon_mb": {
+          "mean": 22.168,
+          "max": 22.719,
+          "min": 3.188
+        },
+        "throttled_unique": [
+          "0x0"
+        ],
+        "hailo_temp_c": {
+          "before": "43.56",
+          "after": "43.34"
+        }
+      }
+    },
+    {
+      "case": "genx320_s14_03_2t_0nn",
+      "hil": {
+        "sequence": "scene14_03",
+        "profile": "genx320_crop",
+        "config": "configs/rpi5_genx320_mipi.json",
+        "width": 320,
+        "height": 320,
+        "threads": 2,
+        "hw_cores": 4,
+        "packet_ms": 2.0,
+        "rate": 1.0,
+        "loops": 2,
+        "stream_duration_s": 11.527,
+        "wall_duration_s": 11.5311,
+        "stream_mev_s": 1.1682,
+        "pushed_events": 13465294,
+        "pushed_packets": 5760,
+        "pushed_imu": 11867,
+        "processed_windows": 514,
+        "steady_windows": 476,
+        "within_wlen_ss": 476,
+        "within_wlen_pct_ss": 100.0,
+        "avg_wlen_ms": 21.028,
+        "compute_rt_factor": 4.5732,
+        "compute_mev_s": 5.9848,
+        "compute_ms": {
+          "mean": 4.5981,
+          "p50": 4.5303,
+          "p95": 6.5413,
+          "p99": 7.5676,
+          "max": 8.366
+        },
+        "stages_ms": {
+          "undist": 0.7164,
+          "warp": 0.3039,
+          "detect": 2.0264,
+          "epipolar": 1.1097,
+          "hailo": 0.0,
+          "track": 0.4409
+        },
+        "hailo": {
+          "enabled": false,
+          "hef": "",
+          "thr": 0.35
+        },
+        "e2e_ms": {
+          "mean": 6.5999,
+          "p50": 6.5072,
+          "p95": 8.8909,
+          "p99": 9.9243,
+          "max": 10.634
+        },
+        "cpu": {
+          "pct_cores": 47.2201,
+          "pct_soc": 11.805,
+          "user_s": 5.3872,
+          "sys_s": 0.0578
+        },
+        "memory_mb": {
+          "before_pipe_anon": 0.8125,
+          "after_init_anon": 2.4062,
+          "pipe_init_delta_anon": 1.5938,
+          "peak_rss_anon": 25.0469,
+          "pipe_peak_delta_anon": 24.2344,
+          "peak_vm_rss": 175.2812,
+          "vm_hwm": 173.2344
+        },
+        "health": {
+          "events_dropped": 0,
+          "imu_dropped": 0,
+          "events_nonmonotonic": 0,
+          "degraded_windows": 0,
+          "peak_buffered_events": 218377,
+          "max_imu_gap_ms": 4.9013
+        },
+        "auto_lag": {
+          "online": true,
+          "async": true,
+          "done": true,
+          "valid": true,
+          "lag_ms": -14.1273,
+          "reason": "ok"
+        },
+        "total_imo_events": 805280,
+        "total_tracks_sum": 3755
+      },
+      "telemetry": {
+        "n_samples": 22,
+        "pmic_w": {
+          "mean": 2.463,
+          "max": 4.736,
+          "min": 1.473
+        },
+        "temp_c": {
+          "mean": 50.355,
+          "max": 51.6,
+          "min": 49.4
+        },
+        "cpu_pct_soc": {
+          "mean": 12.091,
+          "max": 23.69,
+          "min": 0.0
+        },
+        "rss_anon_mb": {
+          "mean": 21.079,
+          "max": 25.047,
+          "min": 2.484
+        },
+        "throttled_unique": [
+          "0x0"
+        ],
+        "hailo_temp_c": {
+          "before": "43.29",
+          "after": "43.06"
+        }
+      }
+    },
+    {
+      "case": "genx320_s14_03_2t_hailo",
+      "hil": {
+        "sequence": "scene14_03",
+        "profile": "genx320_crop",
+        "config": "configs/rpi5_genx320_mipi.json",
+        "width": 320,
+        "height": 320,
+        "threads": 2,
+        "hw_cores": 4,
+        "packet_ms": 2.0,
+        "rate": 1.0,
+        "loops": 2,
+        "stream_duration_s": 11.527,
+        "wall_duration_s": 11.5311,
+        "stream_mev_s": 1.1682,
+        "pushed_events": 13465294,
+        "pushed_packets": 5760,
+        "pushed_imu": 11867,
+        "processed_windows": 514,
+        "steady_windows": 476,
+        "within_wlen_ss": 476,
+        "within_wlen_pct_ss": 100.0,
+        "avg_wlen_ms": 21.028,
+        "compute_rt_factor": 3.9022,
+        "compute_mev_s": 5.1066,
+        "compute_ms": {
+          "mean": 5.3888,
+          "p50": 5.4023,
+          "p95": 7.4204,
+          "p99": 8.5618,
+          "max": 9.3815
+        },
+        "stages_ms": {
+          "undist": 0.6701,
+          "warp": 0.2888,
+          "detect": 1.9984,
+          "epipolar": 1.0504,
+          "hailo": 1.2889,
+          "track": 0.0792
+        },
+        "hailo": {
+          "enabled": true,
+          "hef": "models/pi_refinenet_genx320_hailo8.hef",
+          "thr": 0.35
+        },
+        "e2e_ms": {
+          "mean": 7.3697,
+          "p50": 7.3224,
+          "p95": 9.6413,
+          "p99": 10.6015,
+          "max": 11.8849
+        },
+        "cpu": {
+          "pct_cores": 53.3239,
+          "pct_soc": 13.331,
+          "user_s": 5.9018,
+          "sys_s": 0.247
+        },
+        "memory_mb": {
+          "before_pipe_anon": 0.8125,
+          "after_init_anon": 3.0469,
+          "pipe_init_delta_anon": 2.2344,
+          "peak_rss_anon": 26.5781,
+          "pipe_peak_delta_anon": 25.7656,
+          "peak_vm_rss": 180.5469,
+          "vm_hwm": 178.5
+        },
+        "health": {
+          "events_dropped": 0,
+          "imu_dropped": 0,
+          "events_nonmonotonic": 0,
+          "degraded_windows": 0,
+          "peak_buffered_events": 218832,
+          "max_imu_gap_ms": 4.9013
+        },
+        "auto_lag": {
+          "online": true,
+          "async": true,
+          "done": true,
+          "valid": true,
+          "lag_ms": -14.1273,
+          "reason": "ok"
+        },
+        "total_imo_events": 458168,
+        "total_tracks_sum": 150
+      },
+      "telemetry": {
+        "n_samples": 22,
+        "pmic_w": {
+          "mean": 2.379,
+          "max": 3.688,
+          "min": 1.448
+        },
+        "temp_c": {
+          "mean": 50.705,
+          "max": 52.1,
+          "min": 49.4
+        },
+        "cpu_pct_soc": {
+          "mean": 13.662,
+          "max": 24.14,
+          "min": 0.95
+        },
+        "rss_anon_mb": {
+          "mean": 22.385,
+          "max": 26.578,
+          "min": 2.438
+        },
+        "throttled_unique": [
+          "0x0"
+        ],
+        "hailo_temp_c": {
+          "before": "43.03",
+          "after": "42.98"
+        }
+      }
+    },
+    {
+      "case": "vga_s13_01_4t_0nn",
+      "hil": {
+        "sequence": "scene13_01",
+        "profile": "vga",
+        "config": "configs/evimo2_prophesee_gen3.json",
+        "width": 640,
+        "height": 480,
+        "threads": 4,
+        "hw_cores": 4,
+        "packet_ms": 2.0,
+        "rate": 1.0,
+        "loops": 2,
+        "stream_duration_s": 13.2916,
+        "wall_duration_s": 13.3097,
+        "stream_mev_s": 5.7317,
+        "pushed_events": 76183244,
+        "pushed_packets": 6644,
+        "pushed_imu": 13667,
+        "processed_windows": 881,
+        "steady_windows": 876,
+        "within_wlen_ss": 700,
+        "within_wlen_pct_ss": 79.9087,
+        "avg_wlen_ms": 15.0905,
+        "compute_rt_factor": 1.0943,
+        "compute_mev_s": 6.2697,
+        "compute_ms": {
+          "mean": 13.7902,
+          "p50": 13.7077,
+          "p95": 15.8343,
+          "p99": 16.6991,
+          "max": 17.3878
+        },
+        "stages_ms": {
+          "undist": 2.3156,
+          "warp": 0.8607,
+          "detect": 6.5619,
+          "epipolar": 2.912,
+          "hailo": 0.0,
+          "track": 1.1391
+        },
+        "hailo": {
+          "enabled": false,
+          "hef": "",
+          "thr": 0.35
+        },
+        "e2e_ms": {
+          "mean": 32.2656,
+          "p50": 23.4349,
+          "p95": 72.5244,
+          "p99": 84.9301,
+          "max": 89.1332
+        },
+        "cpu": {
+          "pct_cores": 320.8152,
+          "pct_soc": 80.2038,
+          "user_s": 42.3555,
+          "sys_s": 0.3442
+        },
+        "memory_mb": {
+          "before_pipe_anon": 0.7969,
+          "after_init_anon": 5.5469,
+          "pipe_init_delta_anon": 4.75,
+          "peak_rss_anon": 35.9531,
+          "pipe_peak_delta_anon": 35.1562,
+          "peak_vm_rss": 371.2344,
+          "vm_hwm": 371.1562
+        },
+        "health": {
+          "events_dropped": 1036,
+          "imu_dropped": 0,
+          "events_nonmonotonic": 0,
+          "degraded_windows": 1,
+          "peak_buffered_events": 500000,
+          "max_imu_gap_ms": 4.7338
+        },
+        "auto_lag": {
+          "online": false,
+          "async": false,
+          "done": true,
+          "valid": false,
+          "lag_ms": -19.3,
+          "reason": "insufficient_data"
+        },
+        "total_imo_events": 1547153,
+        "total_tracks_sum": 8500
+      },
+      "telemetry": {
+        "n_samples": 25,
+        "pmic_w": {
+          "mean": 4.514,
+          "max": 5.673,
+          "min": 2.381
+        },
+        "temp_c": {
+          "mean": 55.288,
+          "max": 57.1,
+          "min": 51.0
+        },
+        "cpu_pct_soc": {
+          "mean": 79.988,
+          "max": 83.34,
+          "min": 71.52
+        },
+        "rss_anon_mb": {
+          "mean": 33.999,
+          "max": 35.953,
+          "min": 5.5
+        },
+        "throttled_unique": [
+          "0x0"
+        ],
+        "hailo_temp_c": {
+          "before": "42.75",
+          "after": "42.70"
+        }
+      }
+    },
+    {
+      "case": "vga_s13_01_4t_hailo_50hz",
+      "hil": {
+        "sequence": "scene13_01",
+        "profile": "vga",
+        "config": "configs/evimo2_prophesee_gen3.json",
+        "width": 640,
+        "height": 480,
+        "threads": 4,
+        "hw_cores": 4,
+        "packet_ms": 2.0,
+        "rate": 1.0,
+        "loops": 2,
+        "stream_duration_s": 13.2916,
+        "wall_duration_s": 13.3019,
+        "stream_mev_s": 5.7317,
+        "pushed_events": 76183244,
+        "pushed_packets": 6644,
+        "pushed_imu": 13667,
+        "processed_windows": 660,
+        "steady_windows": 655,
+        "within_wlen_ss": 521,
+        "within_wlen_pct_ss": 79.542,
+        "avg_wlen_ms": 20.0414,
+        "compute_rt_factor": 1.0784,
+        "compute_mev_s": 6.1782,
+        "compute_ms": {
+          "mean": 18.5839,
+          "p50": 18.5269,
+          "p95": 21.2615,
+          "p99": 22.3674,
+          "max": 30.617
+        },
+        "stages_ms": {
+          "undist": 3.155,
+          "warp": 1.2601,
+          "detect": 7.3424,
+          "epipolar": 3.5313,
+          "hailo": 2.9804,
+          "track": 0.2827
+        },
+        "hailo": {
+          "enabled": true,
+          "hef": "models/pi_refinenet_dev10_hailo8.hef",
+          "thr": 0.35
+        },
+        "e2e_ms": {
+          "mean": 38.4935,
+          "p50": 29.4519,
+          "p95": 87.4793,
+          "p99": 89.0505,
+          "max": 90.6728
+        },
+        "cpu": {
+          "pct_cores": 323.3009,
+          "pct_soc": 80.8252,
+          "user_s": 42.3563,
+          "sys_s": 0.649
+        },
+        "memory_mb": {
+          "before_pipe_anon": 0.7969,
+          "after_init_anon": 6.3281,
+          "pipe_init_delta_anon": 5.5312,
+          "peak_rss_anon": 40.4375,
+          "pipe_peak_delta_anon": 39.6406,
+          "peak_vm_rss": 380.5,
+          "vm_hwm": 380.5
+        },
+        "health": {
+          "events_dropped": 313147,
+          "imu_dropped": 0,
+          "events_nonmonotonic": 0,
+          "degraded_windows": 29,
+          "peak_buffered_events": 500000,
+          "max_imu_gap_ms": 4.7338
+        },
+        "auto_lag": {
+          "online": false,
+          "async": false,
+          "done": true,
+          "valid": false,
+          "lag_ms": -19.3,
+          "reason": "insufficient_data"
+        },
+        "total_imo_events": 1243518,
+        "total_tracks_sum": 289
+      },
+      "telemetry": {
+        "n_samples": 25,
+        "pmic_w": {
+          "mean": 4.745,
+          "max": 5.967,
+          "min": 2.421
+        },
+        "temp_c": {
+          "mean": 57.144,
+          "max": 59.3,
+          "min": 54.3
+        },
+        "cpu_pct_soc": {
+          "mean": 80.408,
+          "max": 83.61,
+          "min": 65.97
+        },
+        "rss_anon_mb": {
+          "mean": 37.861,
+          "max": 40.438,
+          "min": 5.5
+        },
+        "throttled_unique": [
+          "0x0"
+        ],
+        "hailo_temp_c": {
+          "before": "42.86",
+          "after": "42.96"
+        }
+      }
+    },
+    {
+      "case": "vga_s13_01_4t_hailo",
+      "hil": {
+        "sequence": "scene13_01",
+        "profile": "vga",
+        "config": "configs/evimo2_prophesee_gen3.json",
+        "width": 640,
+        "height": 480,
+        "threads": 4,
+        "hw_cores": 4,
+        "packet_ms": 2.0,
+        "rate": 1.0,
+        "loops": 2,
+        "stream_duration_s": 13.2916,
+        "wall_duration_s": 13.3711,
+        "stream_mev_s": 5.7317,
+        "pushed_events": 76183244,
+        "pushed_packets": 6644,
+        "pushed_imu": 13667,
+        "processed_windows": 795,
+        "steady_windows": 790,
+        "within_wlen_ss": 185,
+        "within_wlen_pct_ss": 23.4177,
+        "avg_wlen_ms": 15.101,
+        "compute_rt_factor": 0.9455,
+        "compute_mev_s": 5.4107,
+        "compute_ms": {
+          "mean": 15.9714,
+          "p50": 15.827,
+          "p95": 18.0172,
+          "p99": 18.8397,
+          "max": 37.194
+        },
+        "stages_ms": {
+          "undist": 2.3692,
+          "warp": 0.9687,
+          "detect": 6.7311,
+          "epipolar": 2.8954,
+          "hailo": 2.7697,
+          "track": 0.2087
+        },
+        "hailo": {
+          "enabled": true,
+          "hef": "models/pi_refinenet_dev10_hailo8.hef",
+          "thr": 0.35
+        },
+        "e2e_ms": {
+          "mean": 85.6525,
+          "p50": 88.6675,
+          "p95": 91.9795,
+          "p99": 96.6612,
+          "max": 109.5663
+        },
+        "cpu": {
+          "pct_cores": 334.8568,
+          "pct_soc": 83.7142,
+          "user_s": 44.277,
+          "sys_s": 0.4972
+        },
+        "memory_mb": {
+          "before_pipe_anon": 0.7969,
+          "after_init_anon": 6.3281,
+          "pipe_init_delta_anon": 5.5312,
+          "peak_rss_anon": 38.6562,
+          "pipe_peak_delta_anon": 37.8594,
+          "peak_vm_rss": 378.7188,
+          "vm_hwm": 378.7188
+        },
+        "health": {
+          "events_dropped": 7413504,
+          "imu_dropped": 0,
+          "events_nonmonotonic": 0,
+          "degraded_windows": 608,
+          "peak_buffered_events": 500000,
+          "max_imu_gap_ms": 4.7338
+        },
+        "auto_lag": {
+          "online": false,
+          "async": false,
+          "done": true,
+          "valid": false,
+          "lag_ms": -19.3,
+          "reason": "insufficient_data"
+        },
+        "total_imo_events": 885460,
+        "total_tracks_sum": 324
+      },
+      "telemetry": {
+        "n_samples": 26,
+        "pmic_w": {
+          "mean": 5.114,
+          "max": 7.342,
+          "min": 2.597
+        },
+        "temp_c": {
+          "mean": 56.208,
+          "max": 57.6,
+          "min": 51.6
+        },
+        "cpu_pct_soc": {
+          "mean": 83.311,
+          "max": 85.42,
+          "min": 71.69
+        },
+        "rss_anon_mb": {
+          "mean": 36.951,
+          "max": 38.656,
+          "min": 5.5
+        },
+        "throttled_unique": [
+          "0x0"
+        ],
+        "hailo_temp_c": {
+          "before": "42.80",
+          "after": "42.80"
+        }
+      }
+    },
+    {
+      "case": "vga_s14_03_4t_hailo",
+      "hil": {
+        "sequence": "scene14_03",
+        "profile": "vga",
+        "config": "configs/evimo2_prophesee_gen3.json",
+        "width": 640,
+        "height": 480,
+        "threads": 4,
+        "hw_cores": 4,
+        "packet_ms": 2.0,
+        "rate": 1.0,
+        "loops": 2,
+        "stream_duration_s": 11.527,
+        "wall_duration_s": 11.5311,
+        "stream_mev_s": 2.8744,
+        "pushed_events": 33133522,
+        "pushed_packets": 5760,
+        "pushed_imu": 11867,
+        "processed_windows": 477,
+        "steady_windows": 472,
+        "within_wlen_ss": 251,
+        "within_wlen_pct_ss": 53.178,
+        "avg_wlen_ms": 23.0786,
+        "compute_rt_factor": 1.6562,
+        "compute_mev_s": 4.6623,
+        "compute_ms": {
+          "mean": 13.9349,
+          "p50": 14.7819,
+          "p95": 17.9713,
+          "p99": 19.1471,
+          "max": 20.6525
+        },
+        "stages_ms": {
+          "undist": 1.6645,
+          "warp": 0.656,
+          "detect": 6.1783,
+          "epipolar": 2.5502,
+          "hailo": 2.6724,
+          "track": 0.1828
+        },
+        "hailo": {
+          "enabled": true,
+          "hef": "models/pi_refinenet_dev10_hailo8.hef",
+          "thr": 0.35
+        },
+        "e2e_ms": {
+          "mean": 53.9678,
+          "p50": 64.8407,
+          "p95": 91.7795,
+          "p99": 95.1882,
+          "max": 101.3269
+        },
+        "cpu": {
+          "pct_cores": 200.5734,
+          "pct_soc": 50.1434,
+          "user_s": 22.8544,
+          "sys_s": 0.2739
+        },
+        "memory_mb": {
+          "before_pipe_anon": 0.7969,
+          "after_init_anon": 6.3281,
+          "pipe_init_delta_anon": 5.5312,
+          "peak_rss_anon": 37.125,
+          "pipe_peak_delta_anon": 36.3281,
+          "peak_vm_rss": 192.0156,
+          "vm_hwm": 192.0156
+        },
+        "health": {
+          "events_dropped": 2392755,
+          "imu_dropped": 0,
+          "events_nonmonotonic": 0,
+          "degraded_windows": 139,
+          "peak_buffered_events": 500000,
+          "max_imu_gap_ms": 4.9013
+        },
+        "auto_lag": {
+          "online": false,
+          "async": false,
+          "done": true,
+          "valid": false,
+          "lag_ms": -19.3,
+          "reason": "insufficient_data"
+        },
+        "total_imo_events": 1201025,
+        "total_tracks_sum": 193
+      },
+      "telemetry": {
+        "n_samples": 22,
+        "pmic_w": {
+          "mean": 3.388,
+          "max": 5.75,
+          "min": 1.756
+        },
+        "temp_c": {
+          "mean": 55.65,
+          "max": 58.7,
+          "min": 52.7
+        },
+        "cpu_pct_soc": {
+          "mean": 48.82,
+          "max": 84.54,
+          "min": 18.44
+        },
+        "rss_anon_mb": {
+          "mean": 33.111,
+          "max": 37.125,
+          "min": 5.5
+        },
+        "throttled_unique": [
+          "0x0"
+        ],
+        "hailo_temp_c": {
+          "before": "42.93",
+          "after": "42.98"
+        }
+      }
+    }
+  ]
+}

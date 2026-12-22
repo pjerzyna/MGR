@@ -374,7 +374,7 @@ def build_presentation() -> None:
         ("61,01% F1 / 43,29% fIoU", "MOVING 7 (adaptive 15–40 ms)\n98,6% F1 / 95,0% fIoU vs 1:1 Oracle", VIOLET),
         ("11,2 – 12,2 ms (RPi 5)", "Fizyczne RPi 5 (4T: 1,24–1,99× RT)\n99,5% ≤ wlen • 7,13 Mev/s • 2T/3T: RT", GREEN),
         ("100% ZERO GT & 0 dep.", "Wyłącznie DVS + IMU w runtime\nCzysty C++17 STL (GenX320 / RPi 5)", ACCENT_CYAN),
-        ("100,000% Parytetu", "1T == 2T == 4T == Python (0 różnic)\n40/40 C++17 + 41/41 Python", AMBER),
+        ("100,000% Parytetu", "1T == 2T == 4T == Python (0 różnic)\n41/41 C++17 + 44/44 Python", AMBER),
     ]
     for i, (big, sub, col) in enumerate(kpis):
         x = 0.85 + i * 2.98
@@ -770,7 +770,7 @@ def build_presentation() -> None:
     perf_cards = [
         ("Fuzja L1/LPDDR4X + SIMD (C++17 STL)", "In-place double_box_blur w L1D (30–41 KB/rdzeń, −3,5× ruchu RAM) • maska cell_mask 38 KB bez mapy D • LUT 16 B • NormalFlowCache • warp() bez Mat3.", BLUE),
         ("4-rdzeniowa pula PersistentThreadPool (RPi 5!)", "Równoległe undist/warp/M1/M2 (0 OpenMP/TBB). Fizyczne RPi 5 (VGA): 4T 11,17–12,24 ms (1,24–1,99× RT, 7,13 Mev/s, 99,5% ≤w, 54,3°C, 0x0); 2T/3T 1,06–1,74× RT.", GREEN),
-        ("100,000000% parytetu i rygor testowy", "0 różnic (1T == 2T == 4T == Python; 69,21 mln zdarzeń na RPi 5) • 40/40 sekcji C++17 + 41/41 Python (4 ulepszenia SOTA + live K1–W8) • ASan+UBSan.", VIOLET),
+        ("100,000000% parytetu i rygor testowy", "0 różnic (1T == 2T == 4T == Python; 69,21 mln zdarzeń na RPi 5) • 41/41 sekcji C++17 (hailort=ON) + 44/44 Python • ASan+UBSan.", VIOLET),
     ]
     for i, (ttl, body, col) in enumerate(perf_cards):
         x = 0.50 + i * 4.18
@@ -1205,7 +1205,7 @@ def build_presentation() -> None:
             ("Niemal identyczne 2T i 3T (+1–2 rdzenie I/O):",
              "już 2T (13,78 ms, 1,28×) i 3T (13,64 ms, 1,30×) wyrabiają pełne VGA w RT (⌈4/2⌉=⌈4/3⌉=2 fale); GenX320 ma domyślnie threads=2."),
             ("Stabilność termiczna i pełny determinizm:",
-             "69,21 mln zdarzeń: 45,0 → 54,3°C, throttled=0x0, 40/40 testów na ARM64, 100% parytetu bitowego (1T == 2T == 4T na 882/882 oknach)."),
+             "69,21 mln zdarzeń: 45,0 → 54,3°C, throttled=0x0, 41/41 testów na ARM64, 100% parytetu bitowego (1T == 2T == 4T na 882/882 oknach)."),
         ],
         accent=GREEN, bg=SOFT_GREEN, title_size=9.7, body_size=7.9, space_after=3.0,
     )
@@ -1315,34 +1315,34 @@ def build_presentation() -> None:
         0.42, 1.05, 12.48, 3.35, border=BORDER,
     )
 
-    hl_headers = ["Protokół bezwyciekowy", "Wariant", "Std F1", "FPR ↓", "AllF1", "mIoU", "P=0 EmpFPR", "P=0 ZFA ↑"]
+    hl_headers = ["Protokół bezwyciekowy", "Wariant", "Std F1", "FPR ↓", "ev-fIoU", "AllF1", "mIoU*", "P=0 ZFA ↑"]
     hl_rows = [
-        ["Hold-Out ALL-9 (2 629 ok.)", "0 NN CPU (M1+M2+M3)",      "49,3%", "8,20%", "46,5%", "23,0%", "8,71%", "14,5%"],
-        ["Hold-Out ALL-9 (2 629 ok.)", "PI-RefineNet QAT + M3",    "66,3%", "2,32%", "55,1%", "27,8%", "1,42%", "82,9%"],
-        ["Hold-Out MOV-5 (6-DoF)",     "0 NN → PI-RefineNet + M3", "43,0→55,6%", "3,66→1,70%", "40,8→49,0%", "22,4→22,5%", "4,32→1,54%", "23,8→84,8%"],
-        ["Hold-Out STAT-4 (ZUPT)",     "0 NN → PI-RefineNet + M3", "57,2→79,7%", "13,88→3,10%", "53,7→62,8%", "23,7→34,4%", "14,19→1,26%", "2,9→80,5%"],
-        ["3-Fold LOSO (0 wsp. pokoi)", "0 NN → PI-RefineNet QAT",  "53,8→63,4%", "7,11→2,65%", "50,6→55,1%", "24,2→24,1%", "7,09→1,65%", "3/3 pokoje!"],
+        ["Hold-Out ALL-9 (2 629 ok.)", "0 NN CPU (M1+M2+M3)",      "49,0%", "8,02%", "56,6%", "46,0%", "21,6%", "14,5%"],
+        ["Hold-Out ALL-9 (2 629 ok.)", "PI-RefineNet QAT + M3",    "66,8%", "2,77%", "59,9%", "61,6%", "30,8%", "81,0%"],
+        ["Hold-Out MOV-5 (6-DoF)",     "0 NN → PI-RefineNet + M3", "42,6→58,1%", "3,58→1,18%", "45,7→50,1%", "40,3→53,4%", "20,9→26,1%", "23,8→82,7%"],
+        ["Hold-Out STAT-4 (ZUPT)",     "0 NN → PI-RefineNet + M3", "57,0→77,7%", "13,57→4,76%", "70,1→72,3%", "53,2→71,8%", "22,4→36,7%", "2,9→78,9%"],
+        ["3-Fold LOSO (0 wsp. pokoi)", "0 NN → PI-RefineNet QAT",  "53,8→67,6%", "7,11→2,77%", "51,0→54,5%", "50,6→58,6%", "24,2→30,9%", "3/3 pokoje!"],
     ]
     add_styled_table(
         s21_hailo, 0.42, 4.49, 8.20, 2.46,
         hl_headers, hl_rows,
-        [1.76, 1.48, 0.90, 0.90, 0.86, 0.78, 0.78, 0.74],
-        font_size=6.8, highlight_rows={1, 4}, highlight_bg=SOFT_GREEN, highlight_color=GREEN,
+        [1.70, 1.46, 0.90, 0.90, 0.84, 0.84, 0.78, 0.78],
+        font_size=6.7, highlight_rows={1, 4}, highlight_bg=SOFT_GREEN, highlight_color=GREEN,
         right_align_cols={2, 3, 4, 5, 6, 7},
     )
 
     add_card(
         s21_hailo, 8.76, 4.49, 4.14, 2.46,
-        "Dowód generalizacji i granica Kierunku 1",
+        "Dowód generalizacji (*px-mIoU / cell-mIoU)",
         [
-            ("Brak data leakage (potwierdzone w LOSO):",
-             "wygrywa na każdym z 3 zupełnie niewidzianych pokoi osobno (s15 +12,1 pp, s14 +6,4 pp, s13 +10,1 pp F1; FPR 2,7–4,3× niżej)."),
-            ("Koniec problemu FA w ZUPT i pustych klatkach:",
-             "STAT-4 FPR 13,88% → 3,10%, czyste klatki P=0 (ZFA) 14,5% → 82,9% (28× lepiej w ZUPT!)."),
-            ("Uczciwa granica Kierunku 1 (Kierunek 2 w rezerwie):",
-             "rafinacja po M1+M2 nie odtworzy mikroskopijnych/wolnych obiektów (s14_00/01) bez gęstego przepływu (EV-FlowNet w Bloku 11)."),
+            ("Brak data leakage (100% na plusie w LOSO):",
+             "wygrywa na każdym z 3 zupełnie nowych pokoi osobno (s15 +13,7 pp, s14 +14,5 pp, s13 +13,1 pp F1; ev-fIoU +3,5 pp, cell-mIoU +6,7 pp)."),
+            ("Skok jakości w ruchu 6-DoF i na pustych klatkach:",
+             "MOV-5: F1 +15,5 pp, FPR 3,0× ↓ (1,18%), ev-fIoU +4,4 pp, EmpFPR 0,91% (<1%!), ALL-9 SlowRec +11,1 pp, ZFA 14,5% → 81,0%."),
+            ("Parytet 10-ch C++17 ↔ Python i granica K1:",
+             "MAE ≤ 2,3e-7 (0/192k różnic 1T==4T); jedyna granica to mikro-obiekty (s14_00: 0,09% kadru) — motywacja pod Kierunek 2."),
         ],
-        accent=VIOLET, bg=SOFT_VIOLET, title_size=9.2, body_size=7.4, space_after=2.6,
+        accent=VIOLET, bg=SOFT_VIOLET, title_size=9.0, body_size=7.3, space_after=2.5,
     )
 
     # =========================================================================
@@ -1351,8 +1351,8 @@ def build_presentation() -> None:
     s22_hw = prs.slides.add_slide(blank)
     add_header_footer(
         s22_hw, 22, "16. FIZYCZNY POMIAR NA KRZEMIE — RASPBERRY PI 5 + AI HAT+ (HAILO-8, 26 TOPS)",
-        "CPU ARM64 vs fizyczny Hailo-8 (.hef): 17–77× szybciej i 99,965% parytetu",
-        "Hailo DFC 3.34.0 (Single-Context, opt=1, calib=256 DEV-10, SNR 41,2–41,8 dB) • HailoRT 4.23.0 • PCIe Gen 3 • throttled=0x0",
+        "CPU ARM64 vs Hailo-8 (.hef) + 1-procesowy HIL C++17 (libhailort DMA)",
+        "Hailo DFC 3.34.0 (Single-Context, opt=1, 0 DDR) • HailoRT 4.23.0 • 16 KB Aligned DMA • PCIe Gen 3 • throttled=0x0",
     )
 
     add_picture_fit(
@@ -1361,31 +1361,31 @@ def build_presentation() -> None:
     )
 
     add_card(
-        s22_hw, 9.60, 1.03, 3.32, 3.12,
+        s22_hw, 9.60, 1.03, 3.32, 3.05,
         "Fizyczny krzem Hailo-8 (.hef)",
         [
-            ("VGA 120×160 (1,53 MB, 0 DDR):",
-             "0,74 ms HW (2 550 FPS) | 1,11 ms UINT8 b=1 (899 FPS) — 17,0× szybciej od CPU 4T (18,85 ms, 99,6% CPU, 7,25 W)!"),
-            ("GenX320 80×80 (1,46 MB, 0 DDR):",
-             "0,32 ms HW (7 612 FPS) | 0,54 ms UINT8 b=1 (1 858 FPS) — 11,7× szybciej od CPU 4T (6,27 ms, 7,31 W)!"),
+            ("VGA 120×160 (1,50 MB, 0 DDR):",
+             "0,74 ms HW (2 550 FPS) | 1,12 ms UINT8 b=1 (897 FPS) — 16,9× szybciej od CPU 4T (18,85 ms, 7,25 W)!"),
+            ("GenX320 80×80 (1,44 MB, 0 DDR):",
+             "0,32 ms HW (7 612 FPS) | 0,54 ms UINT8 b=1 (1 856 FPS) — 11,6× szybciej od CPU 4T (6,27 ms, 7,31 W)!"),
             ("Parytet krzemu INT8 vs ONNX FP32:",
-             "64 okna Hold-Out: MAE=0,0012, r=0,9999, zgodność 99,965%, ΔF1=+0,01..+0,10 pp (ZERO degradacji!)."),
+             "64 Hold-Out: MAE=0,002, r=0,9998, zgoda 99,91–99,95%, cell-F1 48,96% / 51,27% (Δ=+0,11 pp!)."),
         ],
-        accent=GREEN, bg=SOFT_GREEN, title_size=9.2, body_size=7.4, space_after=2.8,
+        accent=GREEN, bg=SOFT_GREEN, title_size=9.1, body_size=7.3, space_after=2.6,
     )
 
     add_card(
-        s22_hw, 9.60, 4.27, 3.32, 2.71,
-        "Łączny budżet Real-Time (≤ 15 ms)",
+        s22_hw, 9.60, 4.19, 3.32, 2.79,
+        "1-procesowy HIL 1.0× RT (C++ + NPU)",
         [
-            ("GenX320 320×320 (2T CPU + Hailo-8):",
-             "4,41–5,12 ms (ImoPipeline HIL) + 0,54 ms (Hailo-8) = 4,95–5,66 ms → 2,65–3,03× RT (~80% CPU wolne)!"),
-            ("Pełne VGA 640×480 (4T CPU + Hailo-8):",
-             "11,57–12,57 ms + 1,11 ms = 12,68–13,68 ms ≤ 15,0 ms (RT w pełnym VGA; sam CPU: 31,4 ms — 2,1× za wolno!)."),
-            ("Narzut hosta i termika (PCIe Gen 3):",
-             "Przy 67 Hz narzut CPU <0,8% SoC; PMIC SoC 1,81–1,96 W; T_SoC=35 °C, T_H8=38–42 °C, 0x0."),
+            ("GenX320 2T + Hailo-8 (docelowa):",
+             "5,39–5,87 ms (2,57–3,90× RT), 100% ≤wlen, 0/42,6M dropów, 13–22% CPU, 26,6 MB RAM, 2,38–2,84 W, T_H8=43,3°C!"),
+            ("GenX320 1T + Hailo-8 (1 rdzeń ARM!):",
+             "8,07 ms (1,87× RT), 100% ≤wlen, 0 dropów, 16,2% CPU, 13,0 MB RAM, 2,59 W (3 rdzenie wolne!)."),
+            ("Pełne VGA 4T + Hailo-8 (granica SoC):",
+             "s14_03: 13,93 ms (1,66× RT); s13_01 (50Hz): 6,18 Mev/s (1,08× RT vs 6,27 0 NN) — fizyczny sufit CPU ~6,2 Mev/s."),
         ],
-        accent=BLUE, bg=SOFT_BLUE, title_size=9.2, body_size=7.4, space_after=2.8,
+        accent=BLUE, bg=SOFT_BLUE, title_size=9.1, body_size=7.3, space_after=2.6,
     )
 
     # =========================================================================
@@ -1407,11 +1407,11 @@ def build_presentation() -> None:
         s13, 1.10, 2.52, 5.15, 2.95,
         [
             ("Bazowy tor 0 NN (DEV-10 + SOTA + Blind Hold-Out 9/9):", "MOV-7 F1 = 61,01%, fIoU = 43,29% (~2 770–4 850× szybciej od EMSGC); Hold-Out ALL-9: fIoU = 56,6% (100%+ Oracle GT), 0 różnic C++↔Python."),
-            ("Fizyczne RPi 5 (batch VGA + HIL 1.0× RT GenX320):", "VGA 4T: 11,17–12,24 ms (99,5% ≤wlen); HIL GenX320 2T: 4,41–5,12 ms (100% ≤wlen, 0 drop, 11–20% CPU, 21–25 MB RAM, 2,11–2,40 W PMIC, 0x0)."),
-            ("Fizyczny Hailo-8 AI HAT+ (PI-RefineNet .hef INT8):", "Hold-Out ALL-9: F1 49,3% → 66,3% (+17,0 pp), FPR 3,5× ↓ (2,32%), ZFA 82,9%; LOSO +9,6 pp (3/3 pokoje); krzem H8: 0,54 ms (GenX) / 1,11 ms (VGA), parytet 99,965%, 17–77× vs CPU!"),
-            ("Jakość kodu i testy:", "40/40 sekcji C++17 (ASan+UBSan, ARM64) + 43/43 testów Python (pytest); gałąź główna: hailo_new_main."),
+            ("Wpięty w C++17 tor Hailo-8 (--hailo-hef, 16 KB DMA):", "Hold-Out ALL-9: F1 49,0→66,8% (+17,8 pp), ev-fIoU +3,4 pp, px-mIoU 21,6→30,8%, MOV-5 EmpFPR 0,91%; LOSO +13,8 pp (3/3 pokoje); parytet krzemu 99,91–99,95%."),
+            ("Fizyczny 1-procesowy HIL 1.0× RT na RPi 5 + AI HAT+:", "GenX320 2T+H8: 5,39–5,87 ms (2,57–3,90× RT, 100% ≤wlen, 0 drop, 13–22% CPU, 26,6 MB, 2,38–2,84 W, 43°C); działa w RT nawet na 1T (8,07 ms, 13 MB)!"),
+            ("Jakość kodu i testy:", "41/41 sekcji C++17 (ASan+UBSan, ARM64 hailort=ON) + 44/44 testów Python (pytest); gałąź główna: hailo_new_main."),
         ],
-        size=8.6, color=LIGHT_TEXT, lead_color=WHITE, space_after=3.5,
+        size=8.4, color=LIGHT_TEXT, lead_color=WHITE, space_after=3.2,
     )
 
     # Prawa karta: Kolejne kroki
@@ -1421,11 +1421,11 @@ def build_presentation() -> None:
     add_bullets(
         s13, 7.10, 2.55, 5.15, 2.85,
         [
-            ("1. Integracja C++17 ImoPipeline + HailoRT C++ (opcjonalna flaga --hailo-hef):", "spięcie strumienia live 320×320 z Prophesee GenX320 (MIPI CSI-2) + IMU oraz opcjonalnego toru Hailo-8 w jednym procesie C++."),
-            ("2. Walidacja terenowa LIVE (GenX320 + IMU):", "test na fizycznym zestawie w ruchu jednostajnym (Visual-Inertial ZUPT), spoczynku i dynamicznej scenie 6-DoF."),
-            ("3. Opcjonalny Kierunek 2 i redakcja pracy magisterskiej:", "rozważenie gęstego EV-FlowNet w Bloku 11 oraz przeniesienie kompletnych tabel (0 NN + Hybryda Hailo-8 + HIL RPi 5) do tekstu mgr."),
+            ("1. Fizyczne spięcie sensorów LIVE (GenX320 MIPI + IMU):", "podpięcie Prophesee GenX320 (CAM0/1, Metavision SDK) + zewnętrznego IMU 1 kHz (boczny rozdzielacz GPIO SPI0/I2C1 pod AI HAT+ lub USB-A/C) do gotowego ImoPipeline."),
+            ("2. Walidacja terenowa LIVE na robocie mobilnym:", "test na żywo w spoczynku (AFK + ZUPT), ruchu jednostajnym (v=const) i dynamicznej scenie 6-DoF w trybach 0 NN oraz --hailo-hef."),
+            ("3. Redakcja pracy magisterskiej i opcjonalny Kierunek 2:", "przeniesienie kompletnych tabel (0 NN + Hailo-8 + HIL RPi 5) do tekstu mgr oraz ewentualny eksperyment z gęstym EV-FlowNet w Bloku 11."),
         ],
-        size=9.3, color=LIGHT_TEXT, lead_color=WHITE, space_after=7.5,
+        size=9.1, color=LIGHT_TEXT, lead_color=WHITE, space_after=7.0,
     )
 
     # Dolny pasek demo na żywo

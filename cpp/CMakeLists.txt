@@ -11,6 +11,7 @@ endif()
 
 option(EVIMO2_NATIVE_ARCH "Enable -march=native (e.g. ARMv8.2-A Cortex-A76 + NEON on Raspberry Pi 5)" OFF)
 option(EVIMO2_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(EVIMO2_ENABLE_HAILO "Enable optional HailoRT C++ backend (--hailo-hef) when libhailort is installed" ON)
 option(EVIMO2_BUILD_APPS "Build CLI applications (imo_detect, evimo2_viewer)" ON)
 option(EVIMO2_BUILD_TESTS "Build C++17 numerical & streaming unit tests" ON)
 
@@ -18,9 +19,7 @@ find_package(Threads REQUIRED)
 
 # ---------------------------------------------------------------------------
 # Header-only library target (zero external dependencies, pure C++17 STL).
-# Ready to link into live MIPI CSI-2 / Metavision SDK / ROS2 applications:
-#   add_subdirectory(cpp)
-#   target_link_libraries(my_rpi5_app PRIVATE evimo2_core)
+# Optional libhailort auto-detection for Raspberry Pi 5 + AI HAT+ (Hailo-8).
 # ---------------------------------------------------------------------------
 add_library(evimo2_core INTERFACE)
 target_include_directories(evimo2_core INTERFACE
@@ -29,6 +28,26 @@ target_include_directories(evimo2_core INTERFACE
 )
 target_compile_features(evimo2_core INTERFACE cxx_std_17)
 target_link_libraries(evimo2_core INTERFACE Threads::Threads)
+
+if(EVIMO2_ENABLE_HAILO)
+    find_package(HailoRT QUIET)
+    if(HailoRT_FOUND AND TARGET HailoRT::libhailort)
+        message(STATUS "HailoRT detected (CMake target HailoRT::libhailort) — enabling optional --hailo-hef backend")
+        target_link_libraries(evimo2_core INTERFACE HailoRT::libhailort)
+        target_compile_definitions(evimo2_core INTERFACE EVIMO2_ENABLE_HAILO=1)
+    else()
+        find_path(HAILORT_INCLUDE_DIR NAMES hailo/hailort.hpp PATHS /usr/include /usr/local/include)
+        find_library(HAILORT_LIBRARY NAMES hailort PATHS /usr/lib /usr/local/lib /usr/lib/aarch64-linux-gnu /usr/lib/x86_64-linux-gnu)
+        if(HAILORT_INCLUDE_DIR AND HAILORT_LIBRARY)
+            message(STATUS "HailoRT detected (${HAILORT_LIBRARY}) — enabling optional --hailo-hef backend")
+            target_include_directories(evimo2_core INTERFACE ${HAILORT_INCLUDE_DIR})
+            target_link_libraries(evimo2_core INTERFACE ${HAILORT_LIBRARY})
+            target_compile_definitions(evimo2_core INTERFACE EVIMO2_ENABLE_HAILO=1)
+        else()
+            message(STATUS "HailoRT not installed — building pure C++17 STL (0 NN) without --hailo-hef backend")
+        endif()
+    endif()
+endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(evimo2_core INTERFACE

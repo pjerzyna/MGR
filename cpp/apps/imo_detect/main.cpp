@@ -82,6 +82,10 @@ struct AppArgs {
     double track_max_dist_px = 48.0;
     double track_noise_scale = 1.0;
 
+    // Opcjonalna rafinacja PI-RefineNet na akceleratorze Hailo-8 (libhailort C++)
+    std::string hailo_hef_path = "";
+    float hailo_thr = 0.35f;
+
     // Wizualizacja (natywny zapis PPM + bezstratny PNG w czystym C++17 STL, zero std::system)
     std::string viz_dir = "";
     std::string viz_mode = "both";       // "both", "sensor", "warped"
@@ -225,6 +229,8 @@ static bool parse_args(int argc, char** argv, AppArgs& a, SensorConfig& sensor_c
         else if (s == "--dt-max-ms" && need(1)) a.dt_max_ms = std::atof(argv[++i]);
         else if (s == "--n-target" && need(1)) a.n_target = static_cast<size_t>(std::atol(argv[++i]));
         else if (s == "--n-min" && need(1)) a.n_min = static_cast<size_t>(std::atol(argv[++i]));
+        else if (s == "--hailo-hef" && need(1)) a.hailo_hef_path = argv[++i];
+        else if (s == "--hailo-thr" && need(1)) a.hailo_thr = static_cast<float>(std::atof(argv[++i]));
         else {
             err_msg = "Nieznana lub niekompletna opcja CLI: " + s;
             return false;
@@ -265,6 +271,8 @@ int main(int argc, char** argv) {
                   << "  --epipolar      Włącz filtr epipolarny Normal Flow Cheirality (Moduł II)\n"
                   << "  --foe-source S  Źródło FOE: events (bez GT!) lub oracle (GT velocity)\n"
                   << "  --track         Włącz tracker międzyklatkowy DVS-SORT (Moduł III)\n"
+                  << "  --hailo-hef F   Opcjonalny plik .hef PI-RefineNet dla Hailo-8 (wymaga libhailort)\n"
+                  << "  --hailo-thr T   Próg prawdopodobieństwa PI-RefineNet (domyślnie 0.35)\n"
                   << "  --threads N     Liczba wątków roboczych puli C++17 (np. 1, 2 lub 4 na RPi 5)\n"
                   << "  --json FILE     Zapisz podsumowanie metryk do pliku JSON\n"
                   << "  --viz DIR       Katalog zapisu wizualizacji (włącza rendering klatek)\n"
@@ -463,6 +471,8 @@ int main(int argc, char** argv) {
     pcfg.merge_gap_cells = a.merge_gap_cells;
     pcfg.refine_close = a.refine_close;
     pcfg.refine_fill = a.refine_fill;
+    pcfg.hailo_hef_path = a.hailo_hef_path;
+    pcfg.hailo_thr = a.hailo_thr;
     pcfg.threads = a.threads;
 
     ImoPipeline pipeline(pcfg);
@@ -550,6 +560,9 @@ int main(int argc, char** argv) {
     }
     std::cout << " | Polaryzacja: " << (a.use_polarity ? "ON/OFF Dual-Channel" : "Wyłączona (agnostyczna)");
     std::cout << " | LUT: " << (a.use_lut ? "Włączona (O(1))" : "Wyłączona (8 iters)") << "\n";
+    if (pipeline.is_hailo_enabled()) {
+        std::cout << "  Hailo-8 NPU     : WŁĄCZONY (" << a.hailo_hef_path << ", thr=" << a.hailo_thr << ", UINT8 DMA)\n";
+    }
     std::cout << "================================================================================\n";
     std::cout << std::setw(6)  << "Okno"
               << std::setw(12) << "t_c [s]"
@@ -572,6 +585,7 @@ int main(int argc, char** argv) {
     double total_warp_ms = 0.0;
     double total_det_ms = 0.0;
     double total_epi_ms = 0.0;
+    double total_hailo_ms = 0.0;
     double total_track_ms = 0.0;
     double total_iwe_var = 0.0;
     double total_iwe_peak = 0.0;
@@ -632,6 +646,7 @@ int main(int argc, char** argv) {
             total_warp_ms   += out.warp_ms;
             total_det_ms    += out.detect_ms;
             total_epi_ms    += out.epipolar_ms;
+            total_hailo_ms  += out.hailo_ms;
             total_track_ms  += out.track_ms;
             total_time_ms   += out.total_ms;
             total_iwe_var   += out.iwe_stats.variance;
@@ -786,6 +801,9 @@ int main(int argc, char** argv) {
         if (a.epipolar) {
             std::cout << ", epipolar: " << (total_epi_ms / processed_windows) << " ms";
         }
+        if (pipeline.is_hailo_enabled()) {
+            std::cout << ", hailo: " << (total_hailo_ms / processed_windows) << " ms";
+        }
         if (a.use_track) {
             std::cout << ", track: " << std::setprecision(3) << (total_track_ms / processed_windows) << " ms"
                       << std::setprecision(2);
@@ -896,6 +914,10 @@ int main(int argc, char** argv) {
                << "  \"avg_warp_ms\": " << (processed_windows ? (total_warp_ms / processed_windows) : 0.0) << ",\n"
                << "  \"avg_detect_ms\": " << (processed_windows ? (total_det_ms / processed_windows) : 0.0) << ",\n"
                << "  \"avg_epipolar_ms\": " << (processed_windows ? (total_epi_ms / processed_windows) : 0.0) << ",\n"
+               << "  \"hailo_enabled\": " << (pipeline.is_hailo_enabled() ? "true" : "false") << ",\n"
+               << "  \"hailo_hef\": \"" << a.hailo_hef_path << "\",\n"
+               << "  \"hailo_thr\": " << a.hailo_thr << ",\n"
+               << "  \"avg_hailo_ms\": " << (processed_windows ? (total_hailo_ms / processed_windows) : 0.0) << ",\n"
                << "  \"tracking_enabled\": " << (a.use_track ? "true" : "false") << ",\n"
                << "  \"avg_track_ms\": " << (processed_windows ? (total_track_ms / processed_windows) : 0.0) << ",\n"
                << "  \"suppressed_flicker_clusters\": " << total_suppressed_flicker << ",\n"

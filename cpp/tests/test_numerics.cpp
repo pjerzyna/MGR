@@ -23,7 +23,7 @@
 using namespace evimo2;
 
 void test_basic_math() {
-    std::cout << "[1/40] Testowanie podstawowych struktur Vec3 i Mat3... ";
+    std::cout << "[1/41] Testowanie podstawowych struktur Vec3 i Mat3... ";
     Vec3 v1{1.0, 2.0, 3.0};
     Vec3 v2{4.0, 5.0, 6.0};
     Vec3 v3 = v1 + v2;
@@ -42,7 +42,7 @@ void test_basic_math() {
 }
 
 void test_rodrigues() {
-    std::cout << "[2/40] Testowanie wzoru Rodriguesa... ";
+    std::cout << "[2/41] Testowanie wzoru Rodriguesa... ";
     // Obrót zerowy -> macierz jednostkowa
     Mat3 R0 = rodrigues(Vec3{0.0, 0.0, 0.0});
     for (int r = 0; r < 3; ++r) {
@@ -69,7 +69,7 @@ void test_rodrigues() {
 }
 
 void test_calibration() {
-    std::cout << "[3/40] Testowanie kalibracji żyroskopu... ";
+    std::cout << "[3/41] Testowanie kalibracji żyroskopu... ";
     Vec3 raw_gyro{GYRO_BIAS_ARR[0], GYRO_BIAS_ARR[1], GYRO_BIAS_ARR[2]};
     Vec3 cal = calibrated_gyro(raw_gyro);
     assert(std::abs(cal.x) < 1e-12 && std::abs(cal.y) < 1e-12 && std::abs(cal.z) < 1e-12);
@@ -105,7 +105,7 @@ void test_python_reference(const std::string& data_dir) {
         }
     }
 
-    std::cout << "[4/40] Wczytywanie danych referencyjnych z Pythona (" << data_dir << ")\n"
+    std::cout << "[4/41] Wczytywanie danych referencyjnych z Pythona (" << data_dir << ")\n"
               << "      [Sekwencja: " << seq_name << " | t_c = 1.433 s, wlen = 40 ms]... ";
     NpyArray npy_t(data_dir + "/t_ev.npy");
     NpyArray npy_pix(data_dir + "/pix_ev.npy");
@@ -149,7 +149,7 @@ void test_python_reference(const std::string& data_dir) {
     const double* ref_bearing = static_cast<const double*>(npy_bearing.data());
 
     // 1. Walidacja undistort i make_window (zarówno direct jak i przez tablicę LUT)
-    std::cout << "[5/40] Walidacja numeryczna undistort, UndistortLUT & make_window... ";
+    std::cout << "[5/41] Walidacja numeryczna undistort, UndistortLUT & make_window... ";
     std::vector<double> ev_t(ref_t, ref_t + n_ev);
     std::vector<double> ev_x(n_ev), ev_y(n_ev);
     std::vector<uint8_t> ev_p(ref_p, ref_p + n_ev);
@@ -198,7 +198,7 @@ void test_python_reference(const std::string& data_dir) {
     std::cout << " (OK)\n";
 
     // 2. Walidacja rot_matrices i warp
-    std::cout << "[6/40] Walidacja numeryczna rot_matrices & warp... ";
+    std::cout << "[6/41] Walidacja numeryczna rot_matrices & warp... ";
     const double* imu_ts = static_cast<const double*>(npy_imu_ts.data());
     const double* imu_w_raw = static_cast<const double*>(npy_imu_w.data());
     std::vector<Vec3> imu_w(n_imu);
@@ -232,7 +232,7 @@ void test_python_reference(const std::string& data_dir) {
     std::cout << " (OK)\n";
 
     // 3. Walidacja IWE, residual_map i detect_imo
-    std::cout << "[7/40] Walidacja numeryczna detektora IMO v0... ";
+    std::cout << "[7/41] Walidacja numeryczna detektora IMO v0... ";
     DetectParams params;
     params.blur = 3;
     params.tau = 0.5f;
@@ -263,7 +263,7 @@ void test_python_reference(const std::string& data_dir) {
     std::cout << " -> ZGODNOŚĆ 100% (OK)\n";
 
     // 4. Walidacja parzystości Modułu II (Normal Flow FOE + Cheirality Filter) na prawdziwych danych EVIMO2
-    std::cout << "[8/40] Parzystość Python<->C++ Modułu II (1-pass agnostyczny na 233k zdarzeń)... ";
+    std::cout << "[8/41] Parzystość Python<->C++ Modułu II (1-pass agnostyczny na 233k zdarzeń)... ";
     TimeSurface ts = build_time_surface(xs.data(), ys.data(), te.data(), n_ev, tc, wlen, 2);
     FoeEstParams legacy_foe_p;
     legacy_foe_p.irls_iters = 0;
@@ -305,7 +305,7 @@ void test_python_reference(const std::string& data_dir) {
     std::cout << " -> ZGODNOŚĆ 100% (OK)\n";
 
     // 5. Walidacja parzystości pełnego potoku SOTA (ON/OFF + Benosman 3x3 OLS/R^2 + Yuan L2-SVM + Cauchy-IRLS + JointSeg + Maska Klastra)
-    std::cout << "[9/40] Parzystość Python<->C++ SOTA (ON/OFF + Benosman OLS/R^2 + L2-SVM + IRLS + JointSeg)... ";
+    std::cout << "[9/41] Parzystość Python<->C++ SOTA (ON/OFF + Benosman OLS/R^2 + L2-SVM + IRLS + JointSeg)... ";
     DetectResult det_pol = detect_imo(xs.data(), ys.data(), te.data(), n_ev, tc, params,
                                       nullptr, nullptr, DEFAULT_W, DEFAULT_H, ev_p.data());
     NpyArray npy_pol_pred(data_dir + "/pol_pred_imo.npy");
@@ -351,7 +351,7 @@ void test_python_reference(const std::string& data_dir) {
 }
 
 void test_epipolar() {
-    std::cout << "[10/40] Testowanie kierunku epipolarnego i FOE (epipolar.hpp)... ";
+    std::cout << "[10/41] Testowanie kierunku epipolarnego i FOE (epipolar.hpp)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0;
@@ -375,7 +375,7 @@ void test_epipolar() {
 }
 
 void test_adaptive_slicer() {
-    std::cout << "[11/40] Testowanie okienkowania adaptacyjnego Dual-Trigger (rotcomp.hpp)... ";
+    std::cout << "[11/41] Testowanie okienkowania adaptacyjnego Dual-Trigger (rotcomp.hpp)... ";
 
     // 1. Szybki ruch: 20 000 zdarzeń w 15 ms
     std::vector<double> t_fast(20000);
@@ -406,7 +406,7 @@ void test_adaptive_slicer() {
 }
 
 void test_iwe_contrast_and_peak_detector() {
-    std::cout << "[12/40] Testowanie statystyk kontrastu IWE i detektora iwe_peak... ";
+    std::cout << "[12/41] Testowanie statystyk kontrastu IWE i detektora iwe_peak... ";
 
     // 1. Ostra krawędź (wysoki kontrast) vs rozmyta chmura (niski kontrast)
     std::vector<float> sharp_x(500, 100.0f), sharp_y(500, 100.0f);
@@ -454,7 +454,7 @@ void test_iwe_contrast_and_peak_detector() {
 }
 
 void test_self_contained_foe_normal_flow() {
-    std::cout << "[13/40] Testowanie autonomicznej estymacji FOE z Normal Flow (bez GT)... ";
+    std::cout << "[13/41] Testowanie autonomicznej estymacji FOE z Normal Flow (bez GT)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -526,7 +526,7 @@ void test_self_contained_foe_normal_flow() {
 }
 
 void test_normal_flow_cheirality_filter() {
-    std::cout << "[14/40] Testowanie filtru Normal Flow Cheirality (Problem Apertury vs IMO)... ";
+    std::cout << "[14/41] Testowanie filtru Normal Flow Cheirality (Problem Apertury vs IMO)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -574,7 +574,7 @@ void test_normal_flow_cheirality_filter() {
 }
 
 void test_polarity_dual_channel_cancellation() {
-    std::cout << "[15/40] Testowanie separacji polaryzacji ON/OFF (brak znoszenia krawędzi)... ";
+    std::cout << "[15/41] Testowanie separacji polaryzacji ON/OFF (brak znoszenia krawędzi)... ";
 
     // Syntetyczny cienki obiekt IMO: w pierwszej połówce (Early) generuje krawędź ON w (200, 200),
     // w drugiej połówce (Late) w tym samym miejscu pojawia się krawędź spływu OFF.
@@ -603,7 +603,7 @@ void test_polarity_dual_channel_cancellation() {
 }
 
 void test_joint_segmentation_giant_imo() {
-    std::cout << "[16/40] Testowanie odporności IRLS + JointSeg na gigantyczne IMO (38% kadru)... ";
+    std::cout << "[16/41] Testowanie odporności IRLS + JointSeg na gigantyczne IMO (38% kadru)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -672,7 +672,7 @@ void test_joint_segmentation_giant_imo() {
 }
 
 void test_sobel_hessian_planarity_filter() {
-    std::cout << "[17/40] Testowanie filtrów jakości płaszczyzny (Benosman 3x3 OLS+R^2 & legacy Sobel+Hesjan)... ";
+    std::cout << "[17/41] Testowanie filtrów jakości płaszczyzny (Benosman 3x3 OLS+R^2 & legacy Sobel+Hesjan)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -744,7 +744,7 @@ void test_sobel_hessian_planarity_filter() {
 }
 
 void test_auto_imu_lag_sync() {
-    std::cout << "[18/40] Testowanie automatycznej synchronizacji IMU-DVS (CMax: d<0, d>0, ZUPT)... ";
+    std::cout << "[18/41] Testowanie automatycznej synchronizacji IMU-DVS (CMax: d<0, d>0, ZUPT)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -821,7 +821,7 @@ void test_auto_imu_lag_sync() {
 }
 
 void test_dvs_sort_tracker() {
-    std::cout << "[19/40] Testowanie Modułu III DVS-SORT (Kalman 6D + Węgierski + IMU-CMC)... ";
+    std::cout << "[19/41] Testowanie Modułu III DVS-SORT (Kalman 6D + Węgierski + IMU-CMC)... ";
 
     // 1. Test algorytmu węgierskiego (3x3 oraz 3x2)
     std::vector<double> C3 = {9.0, 1.0, 5.0, 2.0, 8.0, 6.0, 7.0, 4.0, 1.0};
@@ -903,7 +903,7 @@ void test_dvs_sort_tracker() {
 }
 
 void test_foe_temporal_smoother_s2() {
-    std::cout << "[20/40] Testowanie czasowego wygładzania FOE na sferze S^2 (IMU dR + SLERP)... ";
+    std::cout << "[20/41] Testowanie czasowego wygładzania FOE na sferze S^2 (IMU dR + SLERP)... ";
 
     Vec3 v_mid = slerp_s2(Vec3{1.0, 0.0, 0.0}, Vec3{0.0, 1.0, 0.0}, 0.5);
     assert(std::abs(v_mid.x - std::sqrt(0.5)) < 1e-9 && std::abs(v_mid.y - std::sqrt(0.5)) < 1e-9);
@@ -967,7 +967,7 @@ void test_foe_temporal_smoother_s2() {
 }
 
 void test_track_assisted_epipolar_gating() {
-    std::cout << "[21/40] Testowanie pętli zwrotnej M3->M2 (Track-Assisted Epipolar Gating)... ";
+    std::cout << "[21/41] Testowanie pętli zwrotnej M3->M2 (Track-Assisted Epipolar Gating)... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -1047,7 +1047,7 @@ void test_track_assisted_epipolar_gating() {
 }
 
 void test_adaptive_thresholds_and_foe_zone() {
-    std::cout << "[22/40] Testowanie adaptacyjnych progów statystycznych i strefy niepewności FOE... ";
+    std::cout << "[22/41] Testowanie adaptacyjnych progów statystycznych i strefy niepewności FOE... ";
 
     CameraIntrinsics intr;
     intr.fx = 500.0; intr.fy = 500.0; intr.cx = 320.0; intr.cy = 240.0;
@@ -1141,7 +1141,7 @@ void test_adaptive_thresholds_and_foe_zone() {
 }
 
 void test_adaptive_blur_and_post_consolidation() {
-    std::cout << "[23/40] Test adaptacyjnego blur oraz konsolidacji fragmentów po M2 (consolidate_imo_clusters)... ";
+    std::cout << "[23/41] Test adaptacyjnego blur oraz konsolidacji fragmentów po M2 (consolidate_imo_clusters)... ";
     // 1. Adaptacyjny promień rozmycia dla krótkich okien Dual-Trigger (<25 ms)
     assert(adaptive_blur_radius(3, 0.040) == 3);
     assert(adaptive_blur_radius(3, 0.025) == 3);
@@ -1195,7 +1195,7 @@ void test_adaptive_blur_and_post_consolidation() {
 }
 
 void test_refine_confirmed_mask_post_m3() {
-    std::cout << "[24/40] Test domknięcia i wypełnienia dziur po M3 (refine_confirmed_mask)... ";
+    std::cout << "[24/41] Test domknięcia i wypełnienia dziur po M3 (refine_confirmed_mask)... ";
     const int Wg = 160, Hg = 120;
     DetectResult res;
     res.grid_w = Wg;
@@ -1230,7 +1230,7 @@ void test_refine_confirmed_mask_post_m3() {
 }
 
 void test_sensor_config_json_loader() {
-    std::cout << "[25/40] Test wczytywania plików konfiguracyjnych JSON (EVIMO2 640x480 + GenX320 320x320)... ";
+    std::cout << "[25/41] Test wczytywania plików konfiguracyjnych JSON (EVIMO2 640x480 + GenX320 320x320)... ";
     // 1. Profil EVIMO2
     SensorConfig ev_cfg;
     std::string err;
@@ -1270,7 +1270,7 @@ void test_sensor_config_json_loader() {
 }
 
 void test_streaming_pipeline_genx320_mipi() {
-    std::cout << "[26/40] Test strumieniowy ImoPipeline na konfiguracji GenX320 MIPI (320x320, paczki 2ms)... ";
+    std::cout << "[26/41] Test strumieniowy ImoPipeline na konfiguracji GenX320 MIPI (320x320, paczki 2ms)... ";
     PipelineConfig cfg;
     std::string err;
     bool ok_cfg = load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err);
@@ -1349,7 +1349,7 @@ void test_streaming_pipeline_genx320_mipi() {
 }
 
 void test_streaming_pipeline_thread_safety_and_parity() {
-    std::cout << "[27/40] Test wielowątkowości strumienia (MIPI || IMU || Consumer) i parytetu 1T==2T... ";
+    std::cout << "[27/41] Test wielowątkowości strumienia (MIPI || IMU || Consumer) i parytetu 1T==2T... ";
     PipelineConfig cfg1;
     std::string err;
     bool ok_cfg = load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg1.sensor, &err);
@@ -1442,7 +1442,7 @@ void test_streaming_pipeline_thread_safety_and_parity() {
 }
 
 void test_native_png_writer() {
-    std::cout << "[28/40] Test natywnego zapisu PNG bez std::system/ImageMagick (ISO/IEC 15948)... ";
+    std::cout << "[28/41] Test natywnego zapisu PNG bez std::system/ImageMagick (ISO/IEC 15948)... ";
     // Obraz GenX320 (320x320) z celowo wieloma blokami DEFLATE (> 65535 B -> 320*961 = 307520 B)
     ImageRGB img(320, 320, ColorRGB{14, 16, 20});
     img.fill_rect(40, 40, 120, 120, ColorRGB{255, 60, 60});
@@ -1475,7 +1475,7 @@ void test_native_png_writer() {
 }
 
 void test_auto_gyro_bias_static_startup() {
-    std::cout << "[29/40] Test automatycznej estymacji gyro_bias z początkowego okna spoczynku (ImoPipeline)... ";
+    std::cout << "[29/41] Test automatycznej estymacji gyro_bias z początkowego okna spoczynku (ImoPipeline)... ";
 
     // 1. Bezpośrednia estymacja na 0.8 s spoczynku (500 Hz, deterministyczny drobny szum + znany bias)
     const Vec3 true_bias{-0.031, 0.017, 0.022};
@@ -1591,7 +1591,7 @@ void test_auto_gyro_bias_static_startup() {
 }
 
 void test_visual_inertial_zupt_constant_velocity() {
-    std::cout << "[30/40] Test hybrydowego Visual-Inertial ZUPT (stała prędkość v=const vs prawdziwy spoczynek, W1)... ";
+    std::cout << "[30/41] Test hybrydowego Visual-Inertial ZUPT (stała prędkość v=const vs prawdziwy spoczynek, W1)... ";
 
     PipelineConfig cfg;
     cfg.sensor = SensorConfig::evimo2_default();
@@ -1708,7 +1708,7 @@ void test_visual_inertial_zupt_constant_velocity() {
 }
 
 void test_translation_observability_gate_w3() {
-    std::cout << "[31/40] Test bramki obserwowalności translacji (scentrowane IMO + płaskie migotanie, W3)... ";
+    std::cout << "[31/41] Test bramki obserwowalności translacji (scentrowane IMO + płaskie migotanie, W3)... ";
     CameraIntrinsics intr{500.0, 500.0, 320.0, 240.0, 0, 0, 0, 0, 0};
 
     // 1. Sytuacja czystej rotacji z dużym scentrowanym IMO (brak sygnału w 24 zewnętrznych kafelkach brzegowych)
@@ -1749,7 +1749,7 @@ void test_translation_observability_gate_w3() {
 }
 
 void test_imu_wait_lag_sign_live() {
-    std::cout << "[32/40] Test znaku lag_s w strażniku IMU strumienia LIVE (lag>0 vs lag<0)... ";
+    std::cout << "[32/41] Test znaku lag_s w strażniku IMU strumienia LIVE (lag>0 vs lag<0)... ";
     PipelineConfig cfg;
     std::string err;
     assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err));
@@ -1802,7 +1802,7 @@ void test_imu_wait_lag_sign_live() {
 }
 
 void test_live_startup_bias_and_auto_lag_no_collision() {
-    std::cout << "[33/40] Test rozruchu LIVE (auto_gyro_bias + auto_lag + retry po wzbudzeniu)... ";
+    std::cout << "[33/41] Test rozruchu LIVE (auto_gyro_bias + auto_lag + retry po wzbudzeniu)... ";
     PipelineConfig cfg;
     std::string err;
     assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err));
@@ -1811,7 +1811,7 @@ void test_live_startup_bias_and_auto_lag_no_collision() {
     cfg.auto_gyro_bias_window_s = 0.5;
     cfg.auto_gyro_bias_flush_events = true;
     cfg.auto_lag_online = true;
-    cfg.auto_lag_async = false; // Deterministyczny tryb synchroniczny (tryb async testowany osobno w [39/40])
+    cfg.auto_lag_async = false; // Deterministyczny tryb synchroniczny (tryb async testowany osobno w [39/41])
     cfg.auto_lag_warmup_s = 0.5;
     cfg.auto_lag_retry_interval_s = 0.4;
     cfg.auto_lag_retry_min_omega = 0.4;
@@ -1929,7 +1929,7 @@ void test_live_startup_bias_and_auto_lag_no_collision() {
 }
 
 void test_genx320_scaled_thresholds() {
-    std::cout << "[34/40] Test przeskalowanych progów GenX320 (320x320) w config.hpp i ImoPipeline... ";
+    std::cout << "[34/41] Test przeskalowanych progów GenX320 (320x320) w config.hpp i ImoPipeline... ";
     SensorConfig gx_json;
     std::string err;
     assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", gx_json, &err));
@@ -1975,7 +1975,7 @@ void test_genx320_scaled_thresholds() {
 }
 
 void test_thread_pool_parallel_stress() {
-    std::cout << "[35/40] Test PersistentThreadPool (1/2/3/4T, n_tasks<T, nested anti-deadlock)... ";
+    std::cout << "[35/41] Test PersistentThreadPool (1/2/3/4T, n_tasks<T, nested anti-deadlock)... ";
     const size_t counts[] = {0, 1, 2, 3, 4, 5, 9, 320, 4096};
     for (int nt : {1, 2, 3, 4}) {
         PersistentThreadPool pool(nt);
@@ -2013,7 +2013,7 @@ void test_thread_pool_parallel_stress() {
 
 // K1: regresja zawieszenia auto_lag_online=true powyżej 120 kev/s (test 200 kev/s i 1 Mev/s!)
 void test_live_auto_lag_high_rate_no_stall() {
-    std::cout << "[36/40] Test K1: auto_lag_online=true bez zawieszenia przy 200 kev/s i 1 Mev/s... ";
+    std::cout << "[36/41] Test K1: auto_lag_online=true bez zawieszenia przy 200 kev/s i 1 Mev/s... ";
     const double rates[] = {200000.0, 1000000.0};
     for (double rate : rates) {
         PipelineConfig cfg;
@@ -2132,7 +2132,7 @@ void test_live_auto_lag_high_rate_no_stall() {
 
 // W1 + W8: auto_lag_online/async z JSON + skalowanie gate_cover_dist_px i szumu Kalmana dla GenX320
 void test_json_auto_lag_online_and_genx320_scaling() {
-    std::cout << "[37/40] Test W1+W8: auto_lag_online z JSON, gate_cover_dist_px i skala Kalmana GenX320... ";
+    std::cout << "[37/41] Test W1+W8: auto_lag_online z JSON, gate_cover_dist_px i skala Kalmana GenX320... ";
     PipelineConfig gx;
     std::string err;
     assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", gx.sensor, &err));
@@ -2227,7 +2227,7 @@ void test_json_auto_lag_online_and_genx320_scaling() {
 
 // K3 + W4(timeout): telemetria PipelineHealth dla dziury IMU, braku IMU, nieposortowanej paczki, resetu zegara, przepełnienia i timeoutu biasu
 void test_live_health_telemetry_and_corrupted_inputs() {
-    std::cout << "[38/40] Test K3+W4: telemetria PipelineHealth (dziura IMU, odwrócona paczka, reset zegara, drop, timeout bias)... ";
+    std::cout << "[38/41] Test K3+W4: telemetria PipelineHealth (dziura IMU, odwrócona paczka, reset zegara, drop, timeout bias)... ";
     PipelineConfig cfg;
     std::string err;
     assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err));
@@ -2353,7 +2353,7 @@ void test_live_health_telemetry_and_corrupted_inputs() {
 
 // W2: wyzwalacz przyspieszenia kątowego (stały zakręt nie odpala retry) + nieblokujący Auto-Sync w tle (auto_lag_async=true)
 void test_live_auto_lag_async_and_alpha_retry_gate() {
-    std::cout << "[39/40] Test W2: bramka przyspieszenia kątowego retry + asynchroniczny Auto-Sync w tle... ";
+    std::cout << "[39/41] Test W2: bramka przyspieszenia kątowego retry + asynchroniczny Auto-Sync w tle... ";
     PipelineConfig cfg;
     std::string err;
     assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err));
@@ -2455,7 +2455,7 @@ void test_live_auto_lag_async_and_alpha_retry_gate() {
 }
 
 void test_four_sota_upgrades_glrt_benosman_svm_raykf() {
-    std::cout << "[40/40] Test 4 ulepszeń SOTA (Skog GLRT 3D + Benosman OLS/R^2 + Yuan L2-SVM + Ray-Space KF)... ";
+    std::cout << "[40/41] Test 4 ulepszeń SOTA (Skog GLRT 3D + Benosman OLS/R^2 + Yuan L2-SVM + Ray-Space KF)... ";
 
     // 1. SOTA #1: Skog et al. (IEEE TBME 2010) 3D GLRT MV+ARE — odporny na bias g, wykrywa czysty przechył 3D
     {
@@ -2618,6 +2618,240 @@ void test_four_sota_upgrades_glrt_benosman_svm_raykf() {
     std::cout << "GLRT(3D-tilt+bias) + Benosman(OLS/R^2) + Yuan(L2-SVM) + RayKF(0.5x-inv+roll-J) OK\n";
 }
 
+void test_hailo_refiner_features_quant_and_pipeline() {
+    std::cout << "[41/41] Test integracji Hailo-8 PI-RefineNet (10-ch NHWC + UINT8 quant + CCL + ImoPipeline)... ";
+
+    // 1. Kwantyzacja i dekwantyzacja UINT8 zgodna z parametrami .hef Hailo-8 (scale=2/254, zp=128; out=1/255, zp=0)
+    {
+        const float in_scale = 0.0078740157f;
+        const float in_zp = 128.0f;
+        std::vector<float> vals = {-1.0f, -0.5f, 0.0f, 0.35f, 0.75f, 1.0f};
+        std::vector<uint8_t> q(vals.size());
+        std::vector<float> rec(vals.size());
+        quantize_nhwc_to_u8(vals.data(), vals.size(), in_scale, in_zp, q.data());
+        dequantize_u8_to_f32(q.data(), q.size(), in_scale, in_zp, rec.data());
+        assert(q[0] == 1 && q[2] == 128 && q[5] == 255);
+        for (size_t i = 0; i < vals.size(); ++i) {
+            assert(std::abs(rec[i] - vals[i]) <= in_scale * 0.51f);
+        }
+
+        const float out_scale = 1.0f / 255.0f;
+        std::vector<uint8_t> q_out = {0, 89, 90, 255};
+        std::vector<float> p_out(4);
+        dequantize_u8_to_f32(q_out.data(), q_out.size(), out_scale, 0.0f, p_out.data());
+        assert(p_out[0] == 0.0f && p_out[1] < 0.35f && p_out[2] >= 0.35f && std::abs(p_out[3] - 1.0f) < 1e-5f);
+    }
+
+    // 2. apply_prob_map_to_detect_result: filtr min_cells, flaga strong_imo, etykietowanie zdarzeń
+    {
+        const int W = 320, H = 320, gw = 80, gh = 80;
+        std::vector<float> prob(static_cast<size_t>(gw) * gh, 0.05f);
+        // Klaster 1 (4x4 = 16 komórek >= 8, średnia 0.85 -> strong_imo=true) w (10..13, 10..13) -> piksele 40..55
+        for (int cy = 10; cy < 14; ++cy) {
+            for (int cx = 10; cx < 14; ++cx) {
+                prob[static_cast<size_t>(cy) * gw + cx] = 0.85f;
+            }
+        }
+        // Szum (2x2 = 4 komórki < 8) w (60..61, 60..61) -> piksele 240..247 (musi zostać odrzucony!)
+        for (int cy = 60; cy < 62; ++cy) {
+            for (int cx = 60; cx < 62; ++cx) {
+                prob[static_cast<size_t>(cy) * gw + cx] = 0.90f;
+            }
+        }
+        std::vector<float> xs = {44.0f, 48.0f, 242.0f, 10.0f};
+        std::vector<float> ys = {44.0f, 50.0f, 242.0f, 10.0f};
+        HailoRefineBuffers buf;
+        DetectResult det;
+        apply_prob_map_to_detect_result(
+            prob.data(), gw, gh, 0.35f, 8, xs.data(), ys.data(), xs.size(), W, H, buf, det
+        );
+        assert(det.n_clusters == 1);
+        assert(det.clusters[0].cell_count == 16);
+        assert(det.clusters[0].event_count == 2);
+        assert(det.clusters[0].epipolar_strong == true);
+        assert(det.is_imo[0] && det.is_imo[1] && !det.is_imo[2] && !det.is_imo[3]);
+    }
+
+    // 3. Pełny przepływ w ImoPipeline (GenX320 320x320) z callbackiem rafinacji -> weryfikacja 10 kanałów NHWC + M3
+    {
+        PipelineConfig cfg;
+        std::string err;
+        assert(load_sensor_config_json("configs/rpi5_genx320_mipi.json", cfg.sensor, &err));
+        cfg.apply_sensor_defaults();
+        cfg.auto_lag = false;
+        cfg.auto_lag_online = false;
+        cfg.auto_gyro_bias_online = false;
+        cfg.no_comp = true;
+        cfg.epipolar = true;
+        cfg.use_track = true;
+        cfg.slice_mode = SliceMode::Fixed;
+        cfg.window_s = 0.040;
+        cfg.step_s = 0.040;
+        cfg.n_min = 50;
+        cfg.threads = 2;
+
+        ImoPipeline pipe(cfg);
+        assert(!pipe.is_hailo_enabled());
+
+        int cb_calls = 0;
+        pipe.set_custom_refine_callback(
+            [&](const std::vector<float>& feat_nhwc, int gh, int gw, std::vector<float>& out_prob) -> bool {
+                ++cb_calls;
+                assert(gh == 80 && gw == 80);
+                assert(feat_nhwc.size() == static_cast<size_t>(gh) * gw * REFINE_NUM_CHANNELS);
+                // Sprawdź twarde granice kwantyzacji INT8 wszystkich 10 kanałów fizycznych
+                for (size_t i = 0; i < static_cast<size_t>(gh) * gw; ++i) {
+                    const float* f = feat_nhwc.data() + i * REFINE_NUM_CHANNELS;
+                    assert(f[0] >= 0.0f && f[0] <= 1.0f);
+                    assert(f[1] >= 0.0f && f[1] <= 1.0f);
+                    assert(f[2] >= 0.0f && f[2] <= 1.0f);
+                    assert(f[3] >= -1.0f && f[3] <= 1.0f);
+                    assert(f[4] >= 0.0f && f[4] <= 1.0f);
+                    assert(f[5] >= 0.0f && f[5] <= 1.0f);
+                    assert(f[6] >= -1.0f && f[6] <= 1.0f);
+                    assert(f[7] == 0.0f || f[7] == 1.0f);
+                    assert(f[8] == 0.0f || f[8] == 1.0f);
+                    assert(f[9] == 0.0f || f[9] == 1.0f);
+                }
+                // Zwróć czystą maskę prawdopodobieństwa na poruszającym się kwadracie (4x4 komórki)
+                out_prob.assign(static_cast<size_t>(gh) * gw, 0.02f);
+                for (int cy = 36; cy < 42; ++cy) {
+                    for (int cx = 36; cx < 42; ++cx) {
+                        out_prob[static_cast<size_t>(cy) * gw + cx] = 0.92f;
+                    }
+                }
+                return true;
+            }
+        );
+        assert(pipe.is_hailo_enabled());
+
+        // Wstrzyknij 3 okna po 40 ms zdarzeń na poruszającym się obiekcie w centrum 320x320
+        for (int k = 0; k < 3; ++k) {
+            std::vector<RawEvent> batch;
+            double t0 = 0.100 + k * 0.040;
+            for (int j = 0; j < 200; ++j) {
+                double t = t0 + 0.039 * (static_cast<double>(j) / 200.0);
+                uint16_t x = static_cast<uint16_t>(148 + (j % 20));
+                uint16_t y = static_cast<uint16_t>(148 + ((j / 20) % 20));
+                batch.push_back(RawEvent{t, x, y, static_cast<uint8_t>(j & 1)});
+            }
+            pipe.push_events(batch.data(), batch.size());
+        }
+        // Dodatkowe zdarzenie wyzwalające zamknięcie 3. okna
+        RawEvent flush_ev{0.260, 150, 150, 1};
+        pipe.push_event(flush_ev);
+
+        int n_wins = 0;
+        int confirmed_wins = 0;
+        size_t last_tracks = 0;
+        PipelineOutput out;
+        while (pipe.try_pop_window(out)) {
+            ++n_wins;
+            assert(out.hailo_used);
+            assert(out.hailo_ms >= 0.0);
+            if (n_wins >= 2) {
+                // Okno 1 jest tentatywne w DVS-SORT (min_hits=2, 200 < 1200 ev); od okna 2 ścieżka jest potwierdzona!
+                assert(out.detect.n_clusters == 1);
+                assert(out.imo_event_count > 0);
+                ++confirmed_wins;
+            }
+            last_tracks = out.tracking.tracks.size();
+        }
+        assert(n_wins >= 2 && cb_calls == n_wins && confirmed_wins >= 1);
+        assert(last_tracks >= 1);
+    }
+
+    // 4. Regresja wyrównania przestrzennego Normal Flow (Ch 4/5/6) w prawym dolnym kwadrancie (bez double-scaling)
+    {
+        const int W = 640, H = 480, gw = 160, gh = 120;
+        TimeSurface ts;
+        ts.W = W; ts.H = H; ts.Ws = W / 2; ts.Hs = H / 2; ts.wlen = 0.04;
+        ts.T.assign(static_cast<size_t>(ts.Ws) * ts.Hs, 0.0f);
+        ts.valid.assign(static_cast<size_t>(ts.Ws) * ts.Hs, 0);
+        for (int gy = 160; gy < 210; ++gy) {
+            for (int gx = 220; gx < 280; ++gx) {
+                size_t idx = static_cast<size_t>(gy) * ts.Ws + gx;
+                ts.T[idx] = static_cast<float>(gx - 220) * 0.05f;
+                ts.valid[idx] = 1;
+            }
+        }
+        CameraIntrinsics intr{500.0, 500.0, 320.0, 240.0, 0, 0, 0, 0};
+        FoeEstimate foe;
+        foe.valid = true;
+        foe.v_dir = Vec3{0.0, 0.0, 1.0};
+        DetectResult empty_det;
+        empty_det.cell_cluster.assign(static_cast<size_t>(gw) * gh, 0);
+        HailoRefineBuffers buf;
+        std::vector<float> D0(static_cast<size_t>(W) * H, 0.0f);
+        std::vector<float> S0(static_cast<size_t>(W) * H, 1.0f);
+        std::vector<uint8_t> m1_0(static_cast<size_t>(gw) * gh, 0);
+        build_refine_features_nhwc(
+            nullptr, nullptr, nullptr, 0, 1.0,
+            D0, S0, m1_0, empty_det, foe, false,
+            nullptr, &ts, intr, W, H, buf
+        );
+        // Wnętrze rampy cy=[82..103), cx=[112..138) ma dodatni Ch4 i Ch6, zero Ch5
+        double g_sum = 0.0, d_sum = 0.0;
+        int cnt = 0;
+        for (int cy = 82; cy < 103; ++cy) {
+            for (int cx = 112; cx < 138; ++cx) {
+                const float* f = buf.feat_nhwc.data() + (static_cast<size_t>(cy) * gw + cx) * REFINE_NUM_CHANNELS;
+                g_sum += f[4];
+                d_sum += f[6];
+                assert(f[5] == 0.0f);
+                ++cnt;
+            }
+        }
+        assert(g_sum / cnt > 0.30 && d_sum / cnt > 0.50);
+        // Brak artefaktu brzegowego na kolumnie 159 i wierszu 119
+        for (int cy = 0; cy < gh; ++cy) {
+            assert(buf.feat_nhwc[(static_cast<size_t>(cy) * gw + (gw - 1)) * REFINE_NUM_CHANNELS + 4] == 0.0f);
+        }
+        for (int cx = 0; cx < gw; ++cx) {
+            assert(buf.feat_nhwc[(static_cast<size_t>(gh - 1) * gw + cx) * REFINE_NUM_CHANNELS + 4] == 0.0f);
+        }
+
+        // Parytet bitowy 1T == 4T oraz fuzjowanego direct_u8 == (feat_nhwc -> quantize_nhwc_to_u8)
+        const float q_scale = 0.0078740157f;
+        const float q_zp = 128.0f;
+        std::vector<uint8_t> u8_ref(buf.feat_nhwc.size());
+        quantize_nhwc_to_u8(buf.feat_nhwc.data(), buf.feat_nhwc.size(), q_scale, q_zp, u8_ref.data());
+
+        PersistentThreadPool pool4(4);
+        AlignedDmaBuffer dma_u8;
+        assert(dma_u8.allocate(buf.feat_nhwc.size(), 16384));
+        HailoRefineBuffers buf4;
+        build_refine_features_direct_u8(
+            nullptr, nullptr, nullptr, 0, 1.0,
+            D0, S0, m1_0, empty_det, foe, false,
+            nullptr, &ts, intr, W, H, buf4,
+            dma_u8.data(), q_scale, q_zp,
+            0.0125f, 0.65f, -0.05, &pool4
+        );
+        for (size_t i = 0; i < u8_ref.size(); ++i) {
+            assert(dma_u8.data()[i] == u8_ref[i]);
+        }
+    }
+
+    // 5. Wyrównanie bufora DMA 16384 B (strona ARM64 RPi 5) + bezpieczna obsługa braku .hef
+    {
+        AlignedDmaBuffer dma;
+        assert(dma.allocate(192000, 16384));
+        assert(dma.size() == 192000 && dma.data() != nullptr);
+        assert((reinterpret_cast<uintptr_t>(dma.data()) % 16384u) == 0u);
+        dma.reset();
+        assert(dma.data() == nullptr && dma.size() == 0);
+
+        HailoRefiner hr;
+        std::string herr;
+        bool ok = hr.init("/nonexistent/model.hef", 80, 80, &herr);
+        assert(!ok && !herr.empty() && !hr.is_ready());
+    }
+
+    std::cout << "10-ch NHWC bounds + UINT8 quant + CCL + ImoPipeline->M3 (hailort="
+              << (HailoRefiner::compiled_with_hailort() ? "ON" : "OFF/STL") << ") OK\n";
+}
+
 int main(int argc, char** argv) {
     std::cout << "============================================================\n";
     std::cout << "      TESTY JEDNOSTKOWE I WALIDACJA NUMERYCZNA C++ (EVIMO2) \n";
@@ -2663,9 +2897,10 @@ int main(int argc, char** argv) {
     test_live_health_telemetry_and_corrupted_inputs();
     test_live_auto_lag_async_and_alpha_retry_gate();
     test_four_sota_upgrades_glrt_benosman_svm_raykf();
+    test_hailo_refiner_features_quant_and_pipeline();
 
     std::cout << "============================================================\n";
-    std::cout << "     WSZYSTKIE 40 SEKCJI TESTOWYCH ZAKOŃCZONE SUKCESEM!     \n";
+    std::cout << "     WSZYSTKIE 41 SEKCJI TESTOWYCH ZAKOŃCZONE SUKCESEM!     \n";
     std::cout << "============================================================\n";
     return 0;
 }

@@ -46,6 +46,7 @@
 #include "detector.hpp"
 #include "epipolar.hpp"
 #include "tracker.hpp"
+#include "hailo_refiner.hpp"
 
 namespace evimo2 {
 
@@ -142,6 +143,10 @@ struct PipelineConfig {
     int refine_close = 1;
     bool refine_fill = true;
 
+    // Opcjonalna rafinacja hybrydowa PI-RefineNet na akceleratorze Hailo-8 (libhailort C++)
+    std::string hailo_hef_path = "";        // Puste = bazowy tor 0 NN (CPU); ścieżka .hef = aktywuje Hailo-8 między M2 a M3
+    float hailo_thr = 0.35f;                // Próg prawdopodobieństwa (strojony wyłącznie na DEV-10 Val: 0.35)
+
     // Wydajność i bezpieczeństwo pamięci (embedded RPi 5)
     int threads = 2;                        // Liczba wątków puli PersistentThreadPool (1=sekwencyjnie, 4=RPi 5)
     double imu_buffer_horizon_s = 2.5;      // Maksymalny horyzont trzymany w buforze IMU [s]
@@ -220,6 +225,7 @@ struct PipelineOutput {
     bool imu_stationary = false;
     bool zupt_visual_override = false; // True = IMU widział spoczynek, ale obraz wykrył translację v=const (W1)
     bool used_short_blur = false;
+    bool hailo_used = false;           // True = aktywna rafinacja PI-RefineNet (Hailo-8 .hef lub callback testowy)
     int v1_clusters = 0;
     int merged_fragments = 0;
     size_t imo_event_count = 0;
@@ -229,6 +235,7 @@ struct PipelineOutput {
     double warp_ms = 0.0;
     double detect_ms = 0.0;
     double epipolar_ms = 0.0;
+    double hailo_ms = 0.0;
     double track_ms = 0.0;
     double total_ms = 0.0;
 };
@@ -273,6 +280,17 @@ public:
         if (cfg_.threads >= 2) {
             pool_ = std::make_unique<PersistentThreadPool>(cfg_.threads);
         }
+
+        // Opcjonalna inicjalizacja akceleratora Hailo-8 (libhailort C++ InferModel) dla PI-RefineNet
+        if (!cfg_.hailo_hef_path.empty()) {
+            hailo_refiner_ = std::make_unique<HailoRefiner>();
+            std::string herr;
+            const int gh = cfg_.sensor.height / CELL_SIZE;
+            const int gw = cfg_.sensor.width / CELL_SIZE;
+            if (!hailo_refiner_->init(cfg_.hailo_hef_path, gh, gw, &herr)) {
+                throw std::runtime_error("ImoPipeline: błąd inicjalizacji Hailo-8: " + herr);
+            }
+        }
     }
 
     ~ImoPipeline() {
@@ -314,6 +332,12 @@ public:
     }
     int num_threads() const { return pool_ ? pool_->num_threads() : 1; }
     bool is_parallel_m1_m2() const { return pool_ != nullptr; }
+    bool is_hailo_enabled() const {
+        return (hailo_refiner_ && hailo_refiner_->is_ready()) || static_cast<bool>(custom_refine_cb_);
+    }
+    const HailoRefiner* hailo_refiner() const { return hailo_refiner_.get(); }
+    using RefineCallback = std::function<bool(const std::vector<float>&, int, int, std::vector<float>&)>;
+    void set_custom_refine_callback(RefineCallback cb) { custom_refine_cb_ = std::move(cb); }
     const UndistortLUT& lut() const { return lut_; }
     LagSyncResult last_lag_sync() const {
         std::lock_guard<std::mutex> lk(ingest_mu_);
@@ -1148,20 +1172,37 @@ public:
         const Vec3* sm_cal_w = cfg_.no_comp ? nullptr : cal_w;
         const size_t sm_n_imu = cfg_.no_comp ? 0 : n_imu;
 
+        const bool use_hailo = (hailo_refiner_ && hailo_refiner_->is_ready()) || static_cast<bool>(custom_refine_cb_);
+
         if (cfg_.detector_mode == "iwe_peak") {
             out.detect = detect_imo_iwe_peak(xs_.data(), ys_.data(), n, win_det_params, cfg_.peak_ratio, W, H);
+            if (use_hailo) {
+                hailo_buf_.D_map.clear();
+                hailo_buf_.S_map.clear();
+                hailo_buf_.s_mean = 0.0f;
+            }
         } else {
+            hailo_buf_.s_mean = 0.0f;
             out.detect = detect_imo(
                 xs_.data(), ys_.data(), te_.data(), n, tc, win_det_params,
-                nullptr, nullptr, W, H,
+                nullptr, nullptr,
+                W, H,
                 cfg_.use_polarity ? pol_.data() : nullptr,
-                pool_ptr
+                pool_ptr,
+                use_hailo ? &hailo_buf_.D_map : nullptr,
+                use_hailo ? &hailo_buf_.S_map : nullptr,
+                use_hailo ? &hailo_buf_.s_mean : nullptr
             );
         }
         auto t2_det_end = Clock::now();
         out.v1_clusters = out.detect.n_clusters;
+        if (use_hailo) {
+            snapshot_m1_candidate_mask(out.detect, W / CELL_SIZE, H / CELL_SIZE, hailo_buf_.m1_cand_mask);
+        }
 
         // 3b. Moduł II: Filtr epipolarny FOE (Normal Flow Cheirality — równoległe SAE, S^2 scan, IRLS i klastry)
+        PolarityTimeSurface par_pts;
+        TimeSurface par_ts;
         double d_epi = 0.0;
         if (cfg_.epipolar) {
             auto t_epi_0 = Clock::now();
@@ -1195,18 +1236,18 @@ public:
                 if (vcam_override->norm() >= cfg_.epipolar_min_speed) {
                     std::vector<ClusterCheiralityInfo> cinfo;
                     if (cfg_.use_polarity) {
-                        PolarityTimeSurface pts = build_polarity_time_surfaces(
+                        par_pts = build_polarity_time_surfaces(
                             xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H, pool_ptr
                         );
                         cinfo = filter_clusters_normal_flow(
-                            out.detect, pts, *vcam_override, intr, nf_params, priors_ptr, nullptr, pool_ptr
+                            out.detect, par_pts, *vcam_override, intr, nf_params, priors_ptr, nullptr, pool_ptr
                         );
                     } else {
-                        TimeSurface ts = build_time_surface(
+                        par_ts = build_time_surface(
                             xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H, pool_ptr
                         );
                         cinfo = filter_clusters_normal_flow(
-                            out.detect, ts, *vcam_override, intr, nf_params, priors_ptr, nullptr, pool_ptr
+                            out.detect, par_ts, *vcam_override, intr, nf_params, priors_ptr, nullptr, pool_ptr
                         );
                     }
                     out.foe.valid = true;
@@ -1226,8 +1267,6 @@ public:
                 }
                 const Vec3* vp = par_pred.has_pred ? &par_pred.v_pred : nullptr;
 
-                PolarityTimeSurface par_pts;
-                TimeSurface par_ts;
                 FoeEstimate par_foe1;
                 if (cfg_.use_polarity) {
                     par_pts = build_polarity_time_surfaces(
@@ -1290,9 +1329,66 @@ public:
             d_epi = std::chrono::duration<double, std::milli>(t_epi_1 - t_epi_0).count();
         }
 
-        // 4a. Konsolidacja fragmentów klastrów PO Module II (przed trackerem M3; zero dodanych komórek)
+        // 3c. Opcjonalny etap hybrydowy Hailo-8 (PI-RefineNet .hef): 10-ch tensor -> PCIe DMA NPU -> maska dla M3
+        double d_hailo = 0.0;
+        if (use_hailo) {
+            auto t_h0 = Clock::now();
+            if (cfg_.use_polarity && par_pts.empty()) {
+                par_pts = build_polarity_time_surfaces(
+                    xs_.data(), ys_.data(), te_.data(), pol_.data(), n, tc, win_wlen, 2, W, H, pool_ptr
+                );
+            } else if (!cfg_.use_polarity && par_ts.empty()) {
+                par_ts = build_time_surface(
+                    xs_.data(), ys_.data(), te_.data(), n, tc, win_wlen, 2, W, H, pool_ptr
+                );
+            }
+            const int gw = W / CELL_SIZE;
+            const int gh = H / CELL_SIZE;
+            bool ok_inf = false;
+            if (custom_refine_cb_) {
+                build_refine_features_nhwc(
+                    xs_.data(), ys_.data(), te_.data(), n, tc,
+                    hailo_buf_.D_map, hailo_buf_.S_map, hailo_buf_.m1_cand_mask,
+                    out.detect, out.foe, out.imu_stationary,
+                    cfg_.use_polarity ? &par_pts : nullptr,
+                    cfg_.use_polarity ? nullptr : &par_ts,
+                    intr, W, H, hailo_buf_,
+                    0.0125f, 0.65f, -0.05, pool_ptr
+                );
+                ok_inf = custom_refine_cb_(hailo_buf_.feat_nhwc, gh, gw, hailo_buf_.prob_map);
+            } else if (hailo_refiner_ && hailo_refiner_->is_ready()) {
+                // Zero-copy: 4T fuzja 10-ch cech + kwantyzacja UINT8 wprost do 16 KB-wyrównanego bufora DMA PCIe
+                build_refine_features_direct_u8(
+                    xs_.data(), ys_.data(), te_.data(), n, tc,
+                    hailo_buf_.D_map, hailo_buf_.S_map, hailo_buf_.m1_cand_mask,
+                    out.detect, out.foe, out.imu_stationary,
+                    cfg_.use_polarity ? &par_pts : nullptr,
+                    cfg_.use_polarity ? nullptr : &par_ts,
+                    intr, W, H, hailo_buf_,
+                    hailo_refiner_->input_u8_data(),
+                    hailo_refiner_->in_scale(),
+                    hailo_refiner_->in_zp(),
+                    0.0125f, 0.65f, -0.05, pool_ptr
+                );
+                ok_inf = hailo_refiner_->run_prequantized(hailo_buf_.prob_map);
+            }
+            if (ok_inf && hailo_buf_.prob_map.size() == static_cast<size_t>(gw) * static_cast<size_t>(gh)) {
+                apply_prob_map_to_detect_result(
+                    hailo_buf_.prob_map.data(), gw, gh,
+                    cfg_.hailo_thr, cfg_.min_cells,
+                    xs_.data(), ys_.data(), n, W, H,
+                    hailo_buf_, out.detect
+                );
+                out.hailo_used = true;
+            }
+            auto t_h1 = Clock::now();
+            d_hailo = std::chrono::duration<double, std::milli>(t_h1 - t_h0).count();
+        }
+
+        // 4a. Konsolidacja fragmentów klastrów PO Module II (przed trackerem M3; zero dodanych komórek;
+        // pomijana w trybie PI-RefineNet, bo UNet produkuje już spójną, skonsolidowaną maskę)
         double d_merge = 0.0;
-        if (cfg_.use_consolidate && (cfg_.epipolar || cfg_.use_track) && cfg_.merge_gap_cells > 0) {
+        if (!out.hailo_used && cfg_.use_consolidate && (cfg_.epipolar || cfg_.use_track) && cfg_.merge_gap_cells > 0) {
             auto t_m0 = Clock::now();
             int before_merge = out.detect.n_clusters;
             consolidate_imo_clusters(out.detect, xs_.data(), ys_.data(), n, cfg_.merge_gap_cells, W, H);
@@ -1312,7 +1408,8 @@ public:
                 sm_imu_ts, sm_cal_w, sm_n_imu, cur_lag
             );
             // 4c. Domknięcie morfologiczne + wypełnienie dziur WYŁĄCZNIE dla potwierdzonych ścieżek M3
-            if (cfg_.use_consolidate && (cfg_.refine_close > 0 || cfg_.refine_fill)) {
+            // (pomijane w trybie PI-RefineNet — zgodność 1:1 z eval_hybrid_end2end.py)
+            if (!out.hailo_used && cfg_.use_consolidate && (cfg_.refine_close > 0 || cfg_.refine_fill)) {
                 refine_confirmed_mask(out.detect, xs_.data(), ys_.data(), n, cfg_.refine_close, cfg_.refine_fill, W, H);
             }
             auto t_tr_1 = Clock::now();
@@ -1326,6 +1423,7 @@ public:
         out.warp_ms     = std::chrono::duration<double, std::milli>(t2 - t1).count();
         out.detect_ms   = std::chrono::duration<double, std::milli>(t2_det_end - t2).count();
         out.epipolar_ms = d_epi;
+        out.hailo_ms    = d_hailo;
         out.track_ms    = d_track;
         out.total_ms    = std::chrono::duration<double, std::milli>(t_win_end - t0).count();
 
@@ -1645,6 +1743,9 @@ private:
     DvsSortTracker tracker_;
     FoeTemporalSmoother foe_smoother_;
     std::unique_ptr<PersistentThreadPool> pool_;
+    std::unique_ptr<HailoRefiner> hailo_refiner_;
+    HailoRefineBuffers hailo_buf_;
+    RefineCallback custom_refine_cb_;
 
     // Wątek tła dla nieblokującego Auto-Sync MAP-CMax (W2)
     std::mutex sync_thread_mu_;

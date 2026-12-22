@@ -162,10 +162,13 @@ struct HilArgs {
     int threads_override = 0;          // 0 = use config default
     double packet_ms = 2.0;            // MIPI CSI-2 batch cadence [ms]
     double rate = 1.0;                 // 1.0 = wall-clock real-time; 0.0 = max speed
+    double dt_min_ms_override = 0.0;   // 0 = z --config; >0 nadpisuje dt_min_s [ms] (np. 20.0 = 50 Hz)
     int loops = 1;                     // Repeat sequence L times with monotonic timestamps
     int warmup_windows = 5;            // Warmup windows excluded from steady-state latency stats
     int auto_lag_online_override = -1; // -1 = config default, 0 = false, 1 = true
     int auto_lag_async_override = -1;  // -1 = config default, 0 = false, 1 = true
+    std::string hailo_hef_path = "";   // Puste = 0 NN CPU; ścieżka .hef = pełny HIL CPU + Hailo-8
+    float hailo_thr = 0.35f;           // Próg prawdopodobieństwa PI-RefineNet (DEV-10 Val: 0.35)
     bool quiet = false;
 };
 
@@ -178,11 +181,14 @@ void print_usage(const char* prog) {
         << "  --profile <tryb>        vga | genx320_crop | genx320_scale | auto (domyślnie: auto)\n"
         << "  --threads <N>           Nadpisz liczbę wątków roboczych (domyślnie z --config)\n"
         << "  --packet-ms <ms>        Odstęp paczek DVS MIPI CSI-2 [ms] (domyślnie: 2.0)\n"
+        << "  --dt-min-ms <ms>        Nadpisz minimalne okno Dual-Trigger [ms] (np. 20.0 dla 50 Hz)\n"
         << "  --rate <mnożnik>        Tempo odtwarzania: 1.0 = czas rzeczywisty, 0 = max (domyślnie: 1.0)\n"
         << "  --loops <L>             Liczba powtórzeń sekwencji z monotonicznym zegarem (domyślnie: 1)\n"
         << "  --warmup <W>            Liczba okien rozgrzewki pomijanych w steady-state (domyślnie: 5)\n"
         << "  --auto-lag-online / --no-auto-lag-online\n"
         << "  --auto-lag-async  / --no-auto-lag-async\n"
+        << "  --hailo-hef <plik.hef>  Opcjonalny model PI-RefineNet na Hailo-8 (wymaga libhailort)\n"
+        << "  --hailo-thr <float>     Próg prawdopodobieństwa PI-RefineNet (domyślnie: 0.35)\n"
         << "  --json <plik>           Zapisz pełną telemetrię HIL do JSON\n"
         << "  --quiet                 Wyłącz wypisywanie co-oknowe\n";
 }
@@ -198,6 +204,7 @@ bool parse_args(int argc, char** argv, HilArgs& a) {
         else if (s == "--profile" && need(1)) a.profile = argv[++i];
         else if (s == "--threads" && need(1)) a.threads_override = std::atoi(argv[++i]);
         else if (s == "--packet-ms" && need(1)) a.packet_ms = std::atof(argv[++i]);
+        else if (s == "--dt-min-ms" && need(1)) a.dt_min_ms_override = std::atof(argv[++i]);
         else if (s == "--rate" && need(1)) a.rate = std::atof(argv[++i]);
         else if (s == "--loops" && need(1)) a.loops = std::max(1, std::atoi(argv[++i]));
         else if (s == "--warmup" && need(1)) a.warmup_windows = std::max(0, std::atoi(argv[++i]));
@@ -205,6 +212,8 @@ bool parse_args(int argc, char** argv, HilArgs& a) {
         else if (s == "--no-auto-lag-online") a.auto_lag_online_override = 0;
         else if (s == "--auto-lag-async") a.auto_lag_async_override = 1;
         else if (s == "--no-auto-lag-async") a.auto_lag_async_override = 0;
+        else if (s == "--hailo-hef" && need(1)) a.hailo_hef_path = argv[++i];
+        else if (s == "--hailo-thr" && need(1)) a.hailo_thr = static_cast<float>(std::atof(argv[++i]));
         else if (s == "--json" && need(1)) a.json_path = argv[++i];
         else if (s == "--quiet") a.quiet = true;
         else {
@@ -308,8 +317,13 @@ int main(int argc, char** argv) {
     }
 
     if (args.threads_override > 0) pcfg.threads = args.threads_override;
+    if (args.dt_min_ms_override > 0.0) pcfg.dt_min_s = args.dt_min_ms_override * 1e-3;
     if (args.auto_lag_online_override >= 0) pcfg.auto_lag_online = (args.auto_lag_online_override == 1);
     if (args.auto_lag_async_override >= 0) pcfg.auto_lag_async = (args.auto_lag_async_override == 1);
+    if (!args.hailo_hef_path.empty()) {
+        pcfg.hailo_hef_path = args.hailo_hef_path;
+        pcfg.hailo_thr = args.hailo_thr;
+    }
 
     // 2. Pomiar czystego śladu pamięciowego (RAM) samego ImoPipeline ZANIM podmapujemy pliki .npy!
     const ProcMemStats mem_before_pipe = read_proc_mem();
@@ -532,7 +546,7 @@ int main(int argc, char** argv) {
     // Wątek 3 (główny): Konsument ImoPipeline::try_pop_window() + pełna telemetria czasu rzeczywistego
     std::vector<double> compute_all_ms, compute_ss_ms;
     std::vector<double> e2e_all_ms, e2e_ss_ms;
-    double sum_undist = 0.0, sum_warp = 0.0, sum_det = 0.0, sum_epi = 0.0, sum_track = 0.0;
+    double sum_undist = 0.0, sum_warp = 0.0, sum_det = 0.0, sum_epi = 0.0, sum_hailo = 0.0, sum_track = 0.0;
     double sum_wlen_s = 0.0;
     uint64_t processed_windows = 0;
     uint64_t steady_windows = 0;
@@ -592,6 +606,7 @@ int main(int argc, char** argv) {
                 sum_warp += out.warp_ms;
                 sum_det += out.detect_ms;
                 sum_epi += out.epipolar_ms;
+                sum_hailo += out.hailo_ms;
                 sum_track += out.track_ms;
                 sum_wlen_s += out.wlen;
                 processed_events_ss += out.n_events;
@@ -660,7 +675,11 @@ int main(int argc, char** argv) {
     const LagSyncResult sync_res = pipe.last_lag_sync();
 
     std::cout << "================================================================================\n";
-    std::cout << "  PODSUMOWANIE HIL REAL-TIME STREAMING (" << args.profile << ", " << pipe.num_threads() << "T)\n";
+    std::cout << "  PODSUMOWANIE HIL REAL-TIME STREAMING (" << args.profile << ", " << pipe.num_threads() << "T"
+              << (pipe.is_hailo_enabled() ? " + HAILO-8 NPU" : " CPU 0 NN") << ")\n";
+    if (pipe.is_hailo_enabled()) {
+        std::cout << "  Akcelerator Hailo-8      : " << args.hailo_hef_path << " (thr=" << args.hailo_thr << ", UINT8 DMA)\n";
+    }
     std::cout << "  Czas ściany / strumienia : " << std::fixed << std::setprecision(2) << wall_s
               << " s / " << (seq_span_s * args.loops) << " s | Przepływ strumienia: " << stream_mev_s << " Mev/s\n";
     std::cout << "  Okna (steady / łącznie)  : " << steady_windows << " / " << processed_windows
@@ -670,8 +689,11 @@ int main(int argc, char** argv) {
     std::cout << "    Rozbicie etapów [ms]   : undist=" << (sum_undist / n_ss)
               << ", warp=" << (sum_warp / n_ss)
               << ", detect=" << (sum_det / n_ss)
-              << ", epipolar=" << (sum_epi / n_ss)
-              << ", track=" << (sum_track / n_ss) << "\n";
+              << ", epipolar=" << (sum_epi / n_ss);
+    if (pipe.is_hailo_enabled()) {
+        std::cout << ", hailo=" << (sum_hailo / n_ss);
+    }
+    std::cout << ", track=" << (sum_track / n_ss) << "\n";
     std::cout << "  Latencja End-to-End (ss) : śr. " << e2e_ss.mean << " ms | p50=" << e2e_ss.p50
               << " | p95=" << e2e_ss.p95 << " | p99=" << e2e_ss.p99 << " | max=" << e2e_ss.max_v << " ms\n";
     std::cout << "  Wydajność compute        : " << compute_rt_factor << "x RT (okna <= wlen: "
@@ -729,7 +751,9 @@ int main(int argc, char** argv) {
            << ", \"p95\": " << comp_ss.p95 << ", \"p99\": " << comp_ss.p99 << ", \"max\": " << comp_ss.max_v << "},\n"
            << "  \"stages_ms\": {\"undist\": " << (sum_undist / n_ss) << ", \"warp\": " << (sum_warp / n_ss)
            << ", \"detect\": " << (sum_det / n_ss) << ", \"epipolar\": " << (sum_epi / n_ss)
-           << ", \"track\": " << (sum_track / n_ss) << "},\n"
+           << ", \"hailo\": " << (sum_hailo / n_ss) << ", \"track\": " << (sum_track / n_ss) << "},\n"
+           << "  \"hailo\": {\"enabled\": " << (pipe.is_hailo_enabled() ? "true" : "false")
+           << ", \"hef\": \"" << json_escape(args.hailo_hef_path) << "\", \"thr\": " << args.hailo_thr << "},\n"
            << "  \"e2e_ms\": {\"mean\": " << e2e_ss.mean << ", \"p50\": " << e2e_ss.p50
            << ", \"p95\": " << e2e_ss.p95 << ", \"p99\": " << e2e_ss.p99 << ", \"max\": " << e2e_ss.max_v << "},\n"
            << "  \"cpu\": {\"pct_cores\": " << cpu_pct_cores << ", \"pct_soc\": " << cpu_pct_soc

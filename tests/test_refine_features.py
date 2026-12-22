@@ -71,3 +71,48 @@ def test_prob_map_to_m3_grid_and_projection():
     cell_gt = project_sensor_mask_to_cell_grid(smask, cx_lut, cy_lut, valid_lut)
     assert cell_gt.shape == (120, 160)
     assert int(cell_gt.sum()) == 100
+
+
+def test_build_refine_features_nf_spatial_alignment_right_quadrant():
+    """Regresja współrzędnych Normal Flow (Ch 4/5/6): rampa SAE w prawym dolnym rogu [440..560, 320..420]
+    musi trafić dokładnie do komórek cx=[110..140], cy=[80..105], bez zrzutu na kolumnę brzegową 159."""
+    W, H = 640, 480
+    Ws, Hs = W // 2, H // 2
+    intr = {"fx": 500.0, "fy": 500.0, "cx": 320.0, "cy": 240.0}
+
+    T = np.zeros((Hs, Ws), dtype=np.float32)
+    V = np.zeros((Hs, Ws), dtype=bool)
+    # Pół-rozdzielczość: x_s in [220..280] -> full-res [440..560] -> cell cx in [110..140]
+    #                    y_s in [160..210] -> full-res [320..420] -> cell cy in [80..105]
+    yy, xx = np.mgrid[160:210, 220:280]
+    T[160:210, 220:280] = (xx - 220) * 0.05  # idealna płaszczyzna dT/dx = +0.05 > min_grad_t, R^2 = 1.0
+    V[160:210, 220:280] = True
+
+    res_mock = {
+        "D_map": np.zeros((H, W), dtype=np.float32),
+        "S_map": np.ones((H, W), dtype=np.float32),
+        "foe": {"valid": True, "v_dir": np.array([0.0, 0.0, 1.0], dtype=np.float64)},  # FOE w centrum (320, 240)
+        "stationary": False,
+        "time_surface": (T, V),
+        "cell_labels": np.zeros((H // 4, W // 4), dtype=np.int32),
+        "clusters": [],
+        "cell_cluster_v2": np.zeros((H // 4, W // 4), dtype=np.int32),
+    }
+    feat = build_refine_features(
+        np.zeros(0, dtype=np.float32),
+        np.zeros(0, dtype=np.float32),
+        np.zeros(0, dtype=np.float64),
+        1.0,
+        res_mock,
+        intr,
+        W=W,
+        H=H,
+    )
+    # Środek rampy musi mieć dodatni gradient i dodatni iloczyn u_epi . n (ruch od FOE na zewnątrz w +x)
+    assert float(feat[4, 82:103, 112:138].mean()) > 0.30
+    assert float(feat[6, 82:103, 112:138].mean()) > 0.50
+    assert float(feat[5, 82:103, 112:138].max()) == 0.0
+    # Zero fałszywego zrzutu na kolumnę brzegową 159 ani wiersz 119!
+    assert float(feat[4, :, 159].max()) == 0.0
+    assert float(feat[4, 119, :].max()) == 0.0
+    assert float(feat[4, :60, :80].max()) == 0.0

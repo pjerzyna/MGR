@@ -1,10 +1,10 @@
 {
   "n_windows": 64,
   "thr": 0.3499999940395355,
-  "mae_vs_onnx": 0.0013130051083862782,
-  "p95_abs_diff_vs_onnx": 0.005004023574292659,
-  "max_abs_diff_vs_onnx": 0.05478307604789734,
-  "binary_mask_agreement_pct": 99.965087890625,
-  "cell_f1_onnx_fp32": 0.5511016187050359,
-  "cell_f1_dfc_int8_emulator": 0.5511733186551487
+  "mae_vs_onnx": 0.0022027399390935898,
+  "p95_abs_diff_vs_onnx": 0.007559385336935518,
+  "max_abs_diff_vs_onnx": 0.07176995277404785,
+  "binary_mask_agreement_pct": 99.91015625,
+  "cell_f1_onnx_fp32": 0.5116235316251778,
+  "cell_f1_dfc_int8_emulator": 0.5123098396612595
 }

@@ -926,7 +926,10 @@ inline DetectResult detect_imo(const float* xs, const float* ys,
                                std::vector<float>* out_L = nullptr,
                                int W = DEFAULT_W, int H = DEFAULT_H,
                                const uint8_t* pol = nullptr,
-                               PersistentThreadPool* pool = nullptr) {
+                               PersistentThreadPool* pool = nullptr,
+                               std::vector<float>* out_D = nullptr,
+                               std::vector<float>* out_S = nullptr,
+                               float* out_s_mean = nullptr) {
     DetectResult result;
     result.is_imo.assign(n, false);
     result.event_cluster.assign(n, 0);
@@ -939,7 +942,8 @@ inline DetectResult detect_imo(const float* xs, const float* ys,
     int Hg = H / CELL_SIZE; // 120
     std::vector<bool> g(Wg * Hg, false);
 
-    if (out_E == nullptr && out_L == nullptr && (W % CELL_SIZE == 0) && (H % CELL_SIZE == 0)) {
+    if (out_E == nullptr && out_L == nullptr && out_D == nullptr && out_S == nullptr &&
+        (W % CELL_SIZE == 0) && (H % CELL_SIZE == 0)) {
         thread_local std::vector<float> S;
         thread_local std::vector<uint16_t> cell_mask;
         double s_mean = 0.0;
@@ -975,14 +979,33 @@ inline DetectResult detect_imo(const float* xs, const float* ys,
             }
         }
     } else {
-        thread_local std::vector<float> D, S;
+        thread_local std::vector<float> D_tmp, S_tmp;
+        std::vector<float>& D = (out_D != nullptr) ? *out_D : D_tmp;
+        std::vector<float>& S = (out_S != nullptr) ? *out_S : S_tmp;
         if (!residual_map(xs, ys, te, n, tc, params.blur, D, S, out_E, out_L, W, H, 1e-12f, pol, pool)) {
             return result;
         }
 
         double s_mean = 0.0;
-        for (int i = 0; i < W * H; ++i) s_mean += S[i];
+        if (pool && pool->num_threads() > 1 && H >= 8) {
+            thread_local std::vector<double> row_sums;
+            row_sums.resize(static_cast<size_t>(H));
+            const float* Sp = S.data();
+            double* rs_p = row_sums.data();
+            pool->parallel_for(static_cast<size_t>(H), [&](size_t yb, size_t ye) {
+                for (size_t y = yb; y < ye; ++y) {
+                    const float* row = Sp + y * static_cast<size_t>(W);
+                    double acc = 0.0;
+                    for (int x = 0; x < W; ++x) acc += static_cast<double>(row[x]);
+                    rs_p[y] = acc;
+                }
+            });
+            for (int y = 0; y < H; ++y) s_mean += rs_p[y];
+        } else {
+            for (int i = 0; i < W * H; ++i) s_mean += static_cast<double>(S[i]);
+        }
         s_mean /= static_cast<double>(W * H);
+        if (out_s_mean != nullptr) *out_s_mean = static_cast<float>(s_mean);
 
         float s_thresh = static_cast<float>(params.support * s_mean);
 
