@@ -107,7 +107,7 @@ def plot_summary(rep: dict) -> None:
     ax2.set_xticks(x)
     ax2.set_xticklabels(m_lbls, fontsize=8.0)
     ax2.set_ylabel("Wynik [%] (więcej = lepiej)", fontsize=8.8, fontweight="bold")
-    ax2.set_title("B. Protokół B: 3-Fold Cross-Scene LOSO\n(ZERO wspólnych pokoi i obiektów — 18 sekw.)",
+    ax2.set_title("B. Protokół B: 3-Fold Cross-Scene LOSO\n(ZERO wspólnych scen/nagrań — 18 sekw.)",
                   fontsize=9.2, fontweight="bold", pad=8)
     ax2.set_ylim(0, 102)
     ax2.grid(axis="y", zorder=0)

@@ -1321,7 +1321,7 @@ def build_presentation() -> None:
         ["Hold-Out ALL-9 (2 629 ok.)", "PI-RefineNet QAT + M3",    "66,8%", "2,77%", "59,9%", "61,6%", "30,8%", "81,0%"],
         ["Hold-Out MOV-5 (6-DoF)",     "0 NN → PI-RefineNet + M3", "42,6→58,1%", "3,58→1,18%", "45,7→50,1%", "40,3→53,4%", "20,9→26,1%", "23,8→82,7%"],
         ["Hold-Out STAT-4 (ZUPT)",     "0 NN → PI-RefineNet + M3", "57,0→77,7%", "13,57→4,76%", "70,1→72,3%", "53,2→71,8%", "22,4→36,7%", "2,9→78,9%"],
-        ["3-Fold LOSO (0 wsp. pokoi)", "0 NN → PI-RefineNet QAT",  "53,8→67,6%", "7,11→2,77%", "51,0→54,5%", "50,6→58,6%", "24,2→30,9%", "3/3 pokoje!"],
+        ["3-Fold LOSO (0 wsp. scen)",  "0 NN → PI-RefineNet QAT",  "53,8→67,6%", "7,11→2,77%", "51,0→54,5%", "50,6→58,6%", "24,2→30,9%", "3/3 sceny!"],
     ]
     add_styled_table(
         s21_hailo, 0.42, 4.49, 8.20, 2.46,
@@ -1335,12 +1335,12 @@ def build_presentation() -> None:
         s21_hailo, 8.76, 4.49, 4.14, 2.46,
         "Dowód generalizacji (*px-mIoU / cell-mIoU)",
         [
-            ("Brak data leakage (100% na plusie w LOSO):",
-             "wygrywa na każdym z 3 zupełnie nowych pokoi osobno (s15 +13,7 pp, s14 +14,5 pp, s13 +13,1 pp F1; ev-fIoU +3,5 pp, cell-mIoU +6,7 pp)."),
+            ("Brak leakage i overfittingu (LOSO + Zero-Shot):",
+             "ΔF1: Train +17,9 pp ≈ Hold-Out +17,4 pp; LOSO +13,8 pp (3/3 sceny); Zero-Shot right_camera: F1 45,8→60,0%, ZFA 0→81%."),
             ("Skok jakości w ruchu 6-DoF i na pustych klatkach:",
              "MOV-5: F1 +15,5 pp, FPR 3,0× ↓ (1,18%), ev-fIoU +4,4 pp, EmpFPR 0,91% (<1%!), ALL-9 SlowRec +11,1 pp, ZFA 14,5% → 81,0%."),
-            ("Parytet 10-ch C++17 ↔ Python i granica K1:",
-             "MAE ≤ 2,3e-7 (0/192k różnic 1T==4T); jedyna granica to mikro-obiekty (s14_00: 0,09% kadru) — motywacja pod Kierunek 2."),
+            ("Parytet 10-ch C++17 ↔ Python i domain shift:",
+             "MAE ≤ 2,3e-7 (0/192k 1T==4T); przed wdrożeniem terenowym (GenX320, >3 m): rekalibracja τ na P=0 + fine-tuning (DSEC/RGB) + fallback 0 NN."),
         ],
         accent=VIOLET, bg=SOFT_VIOLET, title_size=9.0, body_size=7.3, space_after=2.5,
     )

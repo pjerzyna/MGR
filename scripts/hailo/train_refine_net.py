@@ -5,7 +5,7 @@ Uruchamia dwa rygorystyczne protokoły ZERO data leakage:
   - Protokół A (Sequence-Disjoint 1:1 z dotychczasowym Blind Hold-Out 9/9):
       Train = 8 sekwencji z DEV-10 | Val = 2 sekwencje z DEV-10 | Test = 9 nietkniętych sekwencji Blind Hold-Out
       + QAT INT8 fine-tuning (schemat Hailo-8) + eksport ONNX opset 13 + zbiór kalibracyjny 256 tensorów (z DEV-10).
-  - Protokół B (Cross-Scene 3-Fold LOSO — ZERO wspólnych pokoi i obiektów):
+  - Protokół B (Cross-Scene 3-Fold LOSO — ZERO wspólnych konfiguracji sceny/nagrań):
       Fold 1: test na całkowicie niewidzianym scene15 (7 seq)
       Fold 2: test na całkowicie niewidzianym scene14 (6 seq)
       Fold 3: test na całkowicie niewidzianym scene13 (5 seq)
@@ -620,7 +620,7 @@ def main() -> None:
     )
 
     # =========================================================================
-    # PROTOKÓŁ B: 3-FOLD CROSS-SCENE LOSO (ZERO wspólnych pokoi i obiektów!)
+    # PROTOKÓŁ B: 3-FOLD CROSS-SCENE LOSO (ZERO wspólnych konfiguracji sceny/nagrań!)
     # =========================================================================
     print("\n" + "=" * 105)
     print("PROTOKÓŁ B: 3-FOLD CROSS-SCENE LOSO (Test na całkowicie niewidzianym pokoju i nowych obiektach!)")

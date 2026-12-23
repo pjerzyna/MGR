@@ -41,6 +41,7 @@ python/scripts/quick.py
 /results/v2_epipolar_foe/sota_eval/comparisons/*.webp
 /results/**/cpp_scene*.json
 /results/v2_epipolar_foe/sota_eval/sota_cache/
+/results/v2_epipolar_foe/hailo_refine/videos/*.mp4
 
 # SOTA baselines build & upstream sample artifacts
 /baselines/emsgc/result/
