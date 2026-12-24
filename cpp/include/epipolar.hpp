@@ -355,9 +355,10 @@ struct PolarityTimeSurface {
     bool empty() const { return on.empty() && off.empty(); }
 };
 
-// Formalna bramka stacjonarności ZUPT oparta o test GLRT (Skog et al., IEEE TBME 2010 — 3D MV + ARE).
-// Odporna na bias/skalę grawitacji, wykrywa 3D przechyły wektora a_k oraz energię obrotu ||w_k||^2:
-//   T_GLRT = (1/W) * sum_k ( ||a_k - a_bar||^2 / sigma_a^2 + ||w_k||^2 / sigma_w^2 ) < gamma
+// Bramka stacjonarności ZUPT oparta o sumę detektorów MV + ARE (Skog et al., IEEE TBME 2010;
+// próg gamma = 2.5 wyznaczony na DEV-10). Odporna na bias/skalę grawitacji (w odróżnieniu od
+// SHOE/GLRT nie zakłada dokładnego |g|), wykrywa 3D przechyły a_k oraz energię obrotu ||w_k||^2:
+//   T_MV_ARE = (1/W) * sum_k ( ||a_k - a_bar||^2 / sigma_a^2 + ||w_k||^2 / sigma_w^2 ) < gamma
 inline bool imu_is_stationary(
     const double* imu_ts,
     const Vec3* cal_w,

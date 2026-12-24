@@ -224,8 +224,8 @@ def build_diagram():
 
     draw_box(
         ax, 9.54, 8.08, 3.85, 1.16,
-        "9. Visual-Inertial GLRT ZUPT",
-        "Skog '10 3D GLRT (MV+ARE, γ=2,5) + v=const\nSpoczynek → bypass M2 + reset FOE S²",
+        "9. Visual-Inertial ZUPT (MV+ARE)",
+        "Skog '10 3D MV+ARE (γ=2,5) + v=const\nSpoczynek → bypass M2 + reset FOE S²",
         fc="#d1fae5", ec="#059669", title_color="#065f46",
         badge="SOTA TBME '10 + W1", badge_fc="#047857", title_fs=9.3, body_fs=7.7,
     )
@@ -365,7 +365,7 @@ def build_diagram():
         "WYNIK RUNTIME (100% ZERO GT): Śledzone IMO (ID, maska, v_x, v_y) + Health",
         "Potwierdzone zdarzenia IMO + stabilne ścieżki (id, x_n, y_n, v_xn, v_yn, cx, cy) + telemetria PipelineHealth\n"
         "C++17 (PersistentThreadPool): 4,5–7,6 ms (PC) | RPi 5 VGA: 4T 11,2–12,2 ms (1,24–1,99× RT, 99,5% ≤w) • 2T/3T 12,8–14,3 ms (1,06–1,74×)\n"
-        "Parytet bitowy: 100,000% (Python == C++ 1T == 2T == 4T)  |  Testy: 40/40 C++17 (35 fn) + 41/41 Python  |  GenX320: threads=2",
+        "Parytet bitowy: 100,000% (Python == C++ 1T == 2T == 4T)  |  Testy: 41/41 C++17 + 44/44 Python  |  GenX320: threads=2",
         fc="#dcfce7", ec="#15803d", title_color="#14532d", lw=1.8, title_fs=9.8, body_fs=7.6,
     )
     draw_box(

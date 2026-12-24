@@ -57,9 +57,10 @@
     "auto_lag_online": true,
     "auto_lag_warmup_s": 1.0,
     "auto_lag_async": true,
-    // Na fizycznym robocie uruchamianym w spoczynku ustaw `auto_gyro_bias_online: true`,
-    // aby automatycznie wyestymować `gyro_bias` z początkowego okna 0.5-1.0 s bezruchu (ZERO GT).
-    "auto_gyro_bias_online": false,
+    // Domyślnie włączona bezpieczna autokalibracja `gyro_bias` z początkowego okna 0.8 s spoczynku (ZERO GT, audyt N9),
+    // aby zapobiec cichemu użyciu zerowego biasu [0,0,0] po podpięciu nowego IMU. Jeśli wpisałeś własny skalibrowany
+    // `gyro_bias` powyżej i robot startuje w ruchu, ustaw `false`.
+    "auto_gyro_bias_online": true,
     "auto_gyro_bias_window_s": 0.8,
     "use_lut": true,
     "use_polarity": true,

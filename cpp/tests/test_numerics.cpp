@@ -1255,6 +1255,7 @@ void test_sensor_config_json_loader() {
     assert(std::abs(gx_cfg.imu.nominal_lag_s) < 1e-12);
     assert(gx_cfg.pipeline_defaults.has_n_target && gx_cfg.pipeline_defaults.n_target == 20000);
     assert(gx_cfg.pipeline_defaults.has_joint_min_imo_cells && gx_cfg.pipeline_defaults.joint_min_imo_cells == 40);
+    assert(gx_cfg.pipeline_defaults.has_auto_gyro_bias_online && gx_cfg.pipeline_defaults.auto_gyro_bias_online == true); // Audyt N9
 
     // 3. Walidacja musi odrzucić niepoprawną macierz obrotu (det = -1) i rozdzielczość niepodzielną przez 4
     SensorConfig bad = gx_cfg;
@@ -1287,6 +1288,7 @@ void test_streaming_pipeline_genx320_mipi() {
     cfg.track_min_hits = 2;
     cfg.auto_lag = false;
     cfg.auto_lag_online = false;
+    cfg.auto_gyro_bias_online = false; // Krótki test 160 ms (i weryfikacja ostrzeżenia N9 przy zerowym biasie)
 
     ImoPipeline pipe(cfg);
     assert(pipe.width() == 320 && pipe.height() == 320);
@@ -1340,6 +1342,7 @@ void test_streaming_pipeline_genx320_mipi() {
     bool confirmed_seen = false;
     for (const auto& o : outputs) {
         assert(o.imu_stationary);
+        assert(o.health.uncalibrated_gyro_bias_warn); // Audyt N9: bias=[0,0,0] i auto_gyro_bias_online=false -> ostrzeżenie!
         if (!o.tracking.tracks.empty() && o.imo_event_count > 0) {
             confirmed_seen = true;
         }
@@ -1361,6 +1364,7 @@ void test_streaming_pipeline_thread_safety_and_parity() {
     cfg1.n_min = 500;
     cfg1.auto_lag = false;
     cfg1.auto_lag_online = false;
+    cfg1.auto_gyro_bias_online = false;
     cfg1.threads = 1;
 
     PipelineConfig cfg2 = cfg1;
@@ -1608,6 +1612,7 @@ void test_visual_inertial_zupt_constant_velocity() {
     cfg.use_consolidate = false;
     cfg.auto_lag = false;
     cfg.auto_lag_online = false;
+    cfg.auto_gyro_bias_online = false; // Krótki test 160 ms (i weryfikacja ostrzeżenia N9 przy zerowym biasie)
     cfg.threads = 2;
 
     // 1. Scenariusz A: stała prędkość robota v_cam = [0, -0.5, 0], ale IMU ma w = 0 i a = [0, 0, 9.81] (I zasada Newtona!)

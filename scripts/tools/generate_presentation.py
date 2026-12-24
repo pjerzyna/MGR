@@ -507,7 +507,7 @@ def build_presentation() -> None:
         ],
         [
             "NASZ POTOK (DVS + IMU)\nM1 + M2 + M3 (ZERO GT)",
-            "SO(3) IMU + Auto-Sync + ON/OFF D_pol + GLRT ZUPT + Benosman OLS/R² + Yuan L2-SVM + AdaptNF + Ray-Space DVS-SORT",
+            "SO(3) IMU + Auto-Sync + ON/OFF D_pol + MV+ARE ZUPT + Benosman OLS/R² + Yuan L2-SVM + AdaptNF + Ray-Space DVS-SORT",
             "Niższe surowe IoU (39,1% HUA-5) niż GPU VecKM; fundamentalna ślepa plama epipolarna bez głębi Z",
             "11,2–12,2 ms RPi 5\n4,9–6,2 ms x86 (4T)",
         ],
@@ -545,7 +545,7 @@ def build_presentation() -> None:
     strips = [
         ("Tor wspólny (0–4)", "Auto-Sync + LUT O(1) + Dual-Trigger 15–40 ms + SO(3)", SKY),
         ("Moduł I (5–8)", "ON/OFF IWE + Adapt. Blur + D_pol + CCL 4×4", AMBER),
-        ("Moduł II (9–13)", "GLRT ZUPT + SAE + Benosman OLS/R² + Yuan L2-SVM + AdaptNF + JointSeg", GREEN),
+        ("Moduł II (9–13)", "MV+ARE ZUPT + SAE + Benosman OLS/R² + Yuan L2-SVM + AdaptNF + JointSeg", GREEN),
         ("Moduł III (14–16)", "Merge po M2 + Kalman 6D + Węgierski + Close/Fill + M3→M2", VIOLET),
     ]
     for i, (ttl, txt, col) in enumerate(strips):
@@ -621,7 +621,7 @@ def build_presentation() -> None:
     add_header_footer(
         s6, 6, "5. Moduł II — Filtr paralaksy translacyjnej (Bloki 9–13)",
         "Dlaczego samo SO(3) nie wystarcza? Dowód Oracle 3D i filtr FOE Normal Flow",
-        "Odrzucanie paralaksy bez głębi Z(u,v) i bez Vicona (Fermüller '95; Skog '10 GLRT; Benosman '14 OLS/R²; Yuan ICCV '25 L2-SVM; insp. Hua arXiv '25)",
+        "Odrzucanie paralaksy bez głębi Z(u,v) i bez Vicona (Fermüller '95; Skog '10 MV+ARE; Benosman '14 OLS/R²; Yuan ICCV '25 L2-SVM; insp. Hua arXiv '25)",
     )
 
     add_picture_fit(
@@ -632,7 +632,7 @@ def build_presentation() -> None:
 
     # 4 kafelki opisujące Moduł II
     m2_cards = [
-        ("9. Visual-Inertial GLRT ZUPT", "Skog '10 3D GLRT MV+ARE (γ=2,5; bias-inv., wykrywa 3D przechył) + override v=const (0% FA na 7/7 ZUPT; aktywny bocznie ≥0,25 i forward_Z 0,60 s⁻¹!).", SKY),
+        ("9. Visual-Inertial MV+ARE", "Skog '10 3D MV+ARE (γ=2,5; bias-inv., wykrywa 3D przechył) + override v=const (0% FA na 7/7 ZUPT; aktywny bocznie ≥0,25 i forward_Z 0,60 s⁻¹!).", SKY),
         ("10–11. SAE + Benosman OLS/R²", "Znormalizowane SAE ON/OFF T=(t−t_c)/wlen + dokładny OLS 3×3 i bezpierwiastkowy test planarności R² ≥ 0,80/0,65 (Benosman TNNLS '14).", GREEN),
         ("12. FOE: Yuan L2-SVM + S²", "48 makrokafelków + Primal L2-SVM 3×3 Newton (Yuan ICCV '25, ~60× mniej FLOP, −10,5° błędu 3D, −55% jittera) + Cauchy-IRLS + JointSeg + SLERP ΔR.", BLUE),
         ("13. AdaptNF + Strefa FOE", "Progi τ_dot, τ_viol wyznaczane z rozkładu tła okna (μ, σ, p_bg; n_ind=W/8) + waga wiarygodności cos(Δφ) wyciszająca okolice FOE.", VIOLET),
@@ -1155,10 +1155,10 @@ def build_presentation() -> None:
         [
             ("Parytet 1:1 z górną granicą Vicona (9/9 scen):",
              "ALL-9: +0,6 pp fIoU (56,6% vs 56,0%), +0,2 pp px-mIoU (32,6% vs 32,4%), 98,7% F1; MOV-5: 100% fIoU Oracle (45,7%), FPR 12× niżej niż Ref A."),
-            ("Audyt P=0, GLRT ZUPT i przypadek scene14_00:",
-             "STAT-4 GLRT fIoU +1,1 pp (70,1%) przy 0,0% FA ZUPT. Niskie F1 na 14_00 (0,9% vs Oracle 1,7%) z P=0,08% (1:1300) przy FPR=3,1%."),
-            ("C++17 2T przyspieszył o 15–26% na 9/9 scen:",
-             "5,04–6,41 ms/okno (2,53–6,13× RT), 0 różnic 1T==2T na wszystkich 9 sekwencjach hold-out."),
+            ("Audyt P=0, ZUPT (MV+ARE) i scene14_00:",
+             "STAT-4 MV+ARE fIoU +1,1 pp (70,1%) przy 0% FA ZUPT. Niskie F1 na 14_00 (0,9% vs Oracle 1,7%) z P=0,08% przy FPR=3,1%. Streaming C++17: 47,9% F1."),
+            ("SOTA na Hold-Out (N3) i wydajność C++17 2T:",
+             "Full: 0 NN 49,0% vs VCMax-IMU 17,1%; MOV-5 (36 ok.): 0 NN 37,3% vs EMSGC 36,6% (~4 900× ↑), Hyb 60,4% > EMSGC 57,2% (ALL-9); 5,0–6,4 ms."),
         ],
         accent=GREEN, bg=SOFT_GREEN, title_size=9.8, body_size=7.9, space_after=3.0,
     )
@@ -1409,7 +1409,7 @@ def build_presentation() -> None:
             ("Bazowy tor 0 NN (DEV-10 + SOTA + Blind Hold-Out 9/9):", "MOV-7 F1 = 61,01%, fIoU = 43,29% (~2 770–4 850× szybciej od EMSGC); Hold-Out ALL-9: fIoU = 56,6% (100%+ Oracle GT), 0 różnic C++↔Python."),
             ("Wpięty w C++17 tor Hailo-8 (--hailo-hef, 16 KB DMA):", "Hold-Out ALL-9: F1 49,0→66,8% (+17,8 pp), ev-fIoU +3,4 pp, px-mIoU 21,6→30,8%, MOV-5 EmpFPR 0,91%; LOSO +13,8 pp (3/3 pokoje); parytet krzemu 99,91–99,95%."),
             ("Fizyczny 1-procesowy HIL 1.0× RT na RPi 5 + AI HAT+:", "GenX320 2T+H8: 5,39–5,87 ms (2,57–3,90× RT, 100% ≤wlen, 0 drop, 13–22% CPU, 26,6 MB, 2,38–2,84 W, 43°C); działa w RT nawet na 1T (8,07 ms, 13 MB)!"),
-            ("Jakość kodu i testy:", "41/41 sekcji C++17 (ASan+UBSan, ARM64 hailort=ON) + 44/44 testów Python (pytest); gałąź główna: hailo_new_main."),
+            ("Audyt v2 (N3/N4/N7/N8) i testy:", "Hold-Out SOTA (Hyb 60,4% > EMSGC 57,2%; 0 NN > VCMax), SLERP P95 −2,9°, wrażliwość γ=0,06 pp, 41/41 C++ + 44/44 Python (hailo_new_main)."),
         ],
         size=8.4, color=LIGHT_TEXT, lead_color=WHITE, space_after=3.2,
     )

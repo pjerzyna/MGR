@@ -906,7 +906,7 @@ def write_markdown_report(qual_rows, cpp_rows, save_path):
         "# Raport ewaluacji finalnego potoku SOTA (Moduł I + II + III, ZERO GT)",
         "",
         "> Wygenerowano automatycznie przez `scripts/run_evaluation_v2.py` na ciągłym odcinku `2,4 s` każdej z **10 sekwencji EVIMO2**.",
-        "> Pełny stos SOTA: **Auto-Sync MAP-CMax + ON/OFF Dual-Channel + Adapt. Blur (`r=2` dla `<25 ms`) + Visual-Inertial GLRT ZUPT (Skog '10) + Benosman `3×3` OLS/$R^2$ (TNNLS '14) + Yuan Primal L2-SVM `3×3` Newton (ICCV '25) + Cauchy-IRLS + JointSeg + FOE $S^2$ (IMU $\\Delta R$ + SLERP) + AdaptNF + Strefa FOE + Ray-Space 6D DVS-SORT (M3) + Pętla `M3 → M2` + Konsolidacja po M2 (`gap=2`) i Domknięcie/Fill po M3 (`close=1`)**.",
+        "> Pełny stos SOTA: **Auto-Sync MAP-CMax + ON/OFF Dual-Channel + Adapt. Blur (`r=2` dla `<25 ms`) + Visual-Inertial ZUPT MV+ARE (Skog '10) + Benosman `3×3` OLS/$R^2$ (TNNLS '14) + Yuan Primal L2-SVM `3×3` Newton (ICCV '25) + Cauchy-IRLS + JointSeg + FOE $S^2$ (IMU $\\Delta R$ + SLERP) + AdaptNF + Strefa FOE + Ray-Space 6D DVS-SORT (M3) + Pętla `M3 → M2` + Konsolidacja po M2 (`gap=2`) i Domknięcie/Fill po M3 (`close=1`)**.",
         "> Tryb adaptacyjny Dual-Trigger: `dt_min = 15 ms`, `dt_max = 40 ms`, `N_target = 60 000`. Parytet Python ↔ C++17: **100,000000%** (`0` różnic na 19,34 mln zdarzeń).",
         "",
         "## 1. Zbiorcze porównanie etapów potoku (`τ = 0,30`)",

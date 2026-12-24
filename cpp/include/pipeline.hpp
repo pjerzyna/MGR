@@ -201,6 +201,7 @@ struct PipelineHealth {
     bool rot_comp_valid = true;          // False gdy no_comp==false, ale brak IMU lub luka > 50 ms
     bool cmc_valid = true;               // False gdy przerwa między oknami > 0.5 s lub brak ważnej rotacji IMU
     bool gyro_bias_valid = true;         // False gdy auto_gyro_bias_online nie powiodło się (ruch / timeout)
+    bool uncalibrated_gyro_bias_warn = false; // True gdy gyro_bias==[0,0,0], no_comp==false i auto_gyro_bias_online==false (N9)
     bool lag_sync_valid = true;          // False gdy auto_lag_online jeszcze czeka lub zwróciło fallback
 
     bool degraded() const {
@@ -1151,6 +1152,8 @@ public:
         {
             std::lock_guard<std::mutex> lk(ingest_mu_);
             out.health.gyro_bias_valid = !cfg_.auto_gyro_bias_online || last_gyro_bias_est_.valid;
+            out.health.uncalibrated_gyro_bias_warn =
+                (!cfg_.no_comp && !cfg_.auto_gyro_bias_online && cfg_.sensor.imu.gyro_bias.norm() < 1e-12);
             out.health.lag_sync_valid = !cfg_.auto_lag_online || last_lag_sync_.valid;
         }
 

@@ -257,13 +257,14 @@ def imu_is_stationary(
     acc_std_thr: float = 0.07,
     glrt_gamma: float = 2.5,
 ) -> bool:
-    """Formalna bramka stacjonarności ZUPT oparta o statystykę GLRT (Skog et al., IEEE TBME 2010 — 3D MV + ARE).
+    """Bramka stacjonarności ZUPT oparta o sumę detektorów MV + ARE (Skog et al., IEEE TBME 2010).
 
-    Wyznacza znormalizowaną, odporną na bias/skalę grawitacji statystykę testu ilorazu wiarygodności:
-        T_GLRT = (1/W) * sum_k ( ||a_k - a_bar||^2 / sigma_a^2 + ||w_k||^2 / sigma_w^2 ) < gamma
-    gdzie sigma_a = acc_std_thr (0.07 m/s^2), sigma_w = w_thr (0.04 rad/s), gamma = 2.5.
-    W przeciwieństwie do prostego progu na skalarne std(||a||), pełna wariancja 3D ||a_k - a_bar||^2
-    wykrywa również czyste przechyły (zmianę kierunku wektora grawitacji w układzie IMU).
+    Wyznacza znormalizowaną, odporną na bias i błąd skali grawitacji statystykę MV + ARE:
+        T_MV_ARE = (1/W) * sum_k ( ||a_k - a_bar||^2 / sigma_a^2 + ||w_k||^2 / sigma_w^2 ) < gamma
+    gdzie sigma_a = acc_std_thr (0.07 m/s^2), sigma_w = w_thr (0.04 rad/s), a próg gamma = 2.5
+    wyznaczono na zbiorze DEV-10. W odróżnieniu od SHOE/GLRT (który porównuje a_k z g*a_bar/||a_bar||),
+    wariant MV (||a_k - a_bar||^2) nie zakłada dokładnej kalibracji skali |g|, a jednocześnie
+    wykrywa 3D przechyły wektora grawitacji oraz energię obrotu ||w_k||^2 (ARE).
 
     Uwaga: w połączeniu z `visual_motion_overrides_zupt` (hybrydowe Visual-Inertial ZUPT)
     rozróżnia fizyczny spoczynek od translacji ze stałą prędkością (v = const, w ≈ 0, a ≈ g).

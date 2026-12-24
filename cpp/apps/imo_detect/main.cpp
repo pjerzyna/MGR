@@ -86,6 +86,10 @@ struct AppArgs {
     std::string hailo_hef_path = "";
     float hailo_thr = 0.35f;
 
+    // Tryb ewaluacji strumieniowej N8 (ImoPipeline push_imu + push_events co 2 ms + online Auto-Sync)
+    std::string stream_eval_path = "";
+    bool auto_bias_online = false;
+
     // Wizualizacja (natywny zapis PPM + bezstratny PNG w czystym C++17 STL, zero std::system)
     std::string viz_dir = "";
     std::string viz_mode = "both";       // "both", "sensor", "warped"
@@ -231,6 +235,8 @@ static bool parse_args(int argc, char** argv, AppArgs& a, SensorConfig& sensor_c
         else if (s == "--n-min" && need(1)) a.n_min = static_cast<size_t>(std::atol(argv[++i]));
         else if (s == "--hailo-hef" && need(1)) a.hailo_hef_path = argv[++i];
         else if (s == "--hailo-thr" && need(1)) a.hailo_thr = static_cast<float>(std::atof(argv[++i]));
+        else if (s == "--stream-eval" && need(1)) a.stream_eval_path = argv[++i];
+        else if (s == "--auto-bias-online") a.auto_bias_online = true;
         else {
             err_msg = "Nieznana lub niekompletna opcja CLI: " + s;
             return false;
@@ -474,6 +480,104 @@ int main(int argc, char** argv) {
     pcfg.hailo_hef_path = a.hailo_hef_path;
     pcfg.hailo_thr = a.hailo_thr;
     pcfg.threads = a.threads;
+
+    // Specjalna ścieżka audytu N8: deterministyczny streaming przez prawdziwy ImoPipeline (push_imu + push_events co 2 ms)
+    if (!a.stream_eval_path.empty()) {
+        pcfg.auto_lag_online = (!a.no_comp && a.auto_lag);
+        pcfg.auto_lag_async = false; // Deterministyczna powtarzalność w audycie jakości
+        pcfg.auto_gyro_bias_online = a.auto_bias_online;
+        if (a.auto_bias_online) {
+            pcfg.sensor.imu.gyro_bias = Vec3{0.0, 0.0, 0.0};
+        }
+        ImoPipeline spipe(pcfg);
+
+        std::ofstream fout(a.stream_eval_path, std::ios::binary);
+        if (!fout) {
+            std::cerr << "Błąd: nie można otworzyć pliku --stream-eval: " << a.stream_eval_path << "\n";
+            return 8;
+        }
+        const char magic[4] = {'E', 'V', 'S', 'E'};
+        const uint32_t uW = static_cast<uint32_t>(W);
+        const uint32_t uH = static_cast<uint32_t>(H);
+        const uint32_t gw = static_cast<uint32_t>(W / CELL_SIZE);
+        const uint32_t gh = static_cast<uint32_t>(H / CELL_SIZE);
+        uint32_t n_win_written = 0;
+        fout.write(magic, 4);
+        fout.write(reinterpret_cast<const char*>(&uW), 4);
+        fout.write(reinterpret_cast<const char*>(&uH), 4);
+        fout.write(reinterpret_cast<const char*>(&gw), 4);
+        fout.write(reinterpret_cast<const char*>(&gh), 4);
+        const std::streampos count_pos = fout.tellp();
+        fout.write(reinterpret_cast<const char*>(&n_win_written), 4);
+
+        const double t0_stream = std::max(get_time(0), imu_ts[0]);
+        const double t1_stream = std::min(get_time(total_events - 1), imu_ts[n_imu - 1]);
+        const double chunk_dt = 0.002; // 2 ms paczki MIPI + 1 kHz IMU
+        size_t ev_cursor = 0;
+        size_t imu_cursor = 0;
+        std::vector<RawEvent> batch;
+        batch.reserve(4096);
+        std::vector<uint8_t> cmask(static_cast<size_t>(gh) * static_cast<size_t>(gw));
+        std::vector<uint32_t> packed_ev;
+
+        for (double t_cur = t0_stream; t_cur <= t1_stream + chunk_dt; t_cur += chunk_dt) {
+            while (imu_cursor < n_imu && imu_ts[imu_cursor] <= t_cur) {
+                Vec3 rg{imu_raw[imu_cursor * 7 + 1], imu_raw[imu_cursor * 7 + 2], imu_raw[imu_cursor * 7 + 3]};
+                Vec3 ra{imu_raw[imu_cursor * 7 + 4], imu_raw[imu_cursor * 7 + 5], imu_raw[imu_cursor * 7 + 6]};
+                spipe.push_imu(ImuSample{imu_ts[imu_cursor], rg, ra});
+                ++imu_cursor;
+            }
+            batch.clear();
+            while (ev_cursor < total_events && get_time(ev_cursor) <= t_cur) {
+                batch.push_back(RawEvent{
+                    get_time(ev_cursor),
+                    static_cast<uint16_t>(get_x(ev_cursor)),
+                    static_cast<uint16_t>(get_y(ev_cursor)),
+                    get_p(ev_cursor)
+                });
+                ++ev_cursor;
+            }
+            if (!batch.empty()) {
+                spipe.push_events(batch.data(), batch.size());
+            }
+            PipelineOutput out;
+            while (spipe.try_pop_window(out)) {
+                const auto& w = spipe.last_window();
+                const uint32_t nev = static_cast<uint32_t>(w.events.size());
+                const double lag_now = spipe.lag_s();
+                const size_t ncells = cmask.size();
+                for (size_t c = 0; c < ncells; ++c) {
+                    cmask[c] = (c < out.detect.cell_cluster.size() && out.detect.cell_cluster[c] > 0) ? 1 : 0;
+                }
+                packed_ev.resize(nev);
+                for (uint32_t k = 0; k < nev; ++k) {
+                    uint32_t px = static_cast<uint32_t>(std::max(0, std::min(W - 1, static_cast<int>(w.events[k].px))));
+                    uint32_t py = static_cast<uint32_t>(std::max(0, std::min(H - 1, static_cast<int>(w.events[k].py))));
+                    uint32_t pr = (k < out.detect.is_imo.size() && out.detect.is_imo[k]) ? 1u : 0u;
+                    packed_ev[k] = (px << 16) | (py << 1) | pr;
+                }
+                fout.write(reinterpret_cast<const char*>(&out.tc), 8);
+                fout.write(reinterpret_cast<const char*>(&out.wlen), 8);
+                fout.write(reinterpret_cast<const char*>(&lag_now), 8);
+                fout.write(reinterpret_cast<const char*>(&nev), 4);
+                fout.write(reinterpret_cast<const char*>(cmask.data()), static_cast<std::streamsize>(ncells));
+                fout.write(reinterpret_cast<const char*>(packed_ev.data()), static_cast<std::streamsize>(nev * 4));
+                ++n_win_written;
+            }
+        }
+        fout.seekp(count_pos);
+        fout.write(reinterpret_cast<const char*>(&n_win_written), 4);
+        fout.close();
+
+        const Vec3 fb = spipe.gyro_bias();
+        std::cout << "[STREAM-EVAL] " << seq_p.filename().string()
+                  << " | okien=" << n_win_written
+                  << " | lag=" << std::fixed << std::setprecision(2) << (spipe.lag_s() * 1e3) << " ms"
+                  << " | bias=[" << std::setprecision(4) << fb.x << "," << fb.y << "," << fb.z << "]"
+                  << " | drops_ev=" << spipe.total_events_dropped()
+                  << " -> " << a.stream_eval_path << "\n";
+        return 0;
+    }
 
     ImoPipeline pipeline(pcfg);
 

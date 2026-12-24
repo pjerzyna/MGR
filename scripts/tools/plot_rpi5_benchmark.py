@@ -2,7 +2,7 @@
 """Generuje dwupanelowy wykres benchmarku na fizycznym Raspberry Pi 5 (ARM64 Cortex-A76, 640x480 VGA).
 
 Dane pochodzą bezpośrednio z pomiarów pełnych sekwencji EVIMO2v2 po 4 ulepszeniach SOTA
-(Skog GLRT + Benosman OLS/R^2 + Yuan L2-SVM + Ray-Space KF; --max-windows 0, 882 okna,
+(Skog MV+ARE + Benosman OLS/R^2 + Yuan L2-SVM + Ray-Space KF; --max-windows 0, 882 okna,
 69,21 mln zdarzeń, -DEVIMO2_NATIVE_ARCH=ON, 1T/2T/3T/4T, 45,0->54,3°C, throttled=0x0, 1T==2T==4T).
 Zapisuje: results/v2_epipolar_foe/sota_eval/rpi5_hardware_benchmark.png
 """

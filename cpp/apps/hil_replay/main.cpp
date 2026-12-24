@@ -288,6 +288,7 @@ int main(int argc, char** argv) {
     const SensorConfig ev_cal_ref = SensorConfig::evimo2_default();
     pcfg.sensor.imu.R_imu2cam = ev_cal_ref.imu.R_imu2cam;
     pcfg.sensor.imu.gyro_bias = ev_cal_ref.imu.gyro_bias;
+    pcfg.auto_gyro_bias_online = false; // EVIMO2 replay ma już załadowany skalibrowany bias (nie czekaj na spoczynek)
     pcfg.sensor.imu.nominal_lag_s = ev_cal_ref.imu.nominal_lag_s;
     pcfg.lag_s = ev_cal_ref.imu.nominal_lag_s;
     pcfg.sensor.has_intrinsics = true;

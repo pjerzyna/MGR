@@ -10,7 +10,7 @@
 
 ## 1. Podsumowanie faktów (Executive Summary)
 
-Na wspólnym zbiorze **7 sekwencji z ruchem kamery (`MOVING 7`, 70 okien 40 ms)** oraz pełnym zbiorze **10 sekwencji (`ALL 10`, 100 okien 40 ms)** na procesorze **`13th Gen Intel Core i5-13500H`** (finalny silnik po wszystkich 4 ulepszeniach SOTA: Skog GLRT, Benosman OLS/$R^2$, Yuan L2-SVM, Ray-Space KF):
+Na wspólnym zbiorze **7 sekwencji z ruchem kamery (`MOVING 7`, 70 okien 40 ms)** oraz pełnym zbiorze **10 sekwencji (`ALL 10`, 100 okien 40 ms)** na procesorze **`13th Gen Intel Core i5-13500H`** (finalny silnik po wszystkich 4 ulepszeniach SOTA: Skog MV+ARE, Benosman OLS/$R^2$, Yuan L2-SVM, Ray-Space KF):
 
 1. **Jakość segmentacji (bez żadnego GT):**
    - W trybie w pełni nienadzorowanym (**ZERO GT**) nasz potok `Ours M1+M2+M3 (fixed 40 ms, τ=0,30)` osiąga na `MOVING 7` **`56,8% F1`**, **`44,3% fIoU (d=6)`**, **`32,2% IoU raw (d=0)`** przy **`8,33% FPR`** (a w wariancie `τ=0,50`: **`1,89% FPR`** przy `56,9% F1`), zaś główny wariant adaptacyjny **`Ours adaptive (15–40 ms)`** na pełnych `2,4 s` uzyskuje **`61,0% F1`**, **`43,2% fIoU`**, **`34,7% IoU raw`** przy **`5,99% FPR`**.
@@ -53,7 +53,7 @@ Na wspólnym zbiorze **7 sekwencji z ruchem kamery (`MOVING 7`, 70 okien 40 ms)*
    - Oficjalne repo `aoki-media-lab/event_based_segmentation_vcmax` (commit `511b8f24`) zawiera wyłącznie `README.md` (brak kodu). Plik [`baselines/vcmax/vcmax_repro.cpp`](../baselines/vcmax/vcmax_repro.cpp) implementuje dokładnie Algorytm 1, równ. (3)–(8) (analityczny gradient wariancji IWE równoważny PyTorch autograd + próg Otsu) oraz filtrację Gaussa na IWE residuów z **Sekcji 8 / Rys. 9** pracy ($\sigma = 5{,}0$, skalowany próg `0,35 × max`, który znacząco podniósł jakość VCMax względem surowego Otsu na gęstych oknach EVIMO2v2).
    - Wynik `0,84 IoU` z Tabeli 3 pracy Yamakiego CVPRW '25 dotyczy 3 wyselekcjonowanych wycinków (`0,76 s`) przy użyciu **wyroczni: mapy głębi GT $Z(\mathbf{x})$ i pozy Vicona** (Sekcja 4.4 i Rys. 5). Tutaj oceniamy VCMax bez głębi GT.
 4. **Kontrola próbkowania (100 okien vs pełne 2,4 s) — pełna spójność z finalnym silnikiem po 4 ulepszeniach SOTA:**
-   - Wszystkie wiersze `Ours` i `VCMax-IMU` zostały odświeżone na **dokładnie tym samym finalnym silniku** ze wszystkimi 4 formalnymi ulepszeniami SOTA (**Skog '10 GLRT**, **Benosman '14 `3×3` OLS/$R^2$**, **Yuan '25 Primal L2-SVM**, **Ray-Space 6D KF**), przy zachowaniu zamrożonych wyników `EMSGC` i `VCMax-CMax` z dokładnie tych samych 100 okien. Na podzbiorze 70 okien `MOVING 7` wariant `ours_fixed_tau03` osiąga `44,3% fIoU` (`56,8% F1`), podczas gdy na pełnych ~385 oknach z `2,4 s` uzyskuje `39,1% fIoU` (`49,5% F1`), a główny wariant `ours_adaptive_tau03` na pełnych `2,4 s` osiąga **`61,0% F1`**, **`43,2% fIoU`**, **`5,99% FPR`** w **`5,8 ms/okno`** (`−22%` szybciej niż przed ulepszeniami SOTA). Różnica między 70 oknami a pełnymi `2,4 s` w `fixed` wynika głównie z `scene13_02`, gdzie wśród 10 równomiernie rozstawionych okien przypadło tylko `1/10` okno z szybkim ruchem `v > 0,3 m/s`. Ponieważ wszystkie algorytmy oceniano na **dokładnie tych samych 100 oknach**, relacja między metodami jest w pełni rzetelna.
+   - Wszystkie wiersze `Ours` i `VCMax-IMU` zostały odświeżone na **dokładnie tym samym finalnym silniku** ze wszystkimi 4 formalnymi ulepszeniami SOTA (**Skog '10 MV+ARE**, **Benosman '14 `3×3` OLS/$R^2$**, **Yuan '25 Primal L2-SVM**, **Ray-Space 6D KF**), przy zachowaniu zamrożonych wyników `EMSGC` i `VCMax-CMax` z dokładnie tych samych 100 okien. Na podzbiorze 70 okien `MOVING 7` wariant `ours_fixed_tau03` osiąga `44,3% fIoU` (`56,8% F1`), podczas gdy na pełnych ~385 oknach z `2,4 s` uzyskuje `39,1% fIoU` (`49,5% F1`), a główny wariant `ours_adaptive_tau03` na pełnych `2,4 s` osiąga **`61,0% F1`**, **`43,2% fIoU`**, **`5,99% FPR`** w **`5,8 ms/okno`** (`−22%` szybciej niż przed ulepszeniami SOTA). Różnica między 70 oknami a pełnymi `2,4 s` w `fixed` wynika głównie z `scene13_02`, gdzie wśród 10 równomiernie rozstawionych okien przypadło tylko `1/10` okno z szybkim ruchem `v > 0,3 m/s`. Ponieważ wszystkie algorytmy oceniano na **dokładnie tych samych 100 oknach**, relacja między metodami jest w pełni rzetelna.
 
 ---
 
@@ -193,7 +193,7 @@ Aby rzetelnie sprawdzić, czy limit `30 000` zdarzeń na okno (zaczerpnięty z o
 
 ### 5.2. Walidacja sprzętowa na fizycznym Raspberry Pi 5 (ARM64 Cortex-A76, pełne sekwencje VGA)
 
-Po wdrożeniu 4-rdzeniowej deterministycznej puli wątków C++17 (`PersistentThreadPool`), optymalizacji pamięciowych pod LPDDR4X i `2 MB` L3 oraz 4 formalnych ulepszeń SOTA (`Skog GLRT + Benosman OLS/R² + Yuan L2-SVM + Ray-Space KF`), przeprowadzono pomiar **na fizycznym Raspberry Pi 5** (`4× ARM Cortex-A76 2,4 GHz`, Active Cooler, `-DEVIMO2_NATIVE_ARCH=ON`) na **4 pełnych sekwencjach EVIMO2v2 (`--max-windows 0`, łącznie `882` okna po warmupie, `69,21 mln` zdarzeń, `15,61 s` danych VGA `640×480`)**:
+Po wdrożeniu 4-rdzeniowej deterministycznej puli wątków C++17 (`PersistentThreadPool`), optymalizacji pamięciowych pod LPDDR4X i `2 MB` L3 oraz 4 formalnych ulepszeń SOTA (`Skog MV+ARE + Benosman OLS/R² + Yuan L2-SVM + Ray-Space KF`), przeprowadzono pomiar **na fizycznym Raspberry Pi 5** (`4× ARM Cortex-A76 2,4 GHz`, Active Cooler, `-DEVIMO2_NATIVE_ARCH=ON`) na **4 pełnych sekwencjach EVIMO2v2 (`--max-windows 0`, łącznie `882` okna po warmupie, `69,21 mln` zdarzeń, `15,61 s` danych VGA `640×480`)**:
 
 | Pełna sekwencja (`640×480` VGA) | Okien / Zdarzeń | `1T` [ms] (RT) | `2T` [ms] (RT) | `3T` [ms] (RT) | **`4T` średnia** | **`4T` p50 / p95 / max** | **`4T` RT factor** | **`4T` Przepustowość** | Okna `≤ wlen` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -264,7 +264,7 @@ python3 scripts/benchmark_sota_baselines.py --n-wins 10 --emsgc-max-events 30000
 python3 scripts/tools/plot_sota_baselines.py
 python3 scripts/tools/plot_hua5_comparison.py
 
-# 6. Jednorazowy, ślepy test generalizacji Blind Hold-Out (9 nieużywanych sekwencji, pełna długość)
+# 6. Ślepy test generalizacji Blind Hold-Out (9 nieużywanych sekwencji, pełna długość)
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 scripts/run_blind_holdout_eval.py
 python3 scripts/tools/plot_blind_holdout.py
 ```
@@ -273,11 +273,29 @@ python3 scripts/tools/plot_blind_holdout.py
 
 ## 8. Ślepy test generalizacji (Blind Hold-Out — 9 nieużywanych sekwencji EVIMO2v2)
 
-Po zamrożeniu wszystkich progów oraz przeliczeniu stałych kalibracyjnych wyłącznie z DEV-10 (`GYRO_BIAS = [-0,0300; 0,0153; 0,0185]` rad/s, `LAG_CONST_S = -19,3 ms`) uruchomiono jednorazowy test na **9 dotychczas nietkniętych sekwencjach EVIMO2v2** (`scene13_03`, `14_00`, `14_01`, `14_02`, `15_00`, `15_01`, `15_03`, `15_04`, `15_06`) w pełnej długości (`2 669` okien adaptacyjnych, `~169,5 mln` zdarzeń):
+Po zamrożeniu wszystkich progów oraz przeliczeniu stałych kalibracyjnych wyłącznie z DEV-10 (`GYRO_BIAS = [-0,0300; 0,0153; 0,0185]` rad/s, `LAG_CONST_S = -19,3 ms`) przeprowadzono ślepy test na **9 dotychczas nietkniętych sekwencjach EVIMO2v2** (`scene13_03`, `14_00`, `14_01`, `14_02`, `15_00`, `15_01`, `15_03`, `15_04`, `15_06`; uwaga `N2`: rozłączne nagrania pochodzące z tych samych pokoi `scene13/14/15` EVIMO2 co `DEV-10`) w pełnej długości (`2 669` okien adaptacyjnych, `~169,5 mln` zdarzeń). Zgodnie z audytem `N1` raportujemy jawnie oba uruchomienia: **`v1` (`dc4eef0`)** przed wymianą 4 bloków SOTA (`MOV-5`: `43,2% F1`, `3,5% FPR`, `45,8% fIoU`; `ALL-9`: `49,1% F1`, `8,0% FPR`, `56,1% fIoU`) oraz **`v2` (`e483f2a`)** po wymianie 4 bloków SOTA (zmiana wynikała wyłącznie z literatury, nie z Hold-Out):
 
-- **MOVING 5 (`13_03`, `14_00`, `14_01`, `15_01`, `15_03`):** zamrożony `M1+M2+M3 Adaptive (ZERO GT)` po 4 ulepszeniach SOTA uzyskuje **`F1 = 42,6%`**, **`FPR = 3,6%`**, **`ev-fIoU = 45,7%`**, **`px-mIoU (d=0) = 29,3%`** — osiągając **`96,8%` F1 (`42,6%` vs `44,0%`)**, **`100,0%` fIoU (`45,7%` vs `45,7%`)** i **`98,7%` px-mIoU (`29,3%` vs `29,7%`)** względem **prawdziwej 1:1 górnej granicy z Viconem** (`Full Adapt + Oracle GT FOE`), oraz obniżając FPR `12×` względem `Ref A` (`42,3%`). (Dla porównania, surowy `M1+M2 Oracle 40 ms` bez M3 ma `F1 = 28,9%`, `fIoU = 34,8%`, `px-mIoU = 18,6%`.)
+- **MOVING 5 (`13_03`, `14_00`, `14_01`, `15_01`, `15_03`):** zamrożony `M1+M2+M3 Adaptive (ZERO GT)` po 4 ulepszeniach SOTA (`v2`) uzyskuje **`F1 = 42,6%`**, **`FPR = 3,6%`**, **`ev-fIoU = 45,7%`**, **`px-mIoU (d=0) = 29,3%`** — osiągając **`96,8%` F1 (`42,6%` vs `44,0%`)**, **`100,0%` fIoU (`45,7%` vs `45,7%`)** i **`98,7%` px-mIoU (`29,3%` vs `29,7%`)** względem **prawdziwej 1:1 górnej granicy z Viconem** (`Full Adapt + Oracle GT FOE`), oraz obniżając FPR `12×` względem `Ref A` (`42,3%`). (Dla porównania, surowy `M1+M2 Oracle 40 ms` bez M3 ma `F1 = 28,9%`, `fIoU = 34,8%`, `px-mIoU = 18,6%`.)
 - **ALL 9 (pełna długość):** **`F1 = 49,0%`**, **`FPR = 8,0%`**, **`ev-fIoU = 56,6%`**, **`AllMov F1 (0 wykluczeń) = 46,0%`**, **`px-mIoU Fast/All (d=0) = 32,6% / 21,6%`** (wobec 1:1 Oracle: `49,6% F1`, `56,0% fIoU`, `32,4% px-mIoU` — **`+0,6 pp` fIoU i `+0,2 pp` px-mIoU powyżej 1:1 Oracle!**). Wariant w 100% bez GT nawet w kalibracji (`GYRO_BIAS` ze spoczynku DEV + `LAG` z CMax DEV) uzyskuje **`F1 = 49,0%`, `fIoU = 56,3%`, `px-mIoU = 32,5%`**.
+- **Strumieniowy silnik C++17 `ImoPipeline` na Hold-Out-9 (`N8`, `2 ms` MIPI + `1 kHz` IMU + online Auto-Sync):** `ALL-9 F1 = 47,9%`, `AllMov F1 = 46,0%`, `fIoU = 54,9%`, `px-mIoU All = 20,8%` (`MOV-5`: `41,5% F1`, `3,58% FPR`); wariant 100% online (`+ auto_gyro_bias_online`) osiąga `ALL-9 F1 = 50,2%` (`MOV-5`: `43,2%`, `FPR = 3,15%`).
 - **Wydajność i determinizm C++17 2T:** **`5,04–6,41 ms/okno` (`2,53×–6,13×` RT)** (`−15..−26%` szybciej po ulepszeniach SOTA) oraz **`0` różnic `1T == 2T`** na wszystkich 9 sekwencjach. Szczegóły per sekwencja i audyt pustych klatek `P = 0`: `results/v2_epipolar_foe/blind_holdout/blind_holdout_report.md`.
+
+### 8.1. Bezpośrednie porównanie z rywalami SOTA (`VCMax` + oficjalny `EMSGC` C++) na NIEWIDZIANYM Blind Hold-Out 9/9 (Audyt `N3`)
+
+Aby wyeliminować ryzyko przewagi zbioru rozwojowego `DEV-10`, uruchomiono rywali SOTA bezpośrednio na **niewidzianym Blind Hold-Out 9/9** (sekwencyjnie bez rywalizacji wątków, [`audit_n3_holdout_sota.json`](../results/v2_epipolar_foe/blind_holdout/audit_n3_holdout_sota.json)): `VCMax-IMU` na **wszystkich `2 629` oknach adaptacyjnych** oraz `VCMax-CMax` i oficjalny `EMSGC` C++ (`max_events=30k`) na **36 zbalansowanych oknach** (`4/seq`: `2` aktywne `P>0` + `2` pozostałe):
+
+| Protokół (Blind Hold-Out 9/9) | Metoda | `MOV-5` F1 / FPR / fIoU | `STAT-4` F1 / FPR / fIoU | `ALL-9` F1 / FPR / fIoU | `AllMov F1` (`ALL-9`) | Czas CPU [ms/okno] |
+|---|---|---:|---:|---:|---:|---:|
+| **PEŁNY (`2 629` ok.)** | `VCMax-IMU` (Auto-Sync, 0 GT) | 10,4% / 42,19% / 25,0% | 25,5% / 39,74% / 55,9% | 17,1% / 41,10% / 38,7% | 26,5% | 14,2 ms |
+| **PEŁNY (`2 629` ok.)** | **`Ours 0 NN`** (beztreningowy, 0 GT) | **42,6% / 3,58% / 45,7%** | **57,0% / 13,57% / 70,1%** | **49,0% / 8,02% / 56,6%** | **46,0%** | **~5,8 ms** |
+| **PEŁNY (`2 629` ok.)** | **`Ours Hybryda`** (`PI-RefineNet+M3`) | **58,1% / 1,18% / 50,1%** | **77,7% / 4,76% / 72,3%** | **66,8% / 2,77% / 59,9%** | **61,6%** | **~6 ms + 1,1 ms H8** |
+| **Podpróbka (`36` ok.)** | `VCMax-CMax` (4-DoF, 0 IMU, 0 GT) | 18,4% / 44,86% / 21,9% | 29,6% / 33,99% / 47,0% | 23,4% / 40,03% / 33,1% | 20,1% | 211,4 ms |
+| **Podpróbka (`36` ok.)** | `VCMax-IMU` (Auto-Sync, 0 GT) | 17,5% / 41,34% / 21,8% | 31,6% / 33,46% / 48,4% | 23,8% / 37,84% / 33,6% | 19,6% | 14,2 ms |
+| **Podpróbka (`36` ok.)** | `EMSGC Official` (unsup = oracle) | 36,6% / 6,37% / 28,8% | **83,0% / 0,82% / 56,5%** | 57,2% / 3,90% / 41,1% | 43,4% | **28 941,0 ms** |
+| **Podpróbka (`36` ok.)** | **`Ours 0 NN`** (beztreningowy, 0 GT) | **37,3% / 6,24%** / 27,8% | 52,7% / 14,30% / 41,9% | 44,2% / 9,82% / 34,1% | 36,4% | **~5,8 ms** |
+| **Podpróbka (`36` ok.)** | **`Ours Hybryda`** (`PI-RefineNet+M3`) | **46,2% / 1,12% / 37,1%** | 78,1% / 4,41% / 47,5% | **60,4% / 2,58% / 41,7%** | **55,9%** | **~6 ms + 1,1 ms H8** |
+
+- **Wniosek na niewidzianym zbiorze:** na wszystkich `2 629` oknach nasz beztreningowy **`Ours 0 NN`** dystansuje `VCMax-IMU` (`+31,9 pp F1` i `5,1× ↓ FPR` na `ALL-9`; `+32,2 pp F1` i `11,8× ↓ FPR` na `MOV-5`). Na zbalansowanej podpróbce 1:1 w **ruchu 6-DoF (`MOV-5`)** **`Ours 0 NN`** wyprzedza nawet oficjalny `EMSGC` w F1 (`37,3%` vs `36,6%`), FPR (`6,24%` vs `6,37%`) i `AllMov F1` (`29,8%` vs `26,6%`) przy przyspieszeniu **`~4 900×`** (`5,8 ms` vs `28,4 s`). Z kolei w **spoczynku (`STAT-4`)** `EMSGC` (`29,7 s/okno`) osiąga świetne `83,0% F1 / 0,82% FPR` (kara MDL bezbłędnie wycina tło na oknach adaptacyjnych), wyraźnie wyprzedzając `0 NN` (`52,7% / 14,30%`), natomiast nasz wariant hybrydowy **`Ours Hybryda (PI-RefineNet+M3)`** niweluje tę przewagę w czasie rzeczywistym i wygrywa z `EMSGC` we wszystkich metrykach na `ALL-9` (`60,4% vs 57,2% F1`, `2,58% vs 3,90% FPR`, `41,7% vs 41,1% fIoU`, **`55,9% vs 43,4% AllMov F1`**).
 
 ---
 
